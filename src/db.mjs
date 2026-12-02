@@ -34,7 +34,7 @@ db.exec(`
     profile_id TEXT NOT NULL,
     profile_name TEXT NOT NULL,
     resume_strategy TEXT NOT NULL,
-    daily_limit INTEGER NOT NULL DEFAULT 25,
+    daily_limit INTEGER NOT NULL DEFAULT 180,
     breaker_date TEXT DEFAULT '',
     breaker_reason TEXT DEFAULT '',
     updated_at TEXT NOT NULL
@@ -101,7 +101,7 @@ db.exec(`
     parsed_json TEXT NOT NULL DEFAULT '{}',
     risk_score INTEGER NOT NULL DEFAULT 10,
     zone TEXT NOT NULL DEFAULT 'GREEN',
-    recommended_track TEXT NOT NULL DEFAULT 'B轨_绿区池',
+    recommended_track TEXT NOT NULL DEFAULT '常规直投',
     manual_track TEXT,
     assigned_profile_id TEXT,
     evidence_json TEXT NOT NULL DEFAULT '[]',
@@ -188,12 +188,15 @@ ensureColumn("jobs", "commute_json", "TEXT NOT NULL DEFAULT '{}'");
 ensureColumn("jobs", "chat_messages_json", "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn("jobs", "boss_unread_count", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("jobs", "boss_stage", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "is_favorite", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("delivery_logs", "normalized_company", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("delivery_logs", "job_title", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("delivery_logs", "text_sent", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("delivery_logs", "image_sent", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("delivery_logs", "image_status", "TEXT NOT NULL DEFAULT 'NONE'");
 
+export const DEFAULT_DAILY_LIMIT = 180;
+export const DEFAULT_PROFILE_ID = "Profile 1";
 const now = () => new Date().toISOString();
 export const todayStr = () => new Date().toISOString().slice(0, 10);
 
@@ -230,8 +233,7 @@ function seedDefaults() {
       INSERT INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    insertTrack.run("A", "A轨_真实日期版", "Profile 2", "账号A (真实版)", "真实时间线与经历，用于高风控/大厂/国企/金融/严背调岗位", 25, now());
-    insertTrack.run("B", "B轨_绿区池", "Profile 1", "账号B (绿区池)", "精简/调整经历版本，用于低背调风险的民企/中小厂/技术直招绿区池", 25, now());
+    insertTrack.run("A", "主力账号", DEFAULT_PROFILE_ID, "主力账号", "统一主力账号投递与跟进", DEFAULT_DAILY_LIMIT, now());
   }
 
   const existingResumes = db.prepare("SELECT COUNT(*) AS cnt FROM resumes").get().cnt;
@@ -243,23 +245,10 @@ function seedDefaults() {
     insertResume.run(
       "A",
       "template",
-      "A轨候选人",
-      "真实日期版",
-      "请点击“从 Ego 同步 Boss 简历”读取 A 轨账号线上简历，或在此手动补充你的真实项目与技能素材。",
+      "候选人",
+      "1年经验",
+      "请点击“从 Boss 同步最新”读取账号线上简历，或在此手动补充你的真实项目与技能素材。",
       JSON.stringify(["Python", "Pytest", "Playwright", "LLM评测", "RAG测试", "Agent自动化", "接口自动化", "CI/CD"]),
-      JSON.stringify([]),
-      JSON.stringify([]),
-      JSON.stringify([]),
-      "",
-      now()
-    );
-    insertResume.run(
-      "B",
-      "template",
-      "B轨候选人",
-      "绿区池版本",
-      "请点击“从 Ego 同步 Boss 简历”读取 B 轨账号线上简历，或在此手动补充对应版本的项目与技能素材。",
-      JSON.stringify(["Python", "Pytest", "Playwright", "大模型评测", "Prompt测试", "RAG效果评估", "接口测试", "JMeter"]),
       JSON.stringify([]),
       JSON.stringify([]),
       JSON.stringify([]),
@@ -282,6 +271,7 @@ function seedDefaults() {
     search_query: "AI测试",
     search_city: "101280100",
     search_city_name: "广州",
+    expected_cities: JSON.stringify(["广州", "深圳", "杭州", "上海", "成都"]),
     scrape_max_jobs: "5",
     min_hr_active: "week",
     delay_min_ms: "4500",
@@ -294,7 +284,7 @@ function seedDefaults() {
     llm_api_key: "",
     followup_reply_prompt: defaultFollowupPrompt,
     primary_resume_track: "A",
-    scan_mode: "both",
+    scan_mode: "single",
     filter_exclude_intern: "true",
     filter_exclude_non_qa: "true",
     filter_exclude_remote: "true",
@@ -353,7 +343,60 @@ export const DEFAULT_FOLLOWUP_PROMPT = [
   "4. 输出 3 套不同角度的回复：方案1 直奔主题对标真实经历；方案2 补充细节或反问确认岗位实际情况；方案3 简短口语版（30～55字）。",
 ].join("\n");
 
+function migrateSingleAccountV1() {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'single_account_180_v1'").get();
+  if (row?.value === "true") return;
+
+  const ts = now();
+  const trackA = db.prepare("SELECT * FROM account_tracks WHERE track_key = 'A'").get();
+  const resolvedProfileId = trackA?.profile_id || DEFAULT_PROFILE_ID;
+  if (!trackA) {
+    db.prepare(`
+      INSERT INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run("A", "主力账号", resolvedProfileId, "主力账号", "统一主力账号投递与跟进", DEFAULT_DAILY_LIMIT, ts);
+  } else {
+    const nextName = !trackA.profile_name || trackA.profile_name === "账号A (真实版)"
+      ? "主力账号"
+      : trackA.profile_name;
+    const nextLimit = Number(trackA.daily_limit || 0) <= 60 ? DEFAULT_DAILY_LIMIT : Number(trackA.daily_limit);
+    db.prepare(`
+      UPDATE account_tracks
+      SET track_label = '主力账号',
+          profile_id = ?,
+          profile_name = ?,
+          resume_strategy = '统一主力账号投递与跟进',
+          daily_limit = ?,
+          updated_at = ?
+      WHERE track_key = 'A'
+    `).run(resolvedProfileId, nextName, nextLimit, ts);
+  }
+
+  db.prepare("DELETE FROM account_tracks WHERE track_key != 'A'").run();
+
+  const hasResumeA = db.prepare("SELECT 1 FROM resumes WHERE track_key = 'A'").get();
+  if (hasResumeA) {
+    db.prepare("DELETE FROM resumes WHERE track_key != 'A'").run();
+  }
+
+  db.prepare(`
+    UPDATE jobs
+    SET assigned_profile_id = ?,
+        manual_track = 'A'
+    WHERE status IN ('NEW', 'SKIP')
+  `).run(resolvedProfileId);
+
+  const upsertSetting = db.prepare(`
+    INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+  upsertSetting.run("scan_mode", "single", ts);
+  upsertSetting.run("primary_resume_track", "A", ts);
+  upsertSetting.run("single_account_180_v1", "true", ts);
+}
+
 seedDefaults();
+migrateSingleAccountV1();
 
 export function getSettings() {
   const rows = db.prepare("SELECT key, value FROM settings").all();
@@ -464,6 +507,22 @@ export function checkBlacklisted(companyName) {
   if (!root) return null;
   const rows = db.prepare("SELECT * FROM blacklist_companies").all();
   return rows.find((r) => r.normalized_root === root || root.includes(r.normalized_root) || r.normalized_root.includes(root)) || null;
+}
+
+export function createBlacklistLookup() {
+  const rows = listBlacklist();
+  const exactMap = new Map();
+  for (const r of rows) {
+    if (r.normalized_root) exactMap.set(r.normalized_root, r);
+  }
+  return (companyName, preNormalizedRoot = "") => {
+    if (rows.length === 0) return null;
+    const root = preNormalizedRoot || normalizeCompanyRoot(companyName);
+    if (!root) return null;
+    const exact = exactMap.get(root);
+    if (exact) return exact;
+    return rows.find((r) => root.includes(r.normalized_root) || r.normalized_root.includes(root)) || null;
+  };
 }
 
 export function getResumes() {
@@ -694,7 +753,7 @@ export function upsertJob(job) {
       JSON.stringify(job.parsed ?? {}),
       job.risk_score ?? 10,
       job.zone ?? "GREEN",
-      job.recommended_track ?? "B轨_绿区池",
+      job.recommended_track ?? "常规直投",
       job.assigned_profile_id ?? null,
       JSON.stringify(job.evidence ?? []),
       job.intel_summary ?? "",
@@ -758,7 +817,7 @@ export function upsertJob(job) {
     JSON.stringify(job.parsed ?? {}),
     job.risk_score ?? 10,
     job.zone ?? "GREEN",
-    job.recommended_track ?? "B轨_绿区池",
+    job.recommended_track ?? "常规直投",
     job.manual_track ?? null,
     job.assigned_profile_id ?? null,
     JSON.stringify(job.evidence ?? []),
@@ -807,6 +866,7 @@ export function updateJobRouting(id, patch) {
       chat_messages_json = COALESCE(?, chat_messages_json),
       boss_unread_count = COALESCE(?, boss_unread_count),
       boss_stage = COALESCE(?, boss_stage),
+      is_favorite = COALESCE(?, is_favorite),
       updated_at = ?
     WHERE id = ?
   `).run(
@@ -828,10 +888,24 @@ export function updateJobRouting(id, patch) {
     patch.chat_messages ? JSON.stringify(patch.chat_messages) : null,
     patch.boss_unread_count ?? null,
     patch.boss_stage ?? null,
+    patch.is_favorite !== undefined && patch.is_favorite !== null ? (patch.is_favorite ? 1 : 0) : null,
     ts,
     id
   );
   return getJob(id);
+}
+
+export function setJobsFavoriteBatch(jobIds = [], isFavorite = true) {
+  const ids = [...new Set((Array.isArray(jobIds) ? jobIds : []).map((n) => Number(n)).filter((n) => Number.isInteger(n) && n > 0))];
+  if (ids.length === 0) return 0;
+  const ts = now();
+  const val = isFavorite ? 1 : 0;
+  const stmt = db.prepare("UPDATE jobs SET is_favorite = ?, updated_at = ? WHERE id = ?");
+  let updated = 0;
+  for (const id of ids) {
+    updated += stmt.run(val, ts, id).changes;
+  }
+  return updated;
 }
 
 export function getCompanyDeliveryHistory(companyName) {
@@ -863,7 +937,7 @@ export function getCompanyDeliveryHistory(companyName) {
         job_title: j.job_title,
         company_name: j.company_name,
         normalized_company: jRoot,
-        profile_id: j.assigned_profile_id || j.source_profile_id || "Profile 1",
+        profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
         status: "DELIVERED",
         action: "JOB_STATUS",
         created_at: j.created_at,
@@ -871,6 +945,71 @@ export function getCompanyDeliveryHistory(companyName) {
     }
   }
   return matchedLogs;
+}
+
+export function createCompanyHistoryLookup() {
+  const logRows = db.prepare(`
+    SELECT id, job_id, job_title, company_name, normalized_company, profile_id, status, action, created_at
+    FROM delivery_logs
+    WHERE status IN ('DELIVERED', 'PREPARED')
+    ORDER BY id DESC
+  `).all();
+  const jobRows = db.prepare(`
+    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id, status, updated_at AS created_at
+    FROM jobs
+    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW')
+  `).all();
+
+  const allEntries = [];
+  const seenJobIds = new Set();
+  for (const r of logRows) {
+    const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
+    allEntries.push({ ...r, _root: rRoot });
+    if (r.job_id) seenJobIds.add(r.job_id);
+  }
+  for (const j of jobRows) {
+    if (seenJobIds.has(j.job_id)) continue;
+    const jRoot = j.normalized_company || normalizeCompanyRoot(j.company_name);
+    allEntries.push({
+      id: 0,
+      job_id: j.job_id,
+      job_title: j.job_title,
+      company_name: j.company_name,
+      normalized_company: jRoot,
+      profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
+      status: "DELIVERED",
+      action: "JOB_STATUS",
+      created_at: j.created_at,
+      _root: jRoot,
+    });
+  }
+
+  const byRoot = new Map();
+  for (const e of allEntries) {
+    if (!e._root) continue;
+    if (!byRoot.has(e._root)) byRoot.set(e._root, []);
+    byRoot.get(e._root).push(e);
+  }
+  const cache = new Map();
+
+  return (companyName, preNormalizedRoot = "") => {
+    if (allEntries.length === 0) return [];
+    const root = preNormalizedRoot || normalizeCompanyRoot(companyName);
+    const cacheKey = `${root}::${companyName}`;
+    if (cache.has(cacheKey)) return cache.get(cacheKey);
+    const out = [];
+    const exact = root ? byRoot.get(root) : null;
+    if (exact) out.push(...exact);
+    for (const e of allEntries) {
+      if (exact && e._root === root) continue;
+      if (e.company_name === companyName || (root && e._root && (e._root.includes(root) || root.includes(e._root)))) {
+        out.push(e);
+      }
+    }
+    const clean = out.map(({ _root, ...rest }) => rest);
+    cache.set(cacheKey, clean);
+    return clean;
+  };
 }
 
 export function listDeliveryLogs(limit = 300) {
@@ -1049,7 +1188,8 @@ function seedInitialPatrolRunIfEmpty() {
   const scannedCount = scannedMatch ? Number(scannedMatch[1]) : 0;
   const kws = safeJson(settings.watchlist_keywords, []);
   const maxPerKw = Number(settings.scrape_max_jobs || 10);
-  const profiles = settings.scan_mode === "both" ? ["Profile 2", "Profile 1"] : ["Profile 1"];
+  const tracks = getAccountTracks();
+  const profiles = [tracks[0]?.profile_id || DEFAULT_PROFILE_ID];
   const planned = kws.length * maxPerKw * profiles.length;
   const dayStats = db.prepare(`
     SELECT COUNT(*) as new_cnt,
@@ -1097,13 +1237,12 @@ export function listPatrolRuns(limit = 30) {
     }));
 }
 
-export function getScrapeTelemetry() {
+export function getScrapeTelemetry(preloadedJobs = null) {
   seedInitialPatrolRunIfEmpty();
   const settings = getSettings();
-  const tracks = getAccountTracks();
   const kws = safeJson(settings.watchlist_keywords, []);
   const maxPerKw = Math.max(1, Math.min(25, Number(settings.scrape_max_jobs || 5)));
-  const profilesCount = settings.scan_mode === "both" ? Math.max(1, tracks.length || 2) : 1;
+  const profilesCount = 1;
   const plannedQuota = kws.length * maxPerKw * profilesCount;
   const todayLocal = new Date().toLocaleDateString("sv-SE");
 
@@ -1135,7 +1274,7 @@ export function getScrapeTelemetry() {
     ORDER BY kept DESC, total DESC
   `).all();
 
-  const jobs = listJobs().filter((j) => j.filter_status !== "CHAT_ONLY");
+  const jobs = (preloadedJobs || listJobs()).filter((j) => j.filter_status !== "CHAT_ONLY");
   const eligible = jobs.filter((j) => (j.filter_status || "PASS") === "PASS");
   const todayRan = settings.last_daily_check_date === todayLocal || todayPatrolRuns.length > 0;
   const quotaFilled = Boolean(todayRan && plannedQuota > 0 && todayPatrolScanned >= plannedQuota);
@@ -1162,19 +1301,15 @@ export function getScrapeTelemetry() {
   };
 }
 
-export function getFunnelStats() {
-  const jobs = listJobs();
-  const summarize = (trackKey) => {
-    const sub = jobs.filter((j) => {
-      const eff = j.manual_track || (j.recommended_track === "A轨_真实日期版" ? "A" : j.recommended_track === "B轨_绿区池" ? "B" : null);
-      return eff === trackKey;
-    });
-    const preparedOrSent = sub.filter((j) => ["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
-    const delivered = sub.filter((j) => ["DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
-    const replied = sub.filter((j) => ["REPLIED", "INTERVIEW"].includes(j.status)).length;
-    const interviews = sub.filter((j) => j.status === "INTERVIEW").length;
+export function getFunnelStats(preloadedJobs = null) {
+  const jobs = preloadedJobs || listJobs();
+  const summarizeAll = () => {
+    const preparedOrSent = jobs.filter((j) => ["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
+    const delivered = jobs.filter((j) => ["DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
+    const replied = jobs.filter((j) => ["REPLIED", "INTERVIEW"].includes(j.status)).length;
+    const interviews = jobs.filter((j) => j.status === "INTERVIEW").length;
     return {
-      total: sub.length,
+      total: jobs.length,
       prepared_or_sent: preparedOrSent,
       delivered,
       replied,
@@ -1184,9 +1319,9 @@ export function getFunnelStats() {
     };
   };
   const eligibleJobs = jobs.filter((j) => (j.filter_status || "PASS") === "PASS");
+  const summary = summarizeAll();
   return {
-    A: summarize("A"),
-    B: summarize("B"),
+    A: summary,
     eligible_jobs: eligibleJobs.length,
     filtered_out: jobs.length - eligibleJobs.length,
     direct_apply: eligibleJobs.filter((j) => j.apply_advice === "DIRECT_APPLY").length,
@@ -1203,6 +1338,7 @@ export function getFunnelStats() {
 function hydrateJob(row) {
   return {
     ...row,
+    is_favorite: Boolean(row.is_favorite),
     parsed: safeJson(row.parsed_json, {}),
     evidence: safeJson(row.evidence_json, []),
     match: safeJson(row.match_json, {}),

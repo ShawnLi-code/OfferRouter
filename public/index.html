@@ -43,12 +43,8 @@
       <div class="sidebar-section">
         <div class="sidebar-section-label">今日打招呼额度</div>
         <div class="quota-row">
-          <span class="quota-name" id="side-a-label">账号 1</span>
-          <span class="quota-val" id="side-a-quota">0/25</span>
-        </div>
-        <div class="quota-row">
-          <span class="quota-name" id="side-b-label">账号 2</span>
-          <span class="quota-val" id="side-b-quota">0/25</span>
+          <span class="quota-name" id="side-a-label">主力账号</span>
+          <span class="quota-val" id="side-a-quota">0/180</span>
         </div>
         <div class="patrol-mini" id="side-patrol-status">今日巡检：待执行</div>
         <div class="patrol-mini patrol-link" id="side-scrape-retention" title="点击查看每日抓取与留存明细">加载中...</div>
@@ -141,9 +137,7 @@
             <label class="inline-ctrl">
               <span>采集账号</span>
               <select id="scrape-mode" class="input-compact">
-                <option value="both">双号轮刷（去重）</option>
-                <option value="single:Profile 1">仅用 Profile 1</option>
-                <option value="single:Profile 2">仅用 Profile 2</option>
+                <option value="single:Profile 1">主力账号</option>
               </select>
             </label>
             <div class="drawer-extra-btns">
@@ -165,13 +159,18 @@
         <div class="subbar">
           <div class="segmented" role="group" aria-label="岗位分类筛选">
             <button type="button" class="seg-btn active" data-filter="ALL">待看精选 <span id="cnt-all">0</span></button>
+            <button type="button" class="seg-btn" data-filter="FAVORITES">⭐ 已收藏 <span id="cnt-favorites">0</span></button>
+            <button type="button" class="seg-btn" data-filter="VOICE_AI">🎙️ 语音/外呼 <span id="cnt-voice-ai">0</span></button>
             <button type="button" class="seg-btn" data-filter="SALARY_IDEAL">9-12K优先 <span id="cnt-salary-ideal">0</span></button>
             <button type="button" class="seg-btn" data-filter="CONTACTED">已沟通跟进 <span id="cnt-contacted">0</span></button>
             <button type="button" class="seg-btn" data-filter="FILTERED">已过滤杂岗 <span id="cnt-filtered">0</span></button>
             <button type="button" class="seg-btn" data-filter="DELIVERY_LOGS">投递记录 <span id="cnt-delivery-logs">0</span></button>
           </div>
           <div class="subbar-right">
-            <input type="search" id="job-search-input" placeholder="搜岗位 / 公司 / 关键词..." aria-label="搜索岗位" class="input-compact" style="width:175px;">
+            <input type="search" id="job-search-input" placeholder="搜岗位 / 公司 / 关键词..." aria-label="搜索岗位" class="input-compact" style="width:165px;">
+            <select id="job-city-filter" aria-label="按城市筛选" class="input-compact">
+              <option value="all">全部城市</option>
+            </select>
             <select id="job-commute-filter" aria-label="按通勤筛选" class="input-compact">
               <option value="all">通勤不限</option>
               <option value="60">≤ 60 分钟</option>
@@ -179,6 +178,7 @@
             </select>
             <select id="job-sort-select" aria-label="排序方式" class="input-compact">
               <option value="match">按匹配度优先</option>
+              <option value="fav">⭐ 收藏优先</option>
               <option value="commute">按通勤最近</option>
               <option value="recent">按最新抓取</option>
             </select>
@@ -190,7 +190,11 @@
 
         <div id="batch-deliver-bar" class="batch-bar" hidden>
           <div class="batch-bar-left">
-            <button type="button" id="btn-batch-select-new" class="btn btn-secondary btn-xs">全选待沟通</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="20">选前 20</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="50">选前 50</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="100">选前 100</button>
+            <button type="button" id="btn-batch-select-new" class="btn btn-ghost btn-xs">全选待沟通</button>
+            <button type="button" id="btn-batch-favorite" class="btn btn-secondary btn-xs" disabled>⭐ 收藏已选</button>
             <button type="button" id="btn-batch-clear" class="btn btn-ghost btn-xs">清空</button>
             <span class="meta-pill">已选 <strong id="batch-selected-count">0</strong> 个</span>
           </div>
@@ -207,7 +211,7 @@
             <label class="inline-ctrl">
               <span>账号</span>
               <select id="batch-profile-select" class="input-compact">
-                <option value="auto">🤖 智能分流防撞车</option>
+                <option value="Profile 1">主力账号</option>
               </select>
             </label>
             <label class="check-label" for="batch-send-img-chk">
@@ -243,7 +247,7 @@
         <div class="view-header">
           <div>
             <h2>沟通记录与防重复台账</h2>
-            <p class="muted">持久保存每次打招呼、图片简历发送状态与招呼语原文；自动拦截同号/跨号重复沟通，并支持从 Boss 同步历史已沟通会话。</p>
+            <p class="muted">持久保存每次打招呼、图片简历发送状态与招呼语原文；自动拦截重复沟通，并支持从 Boss 同步历史已沟通会话。</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
             <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm">🔄 同步 Boss 历史已沟通</button>
@@ -270,7 +274,7 @@
                 <option value="TEXT_ONLY">📝 已发送文字</option>
                 <option value="WITH_IMAGE">🖼️ 已发送文字+图片</option>
               </select>
-              <select id="delivery-profile-filter" aria-label="按账号筛选" class="input-compact">
+              <select id="delivery-profile-filter" aria-label="按账号筛选" class="input-compact" hidden>
                 <option value="ALL">全部账号</option>
               </select>
               <input type="search" id="delivery-search-input" placeholder="搜公司 / 岗位 / 招呼语..." aria-label="搜索沟通记录" class="input-compact" style="width:200px;">
@@ -352,7 +356,7 @@
             <h3>沟通转化概览</h3>
             <div id="funnel-cards" class="funnel-grid"></div>
             <hr class="hairline">
-            <h3>近期打招呼记录（自动防多号撞车）</h3>
+            <h3>近期打招呼记录（自动防重复沟通）</h3>
             <div class="logs-list" id="delivery-logs-list">
               <p class="muted">暂无打招呼记录。</p>
             </div>
@@ -377,13 +381,13 @@
         <div class="view-header">
           <div>
             <h2>巡检与账号设置</h2>
-            <p class="muted">绑定你的两个 Boss 账号、设置通勤起点与薪资范围；低频防封及模型参数已折叠在底部。</p>
+            <p class="muted">绑定当前使用的 Boss 主力账号、设置每日打招呼上限（最高 180）、通勤起点与薪资范围；低频防封及模型参数已折叠在底部。</p>
           </div>
         </div>
         <div class="two-col-grid">
           <section class="surface-box">
             <h3>Boss 账号绑定与今日状态</h3>
-            <p class="muted">两个账号可同时轮刷扩充岗位池；打招呼时自动选用有额度的账号并防止同公司重复触达。</p>
+            <p class="muted">单号稳定巡检并自动去重；每日打招呼上限最高可设为 180，触发安全验证时自动保护暂停。</p>
             <div id="tracks-config-list" class="stack-sm"></div>
           </section>
 
@@ -484,8 +488,7 @@
                   <label class="field">
                     <span>默认刷岗模式</span>
                     <select name="scan_mode">
-                      <option value="both">双号分别刷一遍</option>
-                      <option value="single">仅单号刷岗</option>
+                      <option value="single">单号精刷（自动去重）</option>
                     </select>
                   </label>
                   <label class="field">

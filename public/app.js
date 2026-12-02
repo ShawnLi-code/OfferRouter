@@ -15,6 +15,7 @@ const state = {
   egoProfiles: [],
   activeView: "jobs",
   activeFilter: "ALL",
+  cityFilter: "all",
   commuteMaxMin: "all",
   searchText: "",
   sortBy: "match",
@@ -27,7 +28,7 @@ const state = {
   editingResumeCtx: null,
   deliveryFilter: "ALL",
   deliveryMaterial: "ALL",
-  deliveryProfile: "ALL",
+  deliveryProfile: null,
   deliverySearch: "",
   followupJobId: null,
   followupProfileId: null,
@@ -36,8 +37,10 @@ const state = {
   followupAdvice: null,
   batchMode: false,
   batchSelectedIds: new Set(),
+  batchQuickLimit: null,
   batchRunning: false,
   batchAbortRequested: false,
+  jobDetailCache: new Map(),
 };
 
 const els = {
@@ -46,8 +49,6 @@ const els = {
   navDeliveriesCount: document.getElementById("nav-deliveries-count"),
   sideALabel: document.getElementById("side-a-label"),
   sideAQuota: document.getElementById("side-a-quota"),
-  sideBLabel: document.getElementById("side-b-label"),
-  sideBQuota: document.getElementById("side-b-quota"),
   sidePatrolStatus: document.getElementById("side-patrol-status"),
   sideScrapeRetention: document.getElementById("side-scrape-retention"),
   btnCheckUpdate: document.getElementById("btn-check-update"),
@@ -88,12 +89,15 @@ const els = {
   btnRecalcAll: document.getElementById("btn-recalc-all"),
   btnCalcCommute: document.getElementById("btn-calc-commute"),
   cntAll: document.getElementById("cnt-all"),
+  cntFavorites: document.getElementById("cnt-favorites"),
+  cntVoiceAi: document.getElementById("cnt-voice-ai"),
   cntSalaryIdeal: document.getElementById("cnt-salary-ideal"),
   cntContacted: document.getElementById("cnt-contacted"),
   cntFiltered: document.getElementById("cnt-filtered"),
   cntDeliveryLogs: document.getElementById("cnt-delivery-logs"),
   btnPurgeFiltered: document.getElementById("btn-purge-filtered"),
   jobSearchInput: document.getElementById("job-search-input"),
+  jobCityFilter: document.getElementById("job-city-filter"),
   jobCommuteFilter: document.getElementById("job-commute-filter"),
   jobSortSelect: document.getElementById("job-sort-select"),
   jobListPane: document.getElementById("job-list-pane"),
@@ -136,6 +140,7 @@ const els = {
   btnToggleBatch: document.getElementById("btn-toggle-batch"),
   batchDeliverBar: document.getElementById("batch-deliver-bar"),
   btnBatchSelectNew: document.getElementById("btn-batch-select-new"),
+  btnBatchFavorite: document.getElementById("btn-batch-favorite"),
   btnBatchClear: document.getElementById("btn-batch-clear"),
   batchSelectedCount: document.getElementById("batch-selected-count"),
   batchTemplateStyle: document.getElementById("batch-template-style"),
@@ -247,6 +252,27 @@ const viewPanes = {
   settings: document.getElementById("view-settings"),
 };
 
+function renderActiveView() {
+  if (!state.data) return;
+  if (state.activeView === "jobs") {
+    renderWatchlistChips();
+    renderProfileSelectors();
+    updateBatchBarUi();
+    renderJobList();
+    renderInspector();
+  } else if (state.activeView === "resumes") {
+    renderResumes();
+  } else if (state.activeView === "deliveries") {
+    renderDeliveries();
+  } else if (state.activeView === "funnel") {
+    renderFunnel();
+    renderBlacklist();
+    renderDeliveryLogs();
+  } else if (state.activeView === "settings") {
+    renderSettings();
+  }
+}
+
 function switchView(view) {
   state.activeView = view;
   for (const btn of navItems) {
@@ -255,6 +281,7 @@ function switchView(view) {
   for (const [key, el] of Object.entries(viewPanes)) {
     el.hidden = key !== view;
   }
+  renderActiveView();
 }
 
 for (const btn of navItems) {
@@ -301,13 +328,20 @@ document.querySelectorAll(".seg-btn[data-filter]").forEach((btn) => {
     els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || Number(els.cntFiltered.textContent || 0) === 0;
     const retryBtn = document.getElementById("btn-retry-failed");
     if (retryBtn) retryBtn.hidden = state.activeFilter !== "DELIVERY_LOGS" || getRetryableFailedJobIds().length === 0;
+    renderCityFilterOptions();
     renderJobList();
-    renderInspector(true);
+    renderInspector(false);
   });
 });
 
 els.jobSearchInput.addEventListener("input", () => {
   state.searchText = els.jobSearchInput.value.trim().toLowerCase();
+  renderJobList();
+  renderInspector();
+});
+
+els.jobCityFilter?.addEventListener("change", () => {
+  state.cityFilter = els.jobCityFilter.value;
   renderJobList();
   renderInspector();
 });
@@ -337,6 +371,7 @@ function syncWatchlistFromSettings(settings = {}) {
 async function refreshState() {
   const data = await api("/api/state");
   state.data = data;
+  state.jobDetailCache.clear();
   if (data.version) els.versionTag.textContent = `v${data.version}`;
   syncWatchlistFromSettings(data.settings);
   setWorkerBusy(Boolean(data.activeLock || data.patrolRunning), data.activeLock?.label || (data.patrolRunning ? "每日巡检中..." : ""));
@@ -354,17 +389,30 @@ async function loadEgoProfiles() {
   } catch {
     state.egoProfiles = [
       { id: "Profile 1", name: "Profile 1", isDefault: true },
-      { id: "Profile 2", name: "Profile 2", isDefault: false },
     ];
   }
   renderProfileSelectors();
+}
+
+function getPrimaryProfileId() {
+  return state.data?.tracks?.[0]?.profile_id || "Profile 1";
 }
 
 function profileDisplayName(profileId) {
   const tr = (state.data?.tracks || []).find((t) => t.profile_id === profileId);
   if (tr?.profile_name) return tr.profile_name;
   const ep = (state.egoProfiles || []).find((p) => p.id === profileId);
-  return ep?.name || profileId || "默认账号";
+  return ep?.name || profileId || "主力账号";
+}
+
+function getBatchSelectableJobs() {
+  const activeProfileId = getPrimaryProfileId();
+  return getFilteredSortedJobs().filter((j) => {
+    if (j.filter_status === "FILTERED" || j.blacklisted) return false;
+    if (CONTACTED_STATUSES.has(j.status)) return false;
+    if ((j.company_history || []).some((h) => !h.profile_id || h.profile_id === activeProfileId)) return false;
+    return true;
+  });
 }
 
 function updateBatchBarUi() {
@@ -375,22 +423,29 @@ function updateBatchBarUi() {
 
   const count = state.batchSelectedIds.size;
   if (els.batchSelectedCount) els.batchSelectedCount.textContent = String(count);
+  document.querySelectorAll("[data-batch-top]").forEach((btn) => {
+    btn.classList.toggle("active", count > 0 && Number(btn.dataset.batchTop) === state.batchQuickLimit);
+  });
   if (els.btnBatchDeliver) {
     els.btnBatchDeliver.disabled = state.batchRunning || count === 0;
     els.btnBatchDeliver.textContent = state.batchRunning
       ? "⏳ 批量投递中..."
       : `🚀 批量一键打招呼 (${count})`;
   }
+  if (els.btnBatchFavorite) {
+    els.btnBatchFavorite.disabled = state.batchRunning || count === 0;
+  }
   if (els.btnBatchStop) els.btnBatchStop.hidden = !state.batchRunning;
 
   if (els.batchProfileSelect && state.data) {
     const tracks = state.data.tracks || [];
-    const pool = state.egoProfiles.length ? state.egoProfiles : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
-    const prev = els.batchProfileSelect.value || "auto";
-    els.batchProfileSelect.innerHTML = `<option value="auto">🤖 智能分流防撞车</option>` + pool.map((p) => {
+    const pool = tracks.length ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name })) : [{ id: getPrimaryProfileId(), name: "主力账号" }];
+    const prev = els.batchProfileSelect.value;
+    const selectedId = pool.some((p) => p.id === prev) ? prev : pool[0].id;
+    els.batchProfileSelect.innerHTML = pool.map((p) => {
       const tr = tracks.find((t) => t.profile_id === p.id);
-      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit}${tr.breaker_active ? " 暂停" : ""})` : "";
-      return `<option value="${esc(p.id)}" ${prev === p.id ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
+      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit || 180}${tr.breaker_active ? " 暂停" : ""})` : "";
+      return `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
     }).join("");
   }
   if (els.batchSendImgChk && state.data) {
@@ -403,17 +458,30 @@ function updateBatchBarUi() {
 function renderAll() {
   if (!state.data) return;
   renderSidebarSummary();
-  renderWatchlistChips();
-  renderProfileSelectors();
-  updateBatchBarUi();
-  renderJobList();
-  renderInspector();
-  renderResumes();
-  renderDeliveries();
-  renderFunnel();
-  renderBlacklist();
-  renderSettings();
-  renderDeliveryLogs();
+  renderActiveView();
+}
+
+function renderCityFilterOptions() {
+  if (!els.jobCityFilter || !state.data) return;
+  if (state.activeFilter === "DELIVERY_LOGS") {
+    els.jobCityFilter.hidden = true;
+    return;
+  }
+  els.jobCityFilter.hidden = false;
+  const tabJobs = getJobsInActiveTab();
+  const cityCounts = new Map();
+  for (const j of tabJobs) {
+    const c = String(j.city || "").replace(/市$/, "").trim();
+    if (!c) continue;
+    cityCounts.set(c, (cityCounts.get(c) || 0) + 1);
+  }
+  if (state.cityFilter && state.cityFilter !== "all" && !cityCounts.has(state.cityFilter)) {
+    state.cityFilter = "all";
+  }
+  const orderedCities = [...cityCounts.entries()].sort((a, b) => b[1] - a[1]);
+  const prevCity = state.cityFilter || "all";
+  els.jobCityFilter.innerHTML = `<option value="all">全部城市 (${tabJobs.length})</option>`
+    + orderedCities.map(([c, cnt]) => `<option value="${esc(c)}" ${prevCity === c ? "selected" : ""}>${esc(c)} (${cnt})</option>`).join("");
 }
 
 function renderSidebarSummary() {
@@ -431,9 +499,12 @@ function renderSidebarSummary() {
     els.navDeliveriesCount.textContent = deliveredJobsCount;
   }
   els.cntAll.textContent = eligible.length;
+  if (els.cntFavorites) els.cntFavorites.textContent = jobs.filter((j) => j.is_favorite && j.filter_status !== "CHAT_ONLY").length;
+  if (els.cntVoiceAi) els.cntVoiceAi.textContent = eligible.filter((j) => isVoiceOutboundJob(j)).length;
   els.cntSalaryIdeal.textContent = eligible.filter((j) => j.match?.salary_fit?.highlighted).length;
   els.cntContacted.textContent = contacted.length;
   els.cntFiltered.textContent = filtered.length;
+  renderCityFilterOptions();
   if (els.cntDeliveryLogs) els.cntDeliveryLogs.textContent = getDeliveryAttemptLogs().length;
   const retryFailedIds = getRetryableFailedJobIds();
   const retryBtn = document.getElementById("btn-retry-failed");
@@ -443,14 +514,9 @@ function renderSidebarSummary() {
   els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || filtered.length === 0;
 
   const t1 = tracks[0];
-  const t2 = tracks[1];
-  if (t1) {
+  if (t1 && els.sideALabel && els.sideAQuota) {
     els.sideALabel.textContent = t1.profile_name || t1.profile_id;
-    els.sideAQuota.textContent = `${t1.today_delivered}/${t1.daily_limit}${t1.breaker_active ? " 暂停" : ""}`;
-  }
-  if (t2) {
-    els.sideBLabel.textContent = t2.profile_name || t2.profile_id;
-    els.sideBQuota.textContent = `${t2.today_delivered}/${t2.daily_limit}${t2.breaker_active ? " 暂停" : ""}`;
+    els.sideAQuota.textContent = `${t1.today_delivered}/${t1.daily_limit || 180}${t1.breaker_active ? " 暂停" : ""}`;
   }
 
   const st = state.data?.scrape_telemetry;
@@ -511,17 +577,14 @@ function renderWatchlistChips() {
 }
 
 function renderProfileSelectors() {
-  const list = state.egoProfiles.length
-    ? state.egoProfiles
-    : (state.data?.tracks || []).map((t) => ({ id: t.profile_id, name: t.profile_name }));
-  const current = els.scrapeMode.value || (state.data?.settings?.scan_mode === "single" ? `single:${list[0]?.id || "Profile 1"}` : "both");
-  const options = [
-    `<option value="both" ${current === "both" ? "selected" : ""}>双号轮刷（自动去重）</option>`,
-    ...list.map((p) => {
-      const v = `single:${p.id}`;
-      return `<option value="${esc(v)}" ${current === v ? "selected" : ""}>仅用 ${esc(profileDisplayName(p.id))}</option>`;
-    }),
-  ];
+  const tracks = state.data?.tracks || [];
+  const list = tracks.length
+    ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
+    : [{ id: getPrimaryProfileId(), name: "主力账号" }];
+  const options = list.map((p, idx) => {
+    const v = `single:${p.id}`;
+    return `<option value="${esc(v)}" ${idx === 0 ? "selected" : ""}>主力账号 · ${esc(profileDisplayName(p.id))}</option>`;
+  });
   els.scrapeMode.innerHTML = options.join("");
 }
 
@@ -566,17 +629,44 @@ function deliveryBadgeHtml(job) {
   return `<span class="muted" style="margin-left:auto;">${esc(STATUS_LABELS[job.status] || job.status)}</span>`;
 }
 
-function getFilteredSortedJobs() {
+function isVoiceOutboundJob(job = {}) {
+  if (typeof job.is_voice_outbound === "boolean") return job.is_voice_outbound;
+  const hay = `${job.job_title || ""}\n${job.jd_text || job.jd_snippet || ""}`;
+  const query = String(job.matched_query || "");
+  const strongVoice = /(?:AI|智能)?外呼|外呼机器人|语音机器人|智能音箱|语音助手|语音交互|智能语音|对话机器人|全双工|barge-in|freeswitch|sip\s*信令|voip|呼叫中心|语音合成|语音识别|语音唤醒|降噪.*语音|语音.*打断|asr.*tts|tts.*asr/i.test(hay);
+  const weakVoice = /\b(?:asr|tts|vad|wer|cer|sip|webrtc)\b|语音测试|音频测试|智能客服|声学测试/i.test(hay);
+  const fromVoiceSearch = /语音|外呼|音箱|ASR|TTS|呼叫中心|对话机器人|智能客服/.test(query);
+  return strongVoice || (weakVoice && (fromVoiceSearch || /ai|大模型|llm|机器人|音箱|智能体|agent|语音|对话/i.test(hay)));
+}
+
+function getJobsInActiveTab() {
   const all = state.data?.jobs || [];
-  let list = all.filter((j) => {
+  const activeProfileId = getPrimaryProfileId();
+  return all.filter((j) => {
+    const contacted = CONTACTED_STATUSES.has(j.status) || (Array.isArray(j.chat_messages) && j.chat_messages.length > 0);
+    if (contacted && j.assigned_profile_id !== activeProfileId && j.source_profile_id !== activeProfileId) return false;
     const isFiltered = j.filter_status === "FILTERED";
+    if (state.activeFilter === "FAVORITES") {
+      return Boolean(j.is_favorite) && j.filter_status !== "CHAT_ONLY";
+    }
     if (state.activeFilter === "FILTERED") {
-      if (!isFiltered) return false;
-    } else if (state.activeFilter === "CONTACTED") {
-      if (!CONTACTED_STATUSES.has(j.status)) return false;
-    } else {
-      if ((j.filter_status || "PASS") !== "PASS") return false;
-      if (state.activeFilter === "SALARY_IDEAL" && !j.match?.salary_fit?.highlighted) return false;
+      return isFiltered;
+    }
+    if (state.activeFilter === "CONTACTED") {
+      return CONTACTED_STATUSES.has(j.status);
+    }
+    if ((j.filter_status || "PASS") !== "PASS") return false;
+    if (state.activeFilter === "VOICE_AI") return isVoiceOutboundJob(j);
+    if (state.activeFilter === "SALARY_IDEAL") return Boolean(j.match?.salary_fit?.highlighted);
+    return true;
+  });
+}
+
+function getFilteredSortedJobs() {
+  let list = getJobsInActiveTab().filter((j) => {
+    if (state.cityFilter && state.cityFilter !== "all") {
+      const jc = String(j.city || "").replace(/市$/, "").trim();
+      if (jc !== state.cityFilter) return false;
     }
     if (state.commuteMaxMin !== "all") {
       const cap = Number(state.commuteMaxMin);
@@ -584,13 +674,20 @@ function getFilteredSortedJobs() {
       if (mins == null || mins > cap) return false;
     }
     if (state.searchText) {
-      const hay = `${j.job_title} ${j.company_name} ${j.matched_query || ""} ${j.jd_text || ""} ${j.industry || ""} ${j.filter_reason || ""}`.toLowerCase();
+      const hay = `${j.job_title} ${j.company_name} ${j.city || ""} ${j.matched_query || ""} ${j.jd_text || j.jd_snippet || ""} ${j.industry || ""} ${j.filter_reason || ""}`.toLowerCase();
       if (!hay.includes(state.searchText)) return false;
     }
     return true;
   });
 
-  if (state.sortBy === "match") {
+  if (state.sortBy === "fav") {
+    list = [...list].sort((a, b) =>
+      (Number(Boolean(b.is_favorite)) - Number(Boolean(a.is_favorite))) ||
+      (b.match_score || 0) - (a.match_score || 0) ||
+      (b.match?.salary_fit?.rank || 0) - (a.match?.salary_fit?.rank || 0) ||
+      b.id - a.id
+    );
+  } else if (state.sortBy === "match") {
     list = [...list].sort((a, b) =>
       (b.match_score || 0) - (a.match_score || 0) ||
       (b.match?.salary_fit?.rank || 0) - (a.match?.salary_fit?.rank || 0) ||
@@ -694,6 +791,39 @@ function renderDeliveryAttemptRows() {
   });
 }
 
+async function toggleJobFavorite(jobId) {
+  const job = (state.data?.jobs || []).find((x) => x.id === jobId);
+  if (!job) return;
+  const nextFav = !Boolean(job.is_favorite);
+  job.is_favorite = nextFav;
+  const cached = state.jobDetailCache.get(jobId);
+  if (cached) cached.is_favorite = nextFav;
+  renderSidebarSummary();
+  renderJobList();
+  if (state.selectedJobId === jobId) {
+    const inspBtn = document.getElementById("insp-fav-btn");
+    if (inspBtn) {
+      inspBtn.className = `btn ${nextFav ? "btn-fav-active" : "btn-secondary"} btn-xs`;
+      inspBtn.textContent = nextFav ? "★ 已收藏" : "☆ 收藏岗位";
+    }
+  }
+  els.liveLogLatest.textContent = nextFav
+    ? `⭐ 已收藏「${job.company_name} · ${job.job_title}」，点击顶部「⭐ 已收藏」可快速查看`
+    : `已取消收藏「${job.company_name} · ${job.job_title}」`;
+  try {
+    await api(`/api/jobs/${jobId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ is_favorite: nextFav, lightweight: true }),
+    });
+  } catch (err) {
+    job.is_favorite = !nextFav;
+    if (cached) cached.is_favorite = !nextFav;
+    renderSidebarSummary();
+    renderJobList();
+    alert(`收藏操作失败：${err.message}`);
+  }
+}
+
 function renderJobList() {
   if (state.activeFilter === "DELIVERY_LOGS") {
     renderDeliveryAttemptRows();
@@ -701,7 +831,7 @@ function renderJobList() {
   }
   const jobs = getFilteredSortedJobs();
   if (jobs.length === 0) {
-    els.jobListPane.innerHTML = `<div class="empty-state">当前分类下暂无岗位。</div>`;
+    els.jobListPane.innerHTML = `<div class="empty-state">${state.activeFilter === "FAVORITES" ? "暂无收藏岗位，点击任意岗位标题旁的 ☆ 或详情右上角「☆ 收藏岗位」即可加入收藏夹。" : "当前分类下暂无岗位。"}</div>`;
     return;
   }
 
@@ -709,23 +839,31 @@ function renderJobList() {
     .map((j) => {
       const selected = j.id === state.selectedJobId;
       const checked = state.batchSelectedIds.has(j.id);
+      const isFav = Boolean(j.is_favorite);
       const adv = j.apply_advice || j.match?.apply_advice || "REVISE_FIRST";
       const salaryIdeal = j.filter_status !== "FILTERED" && Boolean(j.match?.salary_fit?.highlighted);
-      const locSub = j.area_district || (j.work_address ? j.work_address.slice(0, 14) : "");
+      const cityPrefix = String(j.city || "").replace(/市$/, "").trim();
+      const areaOnly = j.area_district || (j.work_address ? j.work_address.slice(0, 14) : "");
+      const locSub = cityPrefix && areaOnly && !areaOnly.startsWith(cityPrefix) ? `${cityPrefix}·${areaOnly}` : (areaOnly || cityPrefix);
+      const voiceBadge = isVoiceOutboundJob(j) ? `<span class="meta-pill" style="background:rgba(15,118,110,0.12);color:var(--accent-teal);">🎙️ 语音/外呼</span>` : "";
       const rowBtn = `
-        <button type="button" class="job-row ${salaryIdeal ? "job-row-salary-ideal" : ""}" role="option" aria-selected="${selected}" data-select-job="${j.id}">
+        <div class="job-row ${salaryIdeal ? "job-row-salary-ideal" : ""}" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
           <div class="job-row-top">
-            <span class="job-row-title">${esc(j.job_title)}</span>
+            <div class="job-row-title-wrap">
+              <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}">${isFav ? "★" : "☆"}</button>
+              <span class="job-row-title">${esc(j.job_title)}</span>
+            </div>
             <span class="job-row-salary ${salaryIdeal ? "is-ideal" : ""}">${esc(j.salary_range || "面议")}</span>
           </div>
           <div class="job-row-sub">${esc(j.company_name)}${locSub ? ` · ${esc(locSub)}` : ""} · ${esc(j.experience_req || "经验不限")} · ${esc(j.recruiter_active || j.recruiter_title || "HR")}</div>
           <div class="job-row-meta">
             ${j.filter_status === "FILTERED" ? `<span class="meta-pill">${esc(j.filter_reason || "已过滤")}</span>` : adviceTagHtml(adv, j.match_score || 0)}
+            ${voiceBadge}
             ${commuteTagHtml(j)}
             ${zoneTagHtml(j.zone, j.risk_score)}
             <span style="margin-left:auto;">${deliveryBadgeHtml(j)}</span>
           </div>
-        </button>
+        </div>
       `;
       if (!state.batchMode) return rowBtn;
       return `
@@ -739,34 +877,46 @@ function renderJobList() {
     })
     .join("");
 
+  els.jobListPane.querySelectorAll("[data-toggle-fav]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleJobFavorite(Number(btn.dataset.toggleFav));
+    });
+  });
+
   els.jobListPane.querySelectorAll("[data-batch-chk]").forEach((chk) => {
     chk.addEventListener("change", () => {
       const id = Number(chk.dataset.batchChk);
       if (chk.checked) state.batchSelectedIds.add(id);
       else state.batchSelectedIds.delete(id);
+      state.batchQuickLimit = null;
       updateBatchBarUi();
     });
   });
 
   els.jobListPane.querySelectorAll("[data-select-job]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.selectedJobId = Number(btn.dataset.selectJob);
-      renderJobList();
-      renderInspector(true);
+    const activate = () => {
+      const nextId = Number(btn.dataset.selectJob);
+      if (state.selectedJobId !== nextId) {
+        const prevEl = els.jobListPane.querySelector('[data-select-job][aria-selected="true"]');
+        if (prevEl) prevEl.setAttribute("aria-selected", "false");
+        btn.setAttribute("aria-selected", "true");
+        state.selectedJobId = nextId;
+      }
+      renderInspector(false);
+    };
+    btn.addEventListener("click", activate);
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        activate();
+      }
     });
   });
 }
 
 function pickBestProfileForJob(job, tracks, profilePool) {
-  const prevSameCompany = (job.company_history || [])[0]?.profile_id;
-  if (prevSameCompany) return prevSameCompany;
-  const candidate = job.assigned_profile_id || job.source_profile_id || profilePool[0]?.id || "Profile 1";
-  const candTrack = tracks.find((t) => t.profile_id === candidate);
-  if (candTrack && !candTrack.breaker_active && (candTrack.today_delivered || 0) < (candTrack.daily_limit || 25)) {
-    return candidate;
-  }
-  const healthy = tracks.find((t) => !t.breaker_active && (t.today_delivered || 0) < (t.daily_limit || 25));
-  return healthy?.profile_id || candidate;
+  return tracks?.[0]?.profile_id || profilePool?.[0]?.id || getPrimaryProfileId();
 }
 
 async function renderInspector(fetchFresh = false) {
@@ -787,18 +937,25 @@ async function renderInspector(fetchFresh = false) {
     }
   }
 
-  if (fetchFresh) {
+  const targetId = job.id;
+  const cachedFull = !fetchFresh ? state.jobDetailCache.get(targetId) : null;
+  if (cachedFull) {
+    job = { ...cachedFull, is_favorite: Boolean(job.is_favorite) };
+  } else {
     try {
-      job = await api(`/api/jobs/${job.id}`);
+      const fresh = await api(`/api/jobs/${targetId}`);
+      state.jobDetailCache.set(targetId, fresh);
+      if (state.selectedJobId !== targetId) return;
+      job = fresh;
     } catch {}
   }
 
   const settings = state.data?.settings || {};
   const tracks = state.data?.tracks || [];
   const resumeImg = state.data?.resume_image || { exists: false };
-  const profilePool = state.egoProfiles.length
-    ? state.egoProfiles
-    : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
+  const profilePool = tracks.length
+    ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
+    : [{ id: getPrimaryProfileId(), name: "主力账号" }];
   const preferredProfile = pickBestProfileForJob(job, tracks, profilePool);
 
   const matchObj = job.match || {};
@@ -822,8 +979,7 @@ async function renderInspector(fetchFresh = false) {
   const rep = intel.reputation || {};
   const commute = job.commute || {};
   const lookupEntity = regName || job.company_name;
-  const sameAccountHistory = (job.company_history || []).find((h) => h.profile_id === preferredProfile);
-  const conflict = (job.company_history || []).find((h) => h.profile_id !== preferredProfile);
+  const sameAccountHistory = (job.company_history || []).find((h) => !h.profile_id || h.profile_id === preferredProfile);
 
   const defaultAutoSend = settings.deliver_auto_send !== "false";
   const defaultSendImg = settings.deliver_send_image !== "false" && resumeImg.exists;
@@ -842,8 +998,10 @@ async function renderInspector(fetchFresh = false) {
         ${adviceTagHtml(applyAdvice, job.match_score || 0)}
         ${commuteTagHtml(job)}
         ${zoneTagHtml(job.zone, job.risk_score)}
+        <button type="button" class="btn ${job.is_favorite ? "btn-fav-active" : "btn-secondary"} btn-xs" id="insp-fav-btn">${job.is_favorite ? "★ 已收藏" : "☆ 收藏岗位"}</button>
         ${alreadyContacted ? `<button type="button" class="btn btn-primary btn-xs" id="insp-open-followup">💬 连续沟通/回复模板</button>` : ""}
-        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-page">在 Ego 打开</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-chrome" title="直接用本地 Google Chrome 打开查看 JD，不启动 Ego 引擎">🌐 谷歌看 JD</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="insp-open-page" title="使用已登录的 Ego 浏览器打开岗位页">在 Ego 打开</button>
         ${job.filter_status === "FILTERED" ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-restore-btn">放回精选</button>` : `<button type="button" class="btn btn-ghost btn-xs" id="insp-filter-out-btn">移入杂岗</button>`}
         <button type="button" class="btn btn-ghost btn-xs" id="insp-ban-btn">拉黑公司</button>
       </div>
@@ -851,8 +1009,7 @@ async function renderInspector(fetchFresh = false) {
 
     ${job.filter_status === "FILTERED" ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>已过滤原因：</strong>${esc(job.filter_reason || "非目标岗位")}</span></div>` : ""}
     ${job.blacklisted ? `<div class="conflict-alert">黑名单公司拦截：${esc(job.blacklisted.company_name)}（${esc(job.blacklisted.reason)}）</div>` : ""}
-    ${conflict ? `<div class="conflict-alert">防撞车提醒：该公司曾使用 ${esc(conflict.profile_id)} 联系过（${esc((conflict.created_at || "").slice(0, 10))}），建议切换为同一账号避免重复打招呼。</div>` : ""}
-    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>🛡️ 防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(sameAccountHistory?.profile_id || preferredProfile) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认，若仅需发送图片简历请点「🖼️ 补发图片简历」。</span></div>` : ""}
+    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>🛡️ 防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认，若仅需发送图片简历请点「🖼️ 补发图片简历」。</span></div>` : ""}
 
     <div class="inspector-tabs" role="tablist" aria-label="岗位详情切换">
       <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">一键打招呼与岗位详情</button>
@@ -889,7 +1046,7 @@ async function renderInspector(fetchFresh = false) {
                 <select id="insp-profile-select" class="input-compact">
                   ${profilePool.map((p) => {
                     const tr = tracks.find((t) => t.profile_id === p.id);
-                    const qTxt = tr ? ` ${tr.today_delivered}/${tr.daily_limit}` : "";
+                    const qTxt = tr ? ` ${tr.today_delivered}/${tr.daily_limit || 180}` : "";
                     return `<option value="${esc(p.id)}" ${p.id === preferredProfile ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
                   }).join("")}
                 </select>
@@ -1150,6 +1307,19 @@ async function renderInspector(fetchFresh = false) {
     openFollowupModal(job.id, document.getElementById("insp-profile-select")?.value || preferredProfile);
   });
 
+  document.getElementById("insp-fav-btn")?.addEventListener("click", () => {
+    toggleJobFavorite(job.id);
+  });
+
+  document.getElementById("insp-open-chrome")?.addEventListener("click", async () => {
+    try {
+      const res = await api(`/api/jobs/${job.id}/open-chrome`, { method: "POST", body: "{}" });
+      els.liveLogLatest.textContent = `🌐 已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`;
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
   document.getElementById("insp-open-page").addEventListener("click", async () => {
     const profileId = document.getElementById("insp-profile-select").value;
     setWorkerBusy(true, `正在用 ${profileId} 打开岗位原网页...`);
@@ -1205,12 +1375,8 @@ async function renderInspector(fetchFresh = false) {
 
   const executeDelivery = async ({ onlySendImage = false } = {}) => {
     const profileId = document.getElementById("insp-profile-select").value;
-    const chosenConflict = (job.company_history || []).find((h) => h.profile_id !== profileId);
-    if (chosenConflict && !confirm(`该公司此前已用 ${chosenConflict.profile_id} 联系过，确定改用 ${profileId} 重复触达吗？`)) {
-      return;
-    }
-    const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || (job.company_history || []).some((h) => h.profile_id === profileId));
-    if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileId}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？\n\n（如果只是补发简历图片，请点取消并直接点击左侧「🖼️ 补发图片简历」）`)) {
+    const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || (job.company_history || []).some((h) => !h.profile_id || h.profile_id === profileId));
+    if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？\n\n（如果只是补发简历图片，请点取消并直接点击左侧「🖼️ 补发图片简历」）`)) {
       return;
     }
     const autoSend = onlySendImage ? true : autoSendChk.checked;
@@ -1227,7 +1393,6 @@ async function renderInspector(fetchFresh = false) {
           autoSend,
           sendImageResume,
           onlySendImage,
-          forceCrossTrack: Boolean(chosenConflict),
           forceRepeat: Boolean(sameRepeat),
         }),
       });
@@ -1270,9 +1435,9 @@ function renderResumes() {
     projects: [],
     education: [],
   };
-  const profilesList = state.egoProfiles.length
-    ? state.egoProfiles
-    : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
+  const profilesList = tracks.length
+    ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
+    : (state.egoProfiles.length ? state.egoProfiles : [{ id: getPrimaryProfileId(), name: "主力账号" }]);
 
   const avatarChar = (r.candidate_name || "简").trim().slice(0, 1);
   const degreeTxt = r.education?.[0]?.degree || "本科";
@@ -1466,8 +1631,6 @@ function renderResumes() {
       if (res.status === "VERIFICATION_REQUIRED") {
         showVerifyBanner(res);
       } else if (res.resume) {
-        const otherKey = r.track_key === "A" ? "B" : "A";
-        await api(`/api/resumes/${otherKey}`, { method: "POST", body: JSON.stringify(res.resume) }).catch(() => {});
         els.liveLogLatest.textContent = `已从 ${profileId} 同步最新在线简历`;
       }
       await refreshState();
@@ -1835,11 +1998,11 @@ function renderSettings() {
 
   els.tracksConfigList.innerHTML = tracks
     .map(
-      (t, idx) => `
+      (t) => `
       <div class="log-item">
         <div class="form-grid">
           <div class="field">
-            <span>Boss 账号 ${idx + 1} 备注名 ${t.breaker_active ? '<strong style="color:var(--red-fg)">(今日防封暂停)</strong>' : ""}</span>
+            <span>Boss 主力账号备注名 ${t.breaker_active ? '<strong style="color:var(--red-fg)">(今日防封暂停)</strong>' : ""}</span>
             <input type="text" value="${esc(t.profile_name)}" data-track-name="${esc(t.track_key)}">
           </div>
           <label class="field">
@@ -1849,8 +2012,8 @@ function renderSettings() {
             </select>
           </label>
           <label class="field">
-            <span>每日打招呼安全上限</span>
-            <input type="number" min="1" max="60" value="${esc(t.daily_limit)}" data-track-limit="${esc(t.track_key)}">
+            <span>每日打招呼安全上限（最高 180）</span>
+            <input type="number" min="1" max="180" value="${esc(t.daily_limit || 180)}" data-track-limit="${esc(t.track_key)}">
           </label>
           <div class="right-row">
             <button type="button" class="btn btn-secondary btn-xs" data-save-track="${esc(t.track_key)}">保存账号配置</button>
@@ -1868,7 +2031,7 @@ function renderSettings() {
       const sel = els.tracksConfigList.querySelector(`[data-track-profile="${k}"]`);
       const nameInput = els.tracksConfigList.querySelector(`[data-track-name="${k}"]`);
       const opt = sel.selectedOptions[0];
-      const limit = Number(els.tracksConfigList.querySelector(`[data-track-limit="${k}"]`).value) || 25;
+      const limit = Math.max(1, Math.min(180, Number(els.tracksConfigList.querySelector(`[data-track-limit="${k}"]`).value) || 180));
       await api(`/api/tracks/${k}`, {
         method: "POST",
         body: JSON.stringify({
@@ -1898,7 +2061,7 @@ function renderSettings() {
   if (form.scrape_max_jobs) form.scrape_max_jobs.value = settings.scrape_max_jobs || "10";
   form.daily_check_enabled.value = settings.daily_check_enabled || "true";
   form.daily_check_time.value = settings.daily_check_time || "09:30";
-  form.scan_mode.value = settings.scan_mode === "single" ? "single" : "both";
+  form.scan_mode.value = "single";
   form.filter_exp_mode.value = settings.filter_exp_mode || "prefer_1_3_allow_3_5";
   form.filter_exclude_intern.value = settings.filter_exclude_intern || "true";
   form.filter_exclude_non_qa.value = settings.filter_exclude_non_qa || "true";
@@ -2068,14 +2231,15 @@ function renderDeliveries() {
 
   if (els.deliveryProfileFilter) {
     const profiles = [...new Set(convs.map((c) => c.profile_id).filter(Boolean))];
-    const prev = state.deliveryProfile;
+    const prev = state.deliveryProfile || getPrimaryProfileId();
     els.deliveryProfileFilter.innerHTML = `<option value="ALL">全部账号</option>`
       + profiles.map((pid) => `<option value="${esc(pid)}" ${prev === pid ? "selected" : ""}>${esc(profileDisplayName(pid))}</option>`).join("");
   }
 
   const q = state.deliverySearch.trim().toLowerCase();
+  const profFilter = state.deliveryProfile || getPrimaryProfileId();
   const baseFiltered = convs.filter((c) => {
-    if (state.deliveryProfile !== "ALL" && c.profile_id !== state.deliveryProfile) return false;
+    if (profFilter !== "ALL" && c.profile_id !== profFilter) return false;
     if (state.deliveryMaterial === "TEXT_ONLY" && !(c.hasText && !c.hasImg)) return false;
     if (state.deliveryMaterial === "WITH_IMAGE" && !(c.hasText && c.hasImg)) return false;
     if (q) {
@@ -2390,7 +2554,7 @@ async function openFollowupModal(jobId, profileId) {
   const job = (state.data?.jobs || []).find((j) => j.id === jobId);
   if (!job) return;
   state.followupJobId = jobId;
-  state.followupProfileId = profileId || job.assigned_profile_id || job.source_profile_id || "Profile 1";
+  state.followupProfileId = profileId || getPrimaryProfileId();
   state.followupMessages = Array.isArray(job.chat_messages) ? [...job.chat_messages] : [];
   state.followupCanSendImg = false;
   state.followupAdvice = null;
@@ -2548,23 +2712,61 @@ els.followupSendBtn?.addEventListener("click", async () => {
 els.btnToggleBatch?.addEventListener("click", () => {
   if (state.batchRunning) return;
   state.batchMode = !state.batchMode;
+  if (!state.batchMode) state.batchQuickLimit = null;
   updateBatchBarUi();
   renderJobList();
+});
+
+document.querySelectorAll("[data-batch-top]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (state.batchRunning) return;
+    const limit = Math.max(1, Number(btn.dataset.batchTop) || 20);
+    const picked = getBatchSelectableJobs().slice(0, limit);
+    state.batchSelectedIds = new Set(picked.map((j) => j.id));
+    state.batchQuickLimit = limit;
+    updateBatchBarUi();
+    renderJobList();
+    els.liveLogLatest.textContent = picked.length > 0
+      ? `☑️ 已按当前排序选中前 ${picked.length} 个待沟通岗位`
+      : "当前筛选条件下暂无可批量打招呼的待沟通岗位";
+  });
 });
 
 els.btnBatchSelectNew?.addEventListener("click", () => {
-  const visible = getFilteredSortedJobs();
-  for (const j of visible) {
-    if (j.filter_status === "FILTERED" || j.blacklisted) continue;
-    if (CONTACTED_STATUSES.has(j.status) || (j.company_history || []).length > 0) continue;
+  if (state.batchRunning) return;
+  const selectable = getBatchSelectableJobs();
+  for (const j of selectable) {
     state.batchSelectedIds.add(j.id);
   }
+  state.batchQuickLimit = null;
   updateBatchBarUi();
   renderJobList();
 });
 
+els.btnBatchFavorite?.addEventListener("click", async () => {
+  if (state.batchRunning || state.batchSelectedIds.size === 0) return;
+  const ids = [...state.batchSelectedIds];
+  try {
+    const res = await api("/api/jobs/batch-favorite", {
+      method: "POST",
+      body: JSON.stringify({ jobIds: ids, is_favorite: true }),
+    });
+    if (res.state) {
+      state.data = res.state;
+      renderAll();
+    } else {
+      await refreshState();
+    }
+    els.liveLogLatest.textContent = `⭐ 已批量收藏 ${res.updated ?? ids.length} 个岗位，点击顶部「⭐ 已收藏」即可集中查看`;
+  } catch (err) {
+    alert(`批量收藏失败：${err.message}`);
+  }
+});
+
 els.btnBatchClear?.addEventListener("click", () => {
+  if (state.batchRunning) return;
   state.batchSelectedIds.clear();
+  state.batchQuickLimit = null;
   updateBatchBarUi();
   renderJobList();
 });
@@ -2579,16 +2781,21 @@ els.btnBatchStop?.addEventListener("click", () => {
 
 els.btnBatchDeliver?.addEventListener("click", async () => {
   if (state.batchRunning || state.batchSelectedIds.size === 0) return;
-  const visibleMap = new Map((state.data?.jobs || []).map((j) => [j.id, j]));
-  const targets = [...state.batchSelectedIds].map((id) => visibleMap.get(id)).filter(Boolean);
+  const visibleOrdered = getFilteredSortedJobs().filter((j) => state.batchSelectedIds.has(j.id));
+  const seenIds = new Set(visibleOrdered.map((j) => j.id));
+  const extraTargets = [...state.batchSelectedIds]
+    .filter((id) => !seenIds.has(id))
+    .map((id) => (state.data?.jobs || []).find((j) => j.id === id))
+    .filter(Boolean);
+  const targets = [...visibleOrdered, ...extraTargets];
   if (targets.length === 0) return;
 
   const templateStyle = els.batchTemplateStyle?.value || "auto";
   const styleLabel = els.batchTemplateStyle?.selectedOptions?.[0]?.textContent || templateStyle;
-  const chosenProfile = els.batchProfileSelect?.value || "auto";
+  const profileId = els.batchProfileSelect?.value || getPrimaryProfileId();
   const sendImageResume = Boolean(els.batchSendImgChk?.checked && state.data?.resume_image?.exists);
 
-  if (!confirm(`确认按「${styleLabel}」批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过/黑名单/跨号撞车公司将自动跳过，遇到验证立即暂停。`)) {
+  if (!confirm(`确认按「${styleLabel}」批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`)) {
     return;
   }
 
@@ -2604,24 +2811,21 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
   let verifyHalted = false;
 
   try {
-    const tracks = state.data?.tracks || [];
-    const profilePool = state.egoProfiles.length ? state.egoProfiles : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
-
     for (let i = 0; i < targets.length; i++) {
       if (state.batchAbortRequested) break;
       const latestJob = (state.data?.jobs || []).find((x) => x.id === targets[i].id) || targets[i];
       const stepLabel = `[${i + 1}/${targets.length}] ${latestJob.company_name} · ${latestJob.job_title}`;
+      const sameAccountContacted = (latestJob.company_history || []).some((h) => !h.profile_id || h.profile_id === profileId);
 
-      if (latestJob.blacklisted || CONTACTED_STATUSES.has(latestJob.status) || (latestJob.company_history || []).length > 0) {
+      if (latestJob.blacklisted || CONTACTED_STATUSES.has(latestJob.status) || sameAccountContacted) {
         skippedCount++;
         state.batchSelectedIds.delete(latestJob.id);
         if (els.batchProgressText) els.batchProgressText.textContent = `⏭️ ${stepLabel}：黑名单或此前已沟通，已自动防重跳过`;
         continue;
       }
 
-      const profileId = chosenProfile === "auto" ? pickBestProfileForJob(latestJob, tracks, profilePool) : chosenProfile;
       setWorkerBusy(true, `批量打招呼 ${stepLabel} (${profileId})`);
-      if (els.batchProgressText) els.batchProgressText.textContent = `🚀 正在投递 ${stepLabel}（话术：${styleLabel}，账号：${profileId}）...`;
+      if (els.batchProgressText) els.batchProgressText.textContent = `🚀 正在投递 ${stepLabel}（话术：${styleLabel}，账号：${profileDisplayName(profileId)}）...`;
 
       try {
         const res = await api(`/api/jobs/${latestJob.id}/deliver`, {
@@ -2644,7 +2848,7 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
         els.liveLogLatest.textContent = `${stepLabel}：${res.delivery?.message || "已发出"}`;
         await refreshState();
       } catch (err) {
-        if (/防重复|防撞车|黑名单/.test(err.message)) {
+        if (/防重复|黑名单/.test(err.message)) {
           skippedCount++;
           state.batchSelectedIds.delete(latestJob.id);
         } else {
@@ -2662,6 +2866,7 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
     }
   } finally {
     state.batchRunning = false;
+    state.batchQuickLimit = null;
     setWorkerBusy(false);
     await refreshState();
     const summary = verifyHalted
@@ -2774,10 +2979,9 @@ els.btnApplyUpdate.addEventListener("click", async () => {
 els.btnPatrol.addEventListener("click", async () => {
   const keywords = [...state.selectedWatchlist];
   if (keywords.length === 0) return alert("请至少勾选 1 个巡检岗位词");
-  const modeVal = els.scrapeMode.value;
-  const isSingle = modeVal.startsWith("single:");
-  const scanMode = isSingle ? "single" : "both";
-  const profileId = isSingle ? modeVal.slice("single:".length) : undefined;
+  const modeVal = els.scrapeMode.value || "";
+  const scanMode = "single";
+  const profileId = modeVal.startsWith("single:") ? modeVal.slice("single:".length) : getPrimaryProfileId();
 
   setWorkerBusy(true, `正在低速巡检 ${keywords.length} 类岗位...`);
   try {
@@ -2806,10 +3010,10 @@ els.btnPatrol.addEventListener("click", async () => {
 });
 
 els.btnScrape.addEventListener("click", async () => {
-  const modeVal = els.scrapeMode.value;
+  const modeVal = els.scrapeMode.value || "";
   const profileId = modeVal.startsWith("single:")
     ? modeVal.slice("single:".length)
-    : (state.egoProfiles[0]?.id || "Profile 1");
+    : getPrimaryProfileId();
   setWorkerBusy(true, "正在采集单关键词岗位...");
   try {
     const res = await api("/api/jobs/scrape", {

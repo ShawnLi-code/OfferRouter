@@ -253,13 +253,13 @@ export function evaluateJobRisk(job, intel = null, { blacklisted = null } = {}) 
 
   const risk_score = Math.max(0, Math.min(100, score));
   let zone = "GREEN";
-  let recommended_track = "B轨_绿区池";
+  let recommended_track = "常规直投";
   if (risk_score >= 60) {
     zone = "RED";
-    recommended_track = "A轨_真实日期版";
+    recommended_track = "高背调或外包_谨慎核对";
   } else if (risk_score >= 30) {
     zone = "YELLOW";
-    recommended_track = "先探底后定轨";
+    recommended_track = "建议探底确认";
   }
 
   if (intel?.registered_name && intel.registered_name !== job.company_name) {

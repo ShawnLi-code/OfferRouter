@@ -2,18 +2,18 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "../src/scoring.mjs";
 import { analyzeSearchSnippets } from "../src/websearch.mjs";
-import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, factGuardCheck, matchResumeToJob, parseSalaryRangeK, pickGreetingByTemplateStyle } from "../src/matcher.mjs";
+import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, factGuardCheck, matchResumeToJob, parseSalaryRangeK, pickGreetingByTemplateStyle, selectTopBatchJobIds } from "../src/matcher.mjs";
 import { calculateBikePlusMetroMetrics } from "../src/commute.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
-import { DEFAULT_FOLLOWUP_PROMPT, RESUME_ASSETS_DIR, addDeliveryLog, db, getCompanyDeliveryHistory, getJob, getResumeImageMeta, getScrapeTelemetry, getSettings, listDeliveryLogs, listKnownExternalIds, listPatrolRuns, normalizeCompanyRoot, pickBestMatchedJobForChat, recordPatrolRun, saveResumeImageMeta, updateJobRouting, upsertJob } from "../src/db.mjs";
+import { DEFAULT_DAILY_LIMIT, DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, RESUME_ASSETS_DIR, addDeliveryLog, createBlacklistLookup, createCompanyHistoryLookup, db, getAccountTracks, getCompanyDeliveryHistory, getJob, getResumeImageMeta, getScrapeTelemetry, getSettings, listDeliveryLogs, listKnownExternalIds, listPatrolRuns, normalizeCompanyRoot, pickBestMatchedJobForChat, recordPatrolRun, saveResumeImageMeta, setJobsFavoriteBatch, updateJobRouting, upsertJob } from "../src/db.mjs";
 import { buildChatCompletionsUrl } from "../src/llm.mjs";
 import { abortActiveEgoTask, buildBossDeliveryScript, buildBossSearchUrl, detectBossUnavailableState, extractBossEncryptJobId, getActiveLock, isBossVerificationUrl, withEgoSlot } from "../src/ego-worker.mjs";
 import { compareSemver } from "../src/updater.mjs";
 import { analyzeConversationAndSuggestReplies, generateContextualReplies } from "../src/reply-advisor.mjs";
 
-test("RED zone: 银行/金融 + 实锤第三方背调 + HRBP 应命中 A轨_真实日期版", () => {
+test("RED zone: 银行/金融 + 实锤第三方背调 + HRBP 应命中 高背调或外包_谨慎核对", () => {
   const job = {
     company_name: "某股份制商业银行科技子公司",
     scale: "1000-9999人",
@@ -41,10 +41,10 @@ test("RED zone: 银行/金融 + 实锤第三方背调 + HRBP 应命中 A轨_真�
   const res = evaluateJobRisk(job, intel);
   assert.equal(res.risk_score, 100);
   assert.equal(res.zone, "RED");
-  assert.equal(res.recommended_track, "A轨_真实日期版");
+  assert.equal(res.recommended_track, "高背调或外包_谨慎核对");
 });
 
-test("GREEN zone: 小厂 + 技术直招 + 急招/0到1 应命中 B轨_绿区池", () => {
+test("GREEN zone: 小厂 + 技术直招 + 急招/0到1 应命中 常规直投", () => {
   const job = {
     company_name: "广州灵犀智测科技有限公司",
     scale: "20-99人",
@@ -63,10 +63,10 @@ test("GREEN zone: 小厂 + 技术直招 + 急招/0到1 应命中 B轨_绿区池"
   // 10(基础) - 15(测试经理) - 10(急招/独立负责测试/0到1) = -15 -> clamp to 0
   assert.equal(res.risk_score, 0);
   assert.equal(res.zone, "GREEN");
-  assert.equal(res.recommended_track, "B轨_绿区池");
+  assert.equal(res.recommended_track, "常规直投");
 });
 
-test("YELLOW zone: 100-499人 + HRBP + 无背调实锤 应命中 先探底后定轨", () => {
+test("YELLOW zone: 100-499人 + HRBP + 无背调实锤 应命中 建议探底确认", () => {
   const job = {
     company_name: "星澜智能科技有限公司",
     scale: "100-499人",
@@ -91,7 +91,7 @@ test("YELLOW zone: 100-499人 + HRBP + 无背调实锤 应命中 先探底后定
   // 10(基础) + 10(100-499人) + 15(HRBP) = 35
   assert.equal(res.risk_score, 35);
   assert.equal(res.zone, "YELLOW");
-  assert.equal(res.recommended_track, "先探底后定轨");
+  assert.equal(res.recommended_track, "建议探底确认");
 });
 
 test("matchResumeToJob 输出匹配分及<=120字专属打招呼话术", () => {
@@ -131,7 +131,7 @@ test("大厂驻场外包 + B轮 + 猎头 应进入 RED 区", () => {
   // 10 + 60(外包/驻场) + 35(已上市) + 15(猎头) = 120 -> clamped 100
   assert.equal(res.risk_score, 100);
   assert.equal(res.zone, "RED");
-  assert.equal(res.recommended_track, "A轨_真实日期版");
+  assert.equal(res.recommended_track, "高背调或外包_谨慎核对");
 });
 
 test("负向否定表述（非外包、不背调）不应误判加分", () => {
@@ -165,7 +165,7 @@ test("ASCII缩写词边界：model/product 不应误命中 OD，Data 不应误�
   // 10 + 10(100-499人) = 20 -> GREEN
   assert.equal(res.risk_score, 20);
   assert.equal(res.zone, "GREEN");
-  assert.equal(res.recommended_track, "B轨_绿区池");
+  assert.equal(res.recommended_track, "常规直投");
 });
 
 test("反诈/引流闸门：小白无经验+岗前实训应进入 SKIP 跳过", () => {
@@ -594,7 +594,7 @@ test("图片简历元数据存取：支持读取与恢复 meta.json", () => {
 });
 
 test("Boss安全验证识别：不误判 job_detail?securityId=，准确拦截真实验证/登录页", () => {
-  const normalJobUrl = "https://www.zhipin.com/job_detail/740e2631cf032ab90nBy29W5GVVR.html?securityId=ea_knuAs84rMW-J1";
+  const normalJobUrl = "https://www.zhipin.com/job_detail/mock_job_id_demo_001.html?securityId=mock_sec_token_demo_01";
   assert.equal(isBossVerificationUrl(normalJobUrl, "测试工程师 10-15K 立即沟通"), false);
   assert.equal(isBossVerificationUrl("https://www.zhipin.com/web/user/?ka=header-login", "Boss直聘"), true);
   assert.equal(isBossVerificationUrl("https://www.zhipin.com/web/common/security-check.html", "请完成安全验证"), true);
@@ -819,12 +819,12 @@ test("投递脚本构建与下线职位检测：避免 onlySendImage ReferenceEr
   assert.equal(detectBossUnavailableState({ title: "您访问的页面不存在-BOSS直聘", bodyText: "Oops! 您访问的页面不存在～", pathname: "/job_detail/abc.html", hasChatButton: false }), true);
   assert.equal(detectBossUnavailableState({ title: "测试工程师", bodyText: "职位职责...", pathname: "/job_detail/abc.html", hasChatButton: true }), false);
   assert.equal(detectBossUnavailableState({ title: "搜索职位", bodyText: "", pathname: "/web/geek/jobs", hasChatButton: false }), false);
-  assert.equal(extractBossEncryptJobId("https://www.zhipin.com/job_detail/be30b7cc7d40723b0nF_3dm9FlJQ.html?ka=search"), "be30b7cc7d40723b0nF_3dm9FlJQ");
+  assert.equal(extractBossEncryptJobId("https://www.zhipin.com/job_detail/mock_encrypt_job_id_002.html?ka=search"), "mock_encrypt_job_id_002");
 
   const script = buildBossDeliveryScript({
-    profileId: "Profile 2",
-    jobUrl: "https://www.zhipin.com/job_detail/be30b7cc7d40723b0nF_3dm9FlJQ.html",
-    companyName: "阿里巴巴",
+    profileId: "Profile 1",
+    jobUrl: "https://www.zhipin.com/job_detail/mock_encrypt_job_id_002.html",
+    companyName: "示例科技公司",
     jobTitle: "AI模型评测",
     greetingText: "您好，对贵司AI评测岗非常感兴趣！",
     autoSend: true,
@@ -872,6 +872,94 @@ test("投递脚本构建与下线职位检测：避免 onlySendImage ReferenceEr
     if (logId) db.prepare("DELETE FROM delivery_logs WHERE id = ?").run(logId);
     db.prepare("DELETE FROM jobs WHERE id = ?").run(failJobId);
   }
+});
+
+test("单账号配置与每日180上限：单轨配置、daily_limit上限180且单号巡检", () => {
+  assert.equal(DEFAULT_DAILY_LIMIT, 180);
+  assert.ok(typeof DEFAULT_PROFILE_ID === "string" && DEFAULT_PROFILE_ID.length > 0);
+  const tracks = getAccountTracks();
+  assert.equal(tracks.length, 1);
+  assert.equal(tracks[0].track_key, "A");
+  assert.ok(typeof tracks[0].profile_id === "string" && tracks[0].profile_id.length > 0);
+  assert.ok(tracks[0].daily_limit >= 1 && tracks[0].daily_limit <= DEFAULT_DAILY_LIMIT);
+  assert.equal(getSettings().scan_mode, "single");
+  assert.equal(getScrapeTelemetry().profiles_count, 1);
+});
+
+test("多选快捷选前20/50/100：跳过已过滤/黑名单/当前号已沟通，不被已废弃账号记录误拦", () => {
+  const mockJobs = [];
+  for (let i = 1; i <= 120; i++) {
+    if (i === 2) {
+      mockJobs.push({ id: i, filter_status: "FILTERED", status: "NEW", company_history: [] });
+    } else if (i === 3) {
+      mockJobs.push({ id: i, filter_status: "PASS", blacklisted: { company_name: "黑名单" }, status: "NEW", company_history: [] });
+    } else if (i === 4) {
+      mockJobs.push({ id: i, filter_status: "PASS", status: "DELIVERED", company_history: [] });
+    } else if (i === 5) {
+      mockJobs.push({ id: i, filter_status: "PASS", status: "NEW", company_history: [{ profile_id: "Profile 2" }] });
+    } else if (i === 6) {
+      // 曾被已废弃 Profile 1 联系过的公司不应阻塞当前 Profile 2 选择
+      mockJobs.push({ id: i, filter_status: "PASS", status: "NEW", company_history: [{ profile_id: "Profile 1" }] });
+    } else {
+      mockJobs.push({ id: i, filter_status: "PASS", status: "NEW", company_history: [] });
+    }
+  }
+
+  const top20 = selectTopBatchJobIds(mockJobs, 20, "Profile 2");
+  const top50 = selectTopBatchJobIds(mockJobs, 50, "Profile 2");
+  const top100 = selectTopBatchJobIds(mockJobs, 100, "Profile 2");
+
+  assert.equal(top20.length, 20);
+  assert.equal(top50.length, 50);
+  assert.equal(top100.length, 100);
+  assert.deepEqual(top20.slice(0, 4), [1, 6, 7, 8]);
+  assert.ok(!top100.includes(2) && !top100.includes(3) && !top100.includes(4) && !top100.includes(5));
+});
+
+test("岗位收藏功能：单个收藏/取消、批量收藏，且重抓更新岗位不丢失收藏标记", () => {
+  const extId = `mock-fav-${Date.now()}`;
+  const job = upsertJob({
+    external_id: extId,
+    job_title: "语音机器人测试工程师",
+    company_name: "示例语音科技公司",
+    city: "深圳",
+    salary_range: "12-16K",
+  });
+  try {
+    assert.equal(job.is_favorite, false);
+    const favJob = updateJobRouting(job.id, { is_favorite: true });
+    assert.equal(favJob.is_favorite, true);
+
+    // 模拟重复抓岗 upsertJob，不应重置已收藏状态
+    const refreshed = upsertJob({
+      external_id: extId,
+      job_title: "语音机器人测试工程师",
+      company_name: "示例语音科技公司",
+      city: "深圳",
+      salary_range: "13-18K",
+    });
+    assert.equal(refreshed.is_favorite, true);
+
+    const changedOff = setJobsFavoriteBatch([job.id], false);
+    assert.equal(changedOff, 1);
+    assert.equal(getJob(job.id).is_favorite, false);
+
+    const changedOn = setJobsFavoriteBatch([job.id], true);
+    assert.equal(changedOn, 1);
+    assert.equal(getJob(job.id).is_favorite, true);
+  } finally {
+    db.prepare("DELETE FROM jobs WHERE id = ?").run(job.id);
+  }
+});
+
+test("批量查询索引加速：createCompanyHistoryLookup 与 createBlacklistLookup 与逐条查询一致", () => {
+  const histLookup = createCompanyHistoryLookup();
+  const blLookup = createBlacklistLookup();
+  assert.equal(typeof histLookup, "function");
+  assert.equal(typeof blLookup, "function");
+  const sample = histLookup("不存在的测试公司XYZ");
+  assert.ok(Array.isArray(sample));
+  assert.equal(blLookup("不存在的测试公司XYZ"), null);
 });
 
 

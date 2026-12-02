@@ -36,8 +36,22 @@ export const CAPABILITY_TAXONOMY = [
   { key: "RAG/知识库", cluster: "ai_eval", weight: 1.5, aliases: ["rag", "知识库", "向量库", "向量检索", "milvus", "chromadb", "embedding"] },
   { key: "Prompt/提示词", cluster: "ai_eval", weight: 1.5, aliases: ["prompt", "提示词", "prompt调优", "提示词工程", "上下文工程"] },
   { key: "Agent/工作流", cluster: "ai_eval", weight: 1.4, aliases: ["agent", "智能体", "dify", "langchain", "coze", "工作流"] },
+  { key: "语音/外呼/实时交互", cluster: "ai_eval", weight: 1.7, aliases: ["外呼", "语音机器人", "语音交互", "智能音箱", "智能语音", "语音助手", "asr", "tts", "vad", "barge-in", "打断", "唤醒", "sip", "voip", "freeswitch", "webrtc", "全双工", "wer", "cer", "ttfa", "首响", "呼叫中心", "对话机器人", "智能客服", "声学"] },
   { key: "AI训练/微调标注", cluster: "ai_eval", weight: 1.3, aliases: ["ai训练", "语料", "标注", "sft", "rlhf", "微调", "数据集", "质检"] },
 ];
+
+export function isVoiceOutboundJob(job = {}) {
+  const title = String(job.job_title || "");
+  const jd = String(job.jd_text || "");
+  const query = String(job.matched_query || "");
+  const hay = `${title}\n${jd}`;
+  const strongVoice = /(?:AI|智能)?外呼|外呼机器人|语音机器人|智能音箱|语音助手|语音交互|智能语音|对话机器人|全双工|barge-in|freeswitch|sip\s*信令|voip|呼叫中心|语音合成|语音识别|语音唤醒|降噪.*语音|语音.*打断|asr.*tts|tts.*asr/i.test(hay);
+  const weakVoice = /\b(?:asr|tts|vad|wer|cer|sip|webrtc)\b|语音测试|音频测试|智能客服|声学测试/i.test(hay);
+  const fromVoiceSearch = /语音|外呼|音箱|ASR|TTS|呼叫中心|对话机器人|智能客服/.test(query);
+  if (strongVoice) return true;
+  if (weakVoice && (fromVoiceSearch || /ai|大模型|llm|机器人|音箱|智能体|agent|语音|对话/i.test(hay))) return true;
+  return false;
+}
 
 const CLUSTER_LABELS = {
   core_qa: "功能与全流程质量保障",
@@ -214,16 +228,47 @@ export function evaluateSalaryFit(salaryText = "", settings = {}) {
   };
 }
 
-function detectExplicitRemoteCity(job, targetCityName = "广州") {
-  const target = String(targetCityName || "广州").replace(/市$/, "").trim();
-  if (!target) return "";
+function parseAllowedCities(targetCityOrSettings = "广州") {
+  if (Array.isArray(targetCityOrSettings)) {
+    return targetCityOrSettings.map((c) => String(c || "").replace(/市$/, "").trim()).filter(Boolean);
+  }
+  if (targetCityOrSettings && typeof targetCityOrSettings === "object") {
+    const rawExpected = targetCityOrSettings.expected_cities;
+    if (rawExpected) {
+      let arr = [];
+      if (Array.isArray(rawExpected)) arr = rawExpected;
+      else {
+        try {
+          const parsed = JSON.parse(String(rawExpected));
+          if (Array.isArray(parsed)) arr = parsed;
+        } catch {
+          arr = String(rawExpected).split(/[,，、\s]+/);
+        }
+      }
+      const cleaned = arr.map((c) => String(c || "").replace(/市$/, "").trim()).filter(Boolean);
+      if (cleaned.length > 0) return [...new Set(cleaned)];
+    }
+    const single = String(targetCityOrSettings.search_city_name || "广州").replace(/市$/, "").trim();
+    return single ? [single] : [];
+  }
+  const single = String(targetCityOrSettings || "广州").replace(/市$/, "").trim();
+  return single ? [single] : [];
+}
+
+function detectExplicitRemoteCity(job, targetCityOrSettings = "广州") {
+  const allowed = parseAllowedCities(targetCityOrSettings);
+  if (allowed.length === 0) return "";
+  const allowedSet = new Set(allowed);
   const title = String(job.job_title || "");
   const jdHead = String(job.jd_text || "").slice(0, 260);
   const workAddr = String(job.work_address || "").trim();
+  const jobCity = String(job.city || "").replace(/市$/, "").trim();
 
-  const knownCities = ["北京", "上海", "深圳", "杭州", "成都", "武汉", "南京", "苏州", "芜湖", "西安", "重庆", "长沙", "天津", "青岛", "厦门", "合肥", "郑州"];
-  const others = knownCities.filter((c) => c !== target);
+  const knownCities = ["北京", "上海", "广州", "深圳", "杭州", "成都", "武汉", "南京", "苏州", "芜湖", "西安", "重庆", "长沙", "天津", "青岛", "厦门", "合肥", "郑州"];
+  const others = knownCities.filter((c) => !allowedSet.has(c));
+  if (others.length === 0) return "";
   const othersAlternation = others.join("|");
+  const containsAllowed = (text) => allowed.some((c) => text.includes(c));
 
   // 1) 标题或JD明确标注 base / 工作地点在外地
   const explicitRe = new RegExp(`(?:base|工作地点|办公地点|驻地|常驻)[:：\\s【\\(]*?(?:在)?(${othersAlternation})`, "i");
@@ -231,17 +276,18 @@ function detectExplicitRemoteCity(job, targetCityName = "广州") {
   if (titleMatch?.[1]) return titleMatch[1];
 
   const jdMatch = jdHead.match(explicitRe);
-  if (jdMatch?.[1] && !jdHead.includes(target)) return jdMatch[1];
+  if (jdMatch?.[1] && !containsAllowed(jdHead)) return jdMatch[1];
 
-  // 2) 标题直接指明异地分公司招聘，且无本地地址
+  // 2) 标题直接指明异地分公司招聘，且无期望城市地址
   const titleCityMatch = title.match(new RegExp(`(${othersAlternation})(?:公司|翻译|项目|分部|研发)?[|｜·]`));
-  if (titleCityMatch?.[1] && !workAddr.includes(target)) return titleCityMatch[1];
+  if (titleCityMatch?.[1] && !containsAllowed(workAddr) && !allowedSet.has(jobCity)) return titleCityMatch[1];
 
-  // 3) 已解析的工作地址明确落入外地城市
-  if (workAddr && !workAddr.includes(target)) {
+  // 3) 已解析的工作地址或岗位城市明确落入非期望城市
+  if (workAddr && !containsAllowed(workAddr)) {
     const addrCity = others.find((c) => workAddr.includes(`${c}市`) || workAddr.startsWith(c));
     if (addrCity) return addrCity;
   }
+  if (jobCity && others.includes(jobCity)) return jobCity;
   return "";
 }
 
@@ -326,8 +372,11 @@ export function evaluateJobEligibility(job, settings = {}) {
 
   // 2. 非测试类杂岗过滤
   if (excludeNonQa) {
-    // A. 硬件 / 驾驶路测 / 车身域整车 / 电子实验室 / 动环电力 / 纯低壁垒标注市场测评
-    const offDomainHardware = /自动驾驶.*测试|智能驾驶测试|试驾|安全员|路测员|开车测试|车身域|整车集成|电子元器件|实验室|动环|电力监控|电磁兼容|EMC|安规|射频测试|硬件测试|老化测试|仪器仪表/.test(`${title}\n${jd.slice(0, 400)}`);
+    // A. 硬件 / 驾驶路测 / 车身域整车 / 电子实验室 / 动环电力 / 纯低壁垒标注市场测评（保留智能音箱/语音AI/音频机器人软硬件联动测试）
+    const voiceAiHardwareException = isVoiceOutboundJob(job) || /音箱|语音|音频|声学|ASR|TTS|唤醒|打断|外呼|对话机器人/i.test(`${title}\n${jd.slice(0, 500)}`);
+    const hardNonVoiceHardware = /自动驾驶.*测试|智能驾驶测试|试驾|安全员|路测员|开车测试|车身域|整车集成|电子元器件|动环|电力监控|电磁兼容|EMC|安规|老化测试|仪器仪表/.test(`${title}\n${jd.slice(0, 400)}`);
+    const softHardwareOnly = /实验室|射频测试|硬件测试/.test(`${title}\n${jd.slice(0, 400)}`) && !voiceAiHardwareException;
+    const offDomainHardware = hardNonVoiceHardware || softHardwareOnly;
     if (offDomainHardware) {
       return {
         eligible: false,
@@ -439,15 +488,17 @@ export function evaluateJobEligibility(job, settings = {}) {
     };
   }
 
-  // 2.6 异地/跨城工作地过滤（防止 Boss 搜索混入 base杭州/北京/芜湖/外市工作地）
+  // 2.6 异地/跨城工作地过滤（支持单城或多期望城市白名单）
   if (excludeRemote) {
-    const remoteCity = detectExplicitRemoteCity(job, targetCityName);
+    const remoteCity = detectExplicitRemoteCity(job, settings);
     if (remoteCity) {
+      const allowedList = parseAllowedCities(settings);
+      const allowedText = allowedList.length > 1 ? "期望城市" : (allowedList[0] || targetCityName);
       return {
         eligible: false,
         filter_status: "FILTERED",
         filter_category: "REMOTE_CITY",
-        filter_reason: `已过滤·非${targetCityName}工作地（检测到「${remoteCity}」）`,
+        filter_reason: `已过滤·非${allowedText}工作地（检测到「${remoteCity}」）`,
         qa_relevance: qaRelevance,
         exp_tier: "REMOTE",
         exp_badge: `异地·${remoteCity}`,
@@ -610,8 +661,8 @@ export function matchResumeToJob(job, resume, settings = {}) {
   let expPts = 10;
   let expNote = "经验要求契合（1-3年/不限黄金档）";
   if (reqExp.min >= 5) {
-    expPts = 1;
-    expNote = `经验门槛超档（要求 ${reqExp.label}，当前 ${candYears}年经验）`;
+    expPts = 10;
+    expNote = `经验要求 ${reqExp.label}（按不限处理）`;
   } else if (reqExp.min >= 3) {
     expPts = eligibility.eligible ? 7 : 4;
     expNote = eligibility.eligible
@@ -645,7 +696,7 @@ export function matchResumeToJob(job, resume, settings = {}) {
   const matchScore = Math.max(0, Math.min(99, coreScore + salaryFit.weight_bonus));
 
   // 投递建议分级
-  const hardBlocked = !eligibility.eligible || reqExp.min >= 5 || job.zone === "SKIP";
+  const hardBlocked = !eligibility.eligible || job.zone === "SKIP";
   let applyAdvice = "REVISE_FIRST";
   let adviceLabel = "建议微调简历后投";
   let adviceSummary = "";
@@ -848,4 +899,24 @@ export function pickGreetingByTemplateStyle(job = {}, templateStyle = "auto") {
     if (found?.text) return found.text;
   }
   return job.custom_greeting || templates[0]?.text || "";
+}
+
+const CONTACTED_JOB_STATUSES = new Set(["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW"]);
+
+/**
+ * 按当前展示顺序从岗位列表中筛选出前 limit 个可批量打招呼的待沟通岗位 ID。
+ */
+export function selectTopBatchJobIds(jobs = [], limit = 20, activeProfileId = "Profile 1") {
+  const cap = Math.max(0, Number(limit) || 0);
+  if (cap <= 0 || !Array.isArray(jobs)) return [];
+  const picked = [];
+  for (const j of jobs) {
+    if (!j || j.filter_status === "FILTERED" || j.blacklisted) continue;
+    if (CONTACTED_JOB_STATUSES.has(j.status)) continue;
+    const hist = Array.isArray(j.company_history) ? j.company_history : [];
+    if (hist.some((h) => !h.profile_id || h.profile_id === activeProfileId)) continue;
+    picked.push(j.id);
+    if (picked.length >= cap) break;
+  }
+  return picked;
 }

@@ -1,9 +1,12 @@
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
+import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_DAILY_LIMIT,
   DEFAULT_FOLLOWUP_PROMPT,
+  DEFAULT_PROFILE_ID,
   PDF_DIR,
   PROJECT_ROOT,
   RESUME_ASSETS_DIR,
@@ -12,6 +15,8 @@ import {
   checkBlacklisted,
   clearTrackBreaker,
   countTodayDeliveries,
+  createBlacklistLookup,
+  createCompanyHistoryLookup,
   getAccountTracks,
   getCompanyDeliveryHistory,
   getCompanyIntel,
@@ -38,6 +43,7 @@ import {
   saveResume,
   saveResumeImageMeta,
   saveSettings,
+  setJobsFavoriteBatch,
   todayStr,
   tripProfileBreaker,
   updateAccountTrack,
@@ -46,7 +52,7 @@ import {
   upsertJob,
 } from "./db.mjs";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "./scoring.mjs";
-import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
+import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
 import { searchCompaniesBatchIntel, searchCompanyBackgroundIntel } from "./websearch.mjs";
 import { buildChatCompletionsUrl, isLlmConfigured, refineMatchWithLlm } from "./llm.mjs";
 import {
@@ -98,11 +104,12 @@ function logEvent(message, level = "info", extra = {}) {
   broadcast("log", { message, level, ...extra });
 }
 
-function resolveEffectiveTrackKey(job) {
-  if (job.manual_track === "A" || job.manual_track === "B") return job.manual_track;
-  if (job.recommended_track === "A轨_真实日期版") return "A";
-  if (job.recommended_track === "B轨_绿区池") return "B";
-  return "B";
+function getActiveProfileId(tracks = getAccountTracks()) {
+  return tracks[0]?.profile_id || DEFAULT_PROFILE_ID;
+}
+
+function resolveEffectiveTrackKey() {
+  return "A";
 }
 
 function pickMatchPayload(match) {
@@ -139,12 +146,12 @@ async function scoreAndStoreJob(rawJob, { runWebSearch = true, useLlm = false } 
   }
 
   const risk = evaluateJobRisk(rawJob, intel, { blacklisted });
-  const assignedProfile =
-    rawJob.assigned_profile_id ||
-    rawJob.source_profile_id ||
-    tracks.find((t) => t.track_key === "A")?.profile_id ||
-    tracks[0]?.profile_id ||
-    "Profile 1";
+  const activeProfileId = getActiveProfileId(tracks);
+  const validProfileIds = new Set(tracks.map((t) => t.profile_id).filter(Boolean));
+  const isContacted = ["DELIVERED", "REPLIED", "INTERVIEW"].includes(rawJob.status);
+  const assignedProfile = (isContacted && validProfileIds.has(rawJob.assigned_profile_id))
+    ? rawJob.assigned_profile_id
+    : activeProfileId;
 
   const resume = getPrimaryResume();
   let match = matchResumeToJob({ ...rawJob, ...risk }, resume, settings);
@@ -281,7 +288,7 @@ async function runDailyPatrol({
     const targetCity = city || settings.search_city || "101280100";
     const targetMax = Math.max(1, Math.min(25, Number(maxPerKeyword || settings.scrape_max_jobs || 10)));
     const targetHr = minHrActive || settings.min_hr_active || "week";
-    const mode = scanMode || settings.scan_mode || "both";
+    const mode = "single";
     const filterMinSalaryK = settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null ? 7 : Number(settings.filter_min_salary_k);
     const excludeIntern = settings.filter_exclude_intern !== "false";
     const excludeNonQa = settings.filter_exclude_non_qa !== "false";
@@ -289,10 +296,7 @@ async function runDailyPatrol({
     const bossFilters = resolveBossFilterParams(settings);
     const MAX_PROFILE_CLICKS_PER_RUN = 80;
 
-    const allKnownProfiles = [...new Set(tracks.map((t) => t.profile_id).filter(Boolean))];
-    let targetProfiles = mode === "both"
-      ? (allKnownProfiles.length > 0 ? allKnownProfiles : ["Profile 1", "Profile 2"])
-      : [profileId || allKnownProfiles[0] || "Profile 1"];
+    let targetProfiles = [profileId || getActiveProfileId(tracks)];
 
     targetProfiles = targetProfiles.filter((pid) => {
       const br = isProfileBreakerActive(pid);
@@ -473,6 +477,111 @@ async function runDailyPatrol({
   }
 }
 
+function findChromeExecutable() {
+  if (process.platform === "win32") {
+    const candidates = [
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Google", "Chrome", "Application", "chrome.exe") : "",
+    ].filter(Boolean);
+    return candidates.find((p) => fs.existsSync(p)) || "";
+  }
+  if (process.platform === "darwin") {
+    const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    return fs.existsSync(macChrome) ? macChrome : "";
+  }
+  return "";
+}
+
+function openUrlInGoogleChrome(targetUrl) {
+  const safeUrl = String(targetUrl || "").trim();
+  if (!/^https?:\/\//i.test(safeUrl)) {
+    throw new Error("无效的岗位链接");
+  }
+  const chromePath = findChromeExecutable();
+  if (chromePath) {
+    const child = spawn(chromePath, [safeUrl], { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+    return { browser: "Google Chrome", url: safeUrl };
+  }
+  if (process.platform === "win32") {
+    const child = spawn("explorer.exe", [safeUrl], { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+  } else if (process.platform === "darwin") {
+    const child = spawn("open", [safeUrl], { detached: true, stdio: "ignore" });
+    child.unref();
+  } else {
+    const child = spawn("xdg-open", [safeUrl], { detached: true, stdio: "ignore" });
+    child.unref();
+  }
+  return { browser: "系统默认浏览器", url: safeUrl };
+}
+
+function toSlimJobSummary(j, lookupHistory, lookupBlacklist) {
+  const comm = j.commute || {};
+  return {
+    id: j.id,
+    external_id: j.external_id,
+    job_title: j.job_title,
+    company_name: j.company_name,
+    normalized_company: j.normalized_company,
+    scale: j.scale,
+    financing: j.financing,
+    industry: j.industry,
+    city: j.city,
+    area_district: j.area_district,
+    work_address: j.work_address,
+    recruiter_title: j.recruiter_title,
+    recruiter_name: j.recruiter_name,
+    recruiter_active: j.recruiter_active,
+    salary_range: j.salary_range,
+    experience_req: j.experience_req,
+    education_req: j.education_req,
+    job_url: j.job_url,
+    source_profile_id: j.source_profile_id,
+    assigned_profile_id: j.assigned_profile_id,
+    risk_score: j.risk_score,
+    zone: j.zone,
+    recommended_track: j.recommended_track,
+    manual_track: j.manual_track,
+    match_score: j.match_score,
+    matched_query: j.matched_query,
+    apply_advice: j.apply_advice,
+    filter_status: j.filter_status,
+    filter_reason: j.filter_reason,
+    status: j.status,
+    notes: j.notes,
+    boss_unread_count: j.boss_unread_count,
+    boss_stage: j.boss_stage,
+    is_favorite: Boolean(j.is_favorite),
+    is_voice_outbound: isVoiceOutboundJob(j),
+    jd_snippet: String(j.jd_text || "").slice(0, 260),
+    created_at: j.created_at,
+    updated_at: j.updated_at,
+    commute: comm.status ? {
+      status: comm.status,
+      effective_min: comm.effective_min,
+      distance_km: comm.distance_km,
+      prefer_direct_bike: comm.prefer_direct_bike,
+      tier: comm.tier,
+      tier_label: comm.tier_label,
+      summary: comm.summary,
+    } : {},
+    match: {
+      apply_advice: j.match?.apply_advice || j.apply_advice,
+      advice_label: j.match?.advice_label || "",
+      salary_fit: j.match?.salary_fit || null,
+      matched_keywords: Array.isArray(j.match?.matched_keywords) ? j.match.matched_keywords.slice(0, 8) : [],
+    },
+    tailored_resume: {
+      image_delivery: j.tailored_resume?.image_delivery || "NONE",
+    },
+    chat_messages: Array.isArray(j.chat_messages) && j.chat_messages.length > 0 ? j.chat_messages : [],
+    company_history: lookupHistory(j.company_name, j.normalized_company),
+    blacklisted: lookupBlacklist(j.company_name, j.normalized_company),
+  };
+}
+
 function buildStatePayload() {
   const settings = getSettings();
   const tracks = getAccountTracks().map((t) => ({
@@ -484,11 +593,10 @@ function buildStatePayload() {
     llm_api_key: settings.llm_api_key ? "******" : "",
     has_llm_key: Boolean(settings.llm_api_key),
   };
-  const jobs = listJobs().map((j) => ({
-    ...j,
-    company_history: getCompanyDeliveryHistory(j.company_name),
-    blacklisted: checkBlacklisted(j.company_name),
-  }));
+  const allJobs = listJobs();
+  const lookupHistory = createCompanyHistoryLookup();
+  const lookupBlacklist = createBlacklistLookup();
+  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist));
   return {
     version: getCurrentVersion(),
     settings: maskedSettings,
@@ -499,9 +607,9 @@ function buildStatePayload() {
     resume_image: getResumeImageMeta(),
     jobs,
     blacklist: listBlacklist(),
-    funnel: getFunnelStats(),
+    funnel: getFunnelStats(allJobs),
     patrol_runs: listPatrolRuns(25),
-    scrape_telemetry: getScrapeTelemetry(),
+    scrape_telemetry: getScrapeTelemetry(allJobs),
     logs: listDeliveryLogs(300),
     recentEvents: recentLogs,
     activeLock: getActiveLock(),
@@ -733,28 +841,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && pathname === "/api/tracks/swap") {
-      const tracks = getAccountTracks();
-      const a = tracks.find((t) => t.track_key === "A");
-      const b = tracks.find((t) => t.track_key === "B");
-      if (a && b) {
-        updateAccountTrack("A", { profile_id: b.profile_id, profile_name: b.profile_name });
-        updateAccountTrack("B", { profile_id: a.profile_id, profile_name: a.profile_name });
-      }
-      logEvent("已对调 A轨 与 B轨 绑定的 Ego 账号配置");
       return sendJson(res, 200, { ok: true, state: buildStatePayload() });
     }
 
     const clearBreakerMatch = pathname.match(/^\/api\/tracks\/([AB])\/clear-breaker$/);
     if (req.method === "POST" && clearBreakerMatch) {
       clearTrackBreaker(clearBreakerMatch[1]);
-      logEvent(`已手动解除 ${clearBreakerMatch[1]}轨 今日防封熔断`);
+      logEvent("已手动解除主力账号今日防封熔断");
       return sendJson(res, 200, { ok: true, state: buildStatePayload() });
     }
 
     const trackMatch = pathname.match(/^\/api\/tracks\/([AB])$/);
     if (req.method === "POST" && trackMatch) {
       const body = await readBody(req);
-      updateAccountTrack(trackMatch[1], body);
+      const patch = { ...body };
+      if (patch.daily_limit != null) {
+        patch.daily_limit = Math.max(1, Math.min(DEFAULT_DAILY_LIMIT, Number(patch.daily_limit) || DEFAULT_DAILY_LIMIT));
+      }
+      updateAccountTrack(trackMatch[1], patch);
       return sendJson(res, 200, { ok: true, state: buildStatePayload() });
     }
 
@@ -777,7 +881,7 @@ const server = http.createServer(async (req, res) => {
       const key = resumeSyncMatch[1];
       const body = await readBody(req).catch(() => ({}));
       const track = getAccountTracks().find((t) => t.track_key === key);
-      const profileId = body.profileId || track?.profile_id || "Profile 2";
+      const profileId = body.profileId || track?.profile_id || getActiveProfileId();
       const result = await syncResumeFromBoss(key, profileId, (m) => logEvent(m));
       if (result.status === "VERIFICATION_REQUIRED") {
         tripProfileBreaker(profileId, "同步简历时触发安全验证");
@@ -967,7 +1071,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
           )
           .map((j) => j.company_name);
         if (needSearch.length > 0) {
-          await searchCompaniesBatchIntel(needSearch, { onLog: (m) => logEvent(m) });
+          await searchCompaniesBatchIntel(needSearch, { profileId: getActiveProfileId(), onLog: (m) => logEvent(m) });
         }
       }
       const stored = [];
@@ -983,7 +1087,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const body = await readBody(req);
       const settings = getSettings();
       const tracks = getAccountTracks();
-      const profileId = body.profileId || tracks.find((t) => t.track_key === "B")?.profile_id || "Profile 1";
+      const profileId = body.profileId || getActiveProfileId(tracks);
 
       const breaker = isProfileBreakerActive(profileId);
       if (breaker && !body.overrideBreaker) {
@@ -1217,10 +1321,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const tracks = getAccountTracks();
       const targetProfile =
         body.profileId ||
-        job.assigned_profile_id ||
-        tracks.find((t) => t.track_key === (body.trackKey || "A"))?.profile_id ||
-        tracks[0]?.profile_id ||
-        "Profile 1";
+        getActiveProfileId(tracks);
       const manualRestored = job.filter_reason === "人工放行";
       const refreshed = upsertJob({
         ...job,
@@ -1242,13 +1343,25 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       return sendJson(res, 200, { ok: true, job: refreshed, state: buildStatePayload() });
     }
 
+    const openChromeMatch = pathname.match(/^\/api\/jobs\/(\d+)\/open-chrome$/);
+    if (req.method === "POST" && openChromeMatch) {
+      const job = getJob(Number(openChromeMatch[1]));
+      if (!job) return sendJson(res, 404, { error: "岗位不存在" });
+      const targetUrl = job.job_url && /^https?:\/\//i.test(job.job_url)
+        ? job.job_url
+        : `https://www.zhipin.com/web/geek/jobs?query=${encodeURIComponent(`${job.company_name} ${job.job_title}`.trim())}`;
+      const opened = openUrlInGoogleChrome(targetUrl);
+      logEvent(`🌐 已用 ${opened.browser} 打开「${job.company_name} · ${job.job_title}」`);
+      return sendJson(res, 200, { ok: true, ...opened });
+    }
+
     const openMatch = pathname.match(/^\/api\/jobs\/(\d+)\/open$/);
     if (req.method === "POST" && openMatch) {
       const job = getJob(Number(openMatch[1]));
       if (!job) return sendJson(res, 404, { error: "岗位不存在" });
       const body = await readBody(req).catch(() => ({}));
       const tracks = getAccountTracks();
-      const profileId = body.profileId || job.assigned_profile_id || job.source_profile_id || tracks[0]?.profile_id || "Profile 1";
+      const profileId = body.profileId || getActiveProfileId(tracks);
       const resOpen = await openBossJobPage({
         profileId,
         jobUrl: job.job_url,
@@ -1294,6 +1407,14 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       return;
     }
 
+    if (req.method === "POST" && pathname === "/api/jobs/batch-favorite") {
+      const body = await readBody(req).catch(() => ({}));
+      const isFav = body.is_favorite !== false;
+      const updated = setJobsFavoriteBatch(body.jobIds || [], isFav);
+      logEvent(isFav ? `⭐ 已批量收藏 ${updated} 个岗位` : `已取消收藏 ${updated} 个岗位`);
+      return sendJson(res, 200, { ok: true, updated, state: buildStatePayload() });
+    }
+
     if (req.method === "PATCH" && jobDetailMatch) {
       const job = getJob(Number(jobDetailMatch[1]));
       if (!job) return sendJson(res, 404, { error: "岗位不存在" });
@@ -1318,6 +1439,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         tailored_resume: body.tailored_resume,
         boss_stage: body.boss_stage,
         boss_unread_count: body.boss_unread_count,
+        is_favorite: body.is_favorite,
       });
       if (body.status && ["DELIVERED", "REPLIED", "INTERVIEW"].includes(body.status)) {
         const hasLog = listDeliveryLogs(300).some((l) => l.job_id === job.id && l.status === "DELIVERED");
@@ -1329,7 +1451,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
             company_name: job.company_name,
             job_title: job.job_title,
             track_key: tTrack?.track_key || "A",
-            profile_id: updated.assigned_profile_id || tTrack?.profile_id || "Profile 1",
+            profile_id: getActiveProfileId(),
             action: "MANUAL_SYNC",
             greeting_text: updated.custom_greeting || job.custom_greeting || "",
             text_sent: true,
@@ -1340,15 +1462,16 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
           });
         }
       }
+      if (body.lightweight) {
+        return sendJson(res, 200, { ok: true, job: updated });
+      }
       return sendJson(res, 200, { ok: true, job: updated, state: buildStatePayload() });
     }
 
     if (req.method === "POST" && pathname === "/api/deliveries/sync-boss") {
       const body = await readBody(req).catch(() => ({}));
       const tracks = getAccountTracks();
-      const targetProfiles = body.profileId
-        ? [body.profileId]
-        : [...new Set(tracks.map((t) => t.profile_id).filter(Boolean))];
+      const targetProfiles = [body.profileId || getActiveProfileId(tracks)];
       const allJobs = listJobs();
       const existingLogs = listDeliveryLogs(400);
       let syncedCount = 0;
@@ -1474,7 +1597,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const body = await readBody(req).catch(() => ({}));
       const tracks = getAccountTracks();
       const settings = getSettings();
-      const profileId = body.profileId || job.assigned_profile_id || job.source_profile_id || tracks[0]?.profile_id || "Profile 1";
+      const profileId = body.profileId || getActiveProfileId(tracks);
       const trackKey = tracks.find((t) => t.profile_id === profileId)?.track_key || job.manual_track || settings.primary_resume_track || "A";
       const resume = getResumeByTrack(trackKey) || getPrimaryResume();
 
@@ -1522,7 +1645,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const body = await readBody(req).catch(() => ({}));
       const tracks = getAccountTracks();
       const settings = getSettings();
-      const profileId = body.profileId || job.assigned_profile_id || job.source_profile_id || tracks[0]?.profile_id || "Profile 1";
+      const profileId = body.profileId || getActiveProfileId(tracks);
       const trackKey = tracks.find((t) => t.profile_id === profileId)?.track_key || job.manual_track || settings.primary_resume_track || "A";
       const resume = getResumeByTrack(trackKey) || getPrimaryResume();
       const messages = Array.isArray(body.messages) ? body.messages : (job.chat_messages || []);
@@ -1548,7 +1671,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       }
       const tracks = getAccountTracks();
       const settings = getSettings();
-      const profileId = body.profileId || job.assigned_profile_id || job.source_profile_id || tracks[0]?.profile_id || "Profile 1";
+      const profileId = body.profileId || getActiveProfileId(tracks);
       const trackKey = tracks.find((t) => t.profile_id === profileId)?.track_key || job.manual_track || settings.primary_resume_track || "A";
       const resumeMeta = getResumeImageMeta();
 
@@ -1631,15 +1754,11 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
 
       const tracks = getAccountTracks();
       const settings = getSettings();
-      const requestedProfile = body.profileId || job.assigned_profile_id || job.source_profile_id;
-      const trackObj =
-        tracks.find((t) => t.profile_id === requestedProfile) ||
-        tracks.find((t) => t.track_key === (body.trackKey || job.manual_track || settings.primary_resume_track || "A")) ||
-        tracks[0];
-      const profileId = requestedProfile || trackObj?.profile_id || "Profile 1";
-      const trackKey = trackObj?.track_key || "A";
-      const dailyLimit = trackObj?.daily_limit || 25;
-      const profileLabel = trackObj?.profile_name || profileId;
+      const activeTrack = tracks[0];
+      const profileId = body.profileId || activeTrack?.profile_id || DEFAULT_PROFILE_ID;
+      const trackKey = activeTrack?.track_key || "A";
+      const dailyLimit = activeTrack?.daily_limit || DEFAULT_DAILY_LIMIT;
+      const profileLabel = activeTrack?.profile_name || profileId;
 
       const breaker = isProfileBreakerActive(profileId);
       if (breaker && !body.overrideBreaker) {
@@ -1651,22 +1770,16 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const onlySendImage = Boolean(body.onlySendImage);
       const history = getCompanyDeliveryHistory(job.company_name);
       const alreadyThisJob = ["DELIVERED", "REPLIED", "INTERVIEW"].includes(job.status);
-      const sameAccountMatch = history.find((h) => h.profile_id === profileId);
-      const conflict = history.find((h) => h.profile_id !== profileId);
+      const sameAccountMatch = history.find((h) => !h.profile_id || h.profile_id === profileId);
+      const alreadyThisAccount = Boolean(sameAccountMatch)
+        || (alreadyThisJob && (!job.assigned_profile_id || job.assigned_profile_id === profileId));
 
-      if (!onlySendImage && !body.forceRepeat && (alreadyThisJob || sameAccountMatch)) {
+      if (!onlySendImage && !body.forceRepeat && alreadyThisAccount) {
         const when = (sameAccountMatch?.created_at || job.updated_at || "").slice(0, 10);
         return sendJson(res, 409, {
           code: "DUPLICATE_GREETING",
-          error: `防重复拦截：该岗位/公司「${job.company_name}」此前已由 ${sameAccountMatch?.profile_id || job.assigned_profile_id || profileId} 沟通过（${when || "近期"}），已阻止重复发送！如需补发图片简历请点「补发图片简历」。`,
+          error: `防重复拦截：该岗位/公司「${job.company_name}」此前已由 ${sameAccountMatch?.profile_id || profileId} 沟通过（${when || "近期"}），已阻止重复发送！如需补发图片简历请点「补发图片简历」。`,
           duplicate: sameAccountMatch || { job_id: job.id, profile_id: profileId, created_at: job.updated_at },
-        });
-      }
-      if (conflict && !body.forceCrossTrack) {
-        return sendJson(res, 409, {
-          code: "CROSS_ACCOUNT_CONFLICT",
-          error: `防撞车提醒：公司「${job.company_name}」关联主体已于 ${conflict.created_at.slice(0, 10)} 使用 ${conflict.profile_id} 沟通过，请谨慎避免多号重复投递。`,
-          conflict,
         });
       }
 

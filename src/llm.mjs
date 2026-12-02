@@ -29,7 +29,7 @@ export async function refineMatchWithLlm(job, resume, baseResult) {
     "",
     `岗位：${job.company_name} | ${job.job_title} | 规模:${job.scale} | 融资:${job.financing} | 招聘人:${job.recruiter_title}`,
     `JD：${(job.jd_text || "").slice(0, 1400)}`,
-    `轨道：${resume.track_key}轨 (${resume.years_label})`,
+    `经验年限：${resume.years_label || "1年经验"}`,
     `简历摘要：${(resume.summary || "").slice(0, 600)}`,
     `技能：${(resume.skills || []).join(", ")}`,
     `工作/项目：${JSON.stringify([...(resume.experiences || []), ...(resume.projects || [])]).slice(0, 1600)}`,

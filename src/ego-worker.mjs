@@ -752,14 +752,12 @@ for (let idx = 0; idx < maxScanCards && collected.length < totalTarget && detail
     continue;
   }
 
-  // 列表零点击预筛：拦截实习、明显5年以上、低于最低薪资、<本市异地>与明显非测试岗位
+  // 列表零点击预筛：拦截实习、低于最低薪资、<本市异地>与明显非测试岗位（年限不设硬门槛）
   let preSkipReason = "";
   const t = String(listMeta.jobName || "");
   const exp = String(listMeta.jobExperience || "");
   if (excludeIntern && (/实习|兼职|校招|管培生|暑期/.test(t) || listMeta.daysPerWeekDesc || /(天\\/周|个月|在校|应届)/.test(exp))) {
     preSkipReason = "实习/应届";
-  } else if (/^(?:5-10年|5年以上|10年以上)/.test(exp)) {
-    preSkipReason = "经验>=5年";
   } else if (filterMinSalaryK > 0) {
     const salMin = parseSalaryMinK(listMeta.salaryDesc);
     if (salMin !== null && salMin < filterMinSalaryK) preSkipReason = "低于起薪";
