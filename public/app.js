@@ -32,6 +32,8 @@ const state = {
   batchRunning: false,
   batchAbortRequested: false,
   jobDetailCache: new Map(),
+  companyTabFilters: { size: "", match: "", strength: "", risk: "" },
+  companyFilterJobId: null,
 };
 
 const els = {
@@ -1069,6 +1071,677 @@ function pickBestProfileForJob(job, tracks, profilePool) {
   return tracks?.[0]?.profile_id || profilePool?.[0]?.id || getPrimaryProfileId();
 }
 
+// ---------- 岗位详情第三栏：公司评价与背景 ----------
+
+const COMPANY_FILTER_GROUPS = [
+  { key: "size", short: "规模", label: "人员规模", options: ["小型", "中型", "大型", "未知"] },
+  { key: "match", short: "行业", label: "行业匹配", options: ["同行业", "相关行业", "跨行业", "未知"] },
+  { key: "strength", short: "实力", label: "综合实力", options: ["强", "中", "弱", "未知"] },
+  { key: "risk", short: "口碑", label: "口碑/风险", options: ["良好", "一般", "注意", "未知"] },
+];
+
+const COMPANY_ALL_SIZES = ["小型", "中型", "大型", "未知"];
+const COMPANY_ALL_MATCHES = ["同行业", "相关行业", "跨行业", "未知"];
+const COMPANY_ALL_STRENGTHS = ["强", "中", "弱", "未知"];
+const COMPANY_ALL_RISKS = ["良好", "一般", "注意", "未知"];
+
+const COMPANY_STATUS_META = {
+  good: { text: "好" },
+  fair: { text: "一般" },
+  warn: { text: "注意" },
+  unknown: { text: "未知" },
+};
+
+const COMPANY_INDUSTRY_CORE = [
+  "互联网", "计算机", "软件", "信息技术", "it服务", "人工智能", "大数据", "云计算",
+  "通信", "电子", "游戏", "企业服务", "saas", "数据服务", "电子商务", "电商", "网络",
+];
+const COMPANY_INDUSTRY_RELATED = [
+  "金融", "银行", "保险", "证券", "教育", "医疗", "医药", "健康", "制造", "汽车",
+  "零售", "消费", "物流", "传媒", "娱乐", "咨询", "广告", "文化", "旅游", "餐饮",
+  "生活服务", "批发", "贸易", "能源", "地产", "房地产", "建筑",
+];
+
+// 6~10 条常用的公司调查/背调提示词；占位符在复制时替换为当前岗位上下文
+const COMPANY_PROMPT_LIBRARY = [
+  {
+    title: "资深猎头顾问 · 综合背调",
+    text: "你是一位资深猎头顾问，请从人员规模、融资情况、行业地位、员工口碑、加班与裁员情况调查【{company}】（行业：{industry}；规模：{scale}；城市：{city}），并给出是否值得去【{company}】做【{job}】的结论，按「机会 / 风险 / 建议」三段输出。",
+    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
+  },
+  {
+    title: "脉脉 / 职Q · 员工真实评价",
+    text: "帮我查【{company}】在脉脉、职Q（智联招聘）、知乎上的真实员工评价，重点看管理风格、加班强度、薪资兑现、裁员与离职率；请区分在职员工与离职员工的说法，列出 3 条正面、3 条负面并标注可信度。",
+    tags: { size: ["中型", "大型"], match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["良好", "一般", "注意"] },
+  },
+  {
+    title: "外包 / 派遣身份识别",
+    text: "【{company}】是外包或人力派遣公司吗？岗位【{job}】在 {city} 是甲方编制还是外包驻场？请从招聘 JD 措辞、工商经营范围、员工评价三个方面判断，并说明入职后可能遇到的甲方变更、项目结束、社保缴纳主体风险。",
+    tags: { size: COMPANY_ALL_SIZES, match: ["相关行业", "跨行业"], strength: COMPANY_ALL_STRENGTHS, risk: ["一般", "注意"] },
+  },
+  {
+    title: "薪资水平 · 市场对标",
+    text: "帮我分析【{company}】在【{city}】给【{job}】开 {salary} 在市场上处于什么水平、是否真实：拆解底薪/绩效/提成/年终奖比例，对比同城同岗位 25/50/75 分位，并指出招聘薪资可能虚高的信号。",
+    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: ["中", "弱"], risk: ["一般", "注意"] },
+  },
+  {
+    title: "加班 / 裁员 / 劳动纠纷",
+    text: "调查【{company}】近两年的加班情况、裁员传闻和劳动仲裁记录：查裁判文书网、天眼查司法风险、脉脉爆料，重点看是否有拖欠工资、违法解除、大小周或单休，最后给出「可接受 / 需谨慎 / 高风险」的结论。",
+    tags: { size: ["中型", "大型"], match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["一般", "注意"] },
+  },
+  {
+    title: "工商与经营风险",
+    text: "请查询【{company}】的工商信息：成立时间、注册资本与实缴、参保人数、股东与实控人、对外投资、经营异常与行政处罚；结合规模 {scale}、融资阶段「{financing}」判断这家公司的经营稳定性和持续经营风险。",
+    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
+  },
+  {
+    title: "行业地位与竞品对比",
+    text: "分析【{company}】在「{industry}」行业中的位置：主要产品与客户、营收体量、竞争对手、近一年融资或上市进展；对比 2-3 家同城同业公司，说明去这家做【{job}】对履历的加成。",
+    tags: { size: ["小型", "中型", "大型"], match: ["同行业", "相关行业"], strength: ["强", "中"], risk: ["良好", "一般", "注意"] },
+  },
+  {
+    title: "面试反问 · 团队实况",
+    text: "我准备面试【{company}】的【{job}】，请基于公开信息帮我拟 6 个面试反问，覆盖团队规模与汇报线、岗位 KPI、加班与出差频率、试用期与转正标准、薪资结构、最近离职原因，并提示哪些回答是危险信号。",
+    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["良好", "一般"] },
+  },
+  {
+    title: "社保 / 劳动合同合规",
+    text: "帮我核实【{company}】的用工合规：是否按实际工资缴纳五险一金、公积金比例、劳动合同签约主体（总公司/子公司/第三方）、试用期时长与工资折扣；如果工商参保人数偏少（当前记录：{insured}），请说明可能存在的风险。",
+    tags: { size: ["小型", "中型"], match: COMPANY_ALL_MATCHES, strength: ["中", "弱"], risk: ["良好", "一般", "注意"] },
+  },
+  {
+    title: "去 or 不去 · 综合决策",
+    text: "综合【{company}】的规模（{scale}）、行业（{industry}）、融资（{financing}）、员工口碑与风险分，以及【{job}】的薪资 {salary}，帮我做一张决策表：列出 5 个去的理由、5 个不去的理由，最后给一句明确建议（去 / 谨慎 / 不去）。",
+    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
+  },
+];
+
+function parseCompanyScale(scaleText) {
+  const raw = String(scaleText || "").trim();
+  if (!raw) {
+    return { bucket: "未知", label: "未知", detail: "岗位记录未提供人员规模，建议到工商或招聘页核实" };
+  }
+  const nums = (raw.match(/\d+/g) || []).map(Number).filter((n) => Number.isFinite(n));
+  const upper = nums.length ? Math.max(...nums) : 0;
+  let bucket = "未知";
+  if (nums.length) {
+    if (/少于|小于|不到|以下/.test(raw) || upper < 100) bucket = "小型";
+    else if (upper < 1000) bucket = "中型";
+    else bucket = "大型";
+  }
+  const detailMap = {
+    小型: "小团队决策快，但抗风险能力偏弱，重点看现金流与社保",
+    中型: "中型团队，制度相对成型，兼顾稳定与成长空间",
+    大型: "大型企业，流程完善，但岗位边界可能更细",
+    未知: "规模未知，建议先查工商参保人数",
+  };
+  return { bucket, label: bucket === "未知" ? raw : `${raw} · ${bucket}`, detail: detailMap[bucket] };
+}
+
+function classifyCompanyIndustry(industryText) {
+  const raw = String(industryText || "").trim();
+  if (!raw) return { bucket: "未知", label: "未知", detail: "岗位记录未提供行业，建议查工商经营范围" };
+  const low = raw.toLowerCase();
+  if (COMPANY_INDUSTRY_CORE.some((k) => low.includes(k))) {
+    return { bucket: "同行业", label: `${raw} · 同行业`, detail: "与软件 / AI 测试方向同赛道，行业经验可复用" };
+  }
+  if (COMPANY_INDUSTRY_RELATED.some((k) => low.includes(k))) {
+    return { bucket: "相关行业", label: `${raw} · 相关行业`, detail: "相邻行业，业务逻辑可迁移，需确认岗位实际内容" };
+  }
+  return { bucket: "跨行业", label: `${raw} · 跨行业`, detail: "与目标方向跨度较大，重点确认岗位是否偏业务或销售" };
+}
+
+function classifyCompanyStrength(job, intel) {
+  const scale = parseCompanyScale(job.scale);
+  const fin = String(job.financing || "").trim();
+  const upperFin = fin.toUpperCase();
+  const insured = Number(intel?.credit?.insured_count || 0);
+  if (/上市|IPO|新三板|北交所/.test(upperFin) || /国企|央企|事业单位|国有/.test(fin)) {
+    return { bucket: "强", label: `${fin || "上市 / 国资"} · 强`, detail: "资本与经营背书较强，抗风险能力高" };
+  }
+  if (/B轮|C轮|D轮|E轮|战略融资|已融资/.test(fin)) {
+    const bucket = scale.bucket === "小型" ? "中" : "强";
+    return {
+      bucket,
+      label: `${fin} · ${bucket}`,
+      detail: bucket === "强" ? "已跑出早期阶段，业务与团队相对稳定" : "处于扩张期，增长快但组织仍在磨合",
+    };
+  }
+  if (/A轮|天使|种子/.test(fin)) {
+    const bucket = scale.bucket === "大型" ? "中" : "弱";
+    return { bucket, label: `${fin} · ${bucket}`, detail: "早期融资阶段，现金流与业务模式需重点核实" };
+  }
+  if (/不需要融资/.test(fin)) {
+    const bucket = scale.bucket === "大型" || scale.bucket === "中型" ? "中" : "弱";
+    return { bucket, label: `${fin} · ${bucket}`, detail: "不依赖外部融资，经营稳定性看自身现金流" };
+  }
+  if (scale.bucket === "大型" || insured >= 500) {
+    return { bucket: "中", label: `${fin || "规模较大"} · 中`, detail: "体量不小，但缺少融资 / 上市信息，实力需进一步核实" };
+  }
+  if (scale.bucket === "中型" || insured >= 100) {
+    return { bucket: "中", label: `${fin || "中型规模"} · 中`, detail: "中等体量，建议结合参保人数与注册资本判断" };
+  }
+  if (scale.bucket === "小型") {
+    return { bucket: "弱", label: `${fin || "小型规模"} · 弱`, detail: "体量偏小，重点关注现金流、社保与裁员风险" };
+  }
+  return { bucket: "未知", label: "未知", detail: "缺少规模与融资信息，建议先做工商背调" };
+}
+
+function classifyCompanyReputation(job, intel) {
+  const riskScore = Number(job.risk_score || 0);
+  const rep = intel?.reputation || {};
+  const negatives = Array.isArray(rep.negative_tags) ? rep.negative_tags.filter(Boolean) : [];
+  if (negatives.length || intel?.hit_background_check || riskScore >= 70) {
+    return {
+      bucket: "注意",
+      label: `风险分 ${riskScore} · 注意`,
+      detail: negatives.length ? `舆情预警：${negatives.join("、")}` : "命中背调 / 风险信号，入职前需重点核实",
+    };
+  }
+  if (riskScore >= 40) {
+    return { bucket: "一般", label: `风险分 ${riskScore} · 一般`, detail: "存在少量风险信号，建议面试时确认加班与社保" };
+  }
+  if (riskScore > 0) {
+    return { bucket: "良好", label: `风险分 ${riskScore} · 良好`, detail: "暂未发现明显负面信号，仍建议查员工口碑" };
+  }
+  return { bucket: "未知", label: "未知", detail: "尚无风险数据，建议点「联网深查」或下方入口核实" };
+}
+
+function describeCompanyNature(job) {
+  const fin = String(job.financing || "").trim();
+  if (/国企|央企|事业单位|国有/.test(fin)) return { value: fin || "国有", note: "国资 / 体制内背景，稳定性较强" };
+  if (/外资|外商|合资/.test(fin)) return { value: fin, note: "外资 / 合资背景，流程规范但决策链较长" };
+  if (/上市|IPO/.test(fin)) return { value: `${fin}（上市）`, note: "上市公司，信息披露相对透明" };
+  if (fin) return { value: fin, note: "民营 / 市场化主体，需结合融资阶段判断稳定性" };
+  return { value: "未知", note: "岗位记录未提供公司性质或融资信息，建议查工商信息" };
+}
+
+function buildCompanyEvaluationPoints(job, intel, settings, scale, industry, strength, reputation) {
+  const jdText = `${job.job_title || ""}\n${job.jd_text || ""}\n${job.company_intro || ""}`;
+  const hit = (re) => re.test(jdText);
+  const credit = intel?.credit || {};
+  const insuredText = credit.insured_count != null ? `${credit.insured_count} 人` : "未知";
+  const salaryText = String(job.salary_range || "").trim();
+  const salaryNums = (salaryText.match(/\d+(?:\.\d+)?/g) || []).map(Number);
+  const salaryLow = salaryNums.length ? Math.min(...salaryNums.slice(0, 2)) : 0;
+  const salaryHigh = salaryNums.length >= 2 ? Math.max(...salaryNums.slice(0, 2)) : salaryLow;
+  const targetMin = Number(settings?.target_salary_min_k || 0);
+
+  const scaleStatus = scale.bucket === "大型" ? "good" : scale.bucket === "中型" ? "fair" : scale.bucket === "小型" ? "warn" : "unknown";
+  const matchStatus = industry.bucket === "同行业" ? "good" : industry.bucket === "相关行业" ? "fair" : industry.bucket === "跨行业" ? "warn" : "unknown";
+  const strengthStatus = strength.bucket === "强" ? "good" : strength.bucket === "中" ? "fair" : strength.bucket === "弱" ? "warn" : "unknown";
+  const reputationStatus = reputation.bucket === "良好" ? "good" : reputation.bucket === "一般" ? "fair" : reputation.bucket === "注意" ? "warn" : "unknown";
+
+  let overtimeStatus = "unknown";
+  let overtimeText = "岗位记录未提及作息，面试时确认是否双休、是否有大小周。";
+  if (hit(/大小周|单休|996|995|007|加班|轮班|排班|值班|倒班/)) {
+    overtimeStatus = "warn";
+    overtimeText = "JD / 公司简介出现「加班、大小周、单休、轮班」等字样，面试务必确认实际作息与调休。";
+  } else if (hit(/双休|弹性工作|不加班|965|work.?life/i)) {
+    overtimeStatus = "good";
+    overtimeText = "JD 提及双休 / 弹性作息，但仍建议向在职员工核实真实下班时间。";
+  }
+
+  let salaryStatus = "unknown";
+  let salaryNote = "薪资结构未知，建议用下方「薪资水平」提示词做市场对标。";
+  if (salaryText) {
+    if (targetMin && salaryHigh && salaryHigh < targetMin) {
+      salaryStatus = "warn";
+      salaryNote = `${salaryText} 上限低于你的期望 ${targetMin}K，谈薪空间可能有限。`;
+    } else if (/提成|绩效|佣金|奖金包/.test(salaryText) && !/无责底薪/.test(salaryText)) {
+      salaryStatus = "fair";
+      salaryNote = `${salaryText} 含绩效 / 提成成分，需确认底薪占比与兑现条件。`;
+    } else if (/K/i.test(salaryText) && salaryLow >= targetMin) {
+      salaryStatus = "good";
+      salaryNote = `${salaryText} 达到你的期望区间，仍需确认是全额底薪还是含绩效。`;
+    } else {
+      salaryStatus = "fair";
+      salaryNote = `${salaryText}，建议对比同城同岗位分位并问清薪资构成。`;
+    }
+  }
+
+  let outsourceStatus = "good";
+  let outsourceText = "JD、公司名称与行业均未出现外包 / 派遣 / 驻场字样。";
+  if (/外包|派遣|驻场|劳务|BPO|人力服务|人力资源服务/i.test(`${job.company_name || ""}\n${job.industry || ""}\n${jdText}`)) {
+    outsourceStatus = "warn";
+    outsourceText = "岗位或公司信息出现外包 / 派遣 / 驻场 / 人力资源服务字样，入职前确认劳动合同主体与甲方。";
+  } else if (!job.industry && !job.jd_text) {
+    outsourceStatus = "unknown";
+    outsourceText = "缺少行业与 JD 信息，无法判断是否外包 / 派遣。";
+  }
+
+  let prospectStatus = "unknown";
+  let prospectText = "缺少规模 / 融资 / 行业信息，难以判断发展前景。";
+  if (strength.bucket === "强" && industry.bucket === "同行业") {
+    prospectStatus = "good";
+    prospectText = "资本与行业赛道都不错，这段岗位经历对下一份工作有加成。";
+  } else if (strength.bucket === "弱" || industry.bucket === "跨行业") {
+    prospectStatus = "warn";
+    prospectText = "公司体量或行业匹配偏弱，建议把它当作保底选项，先确认业务能否持续。";
+  } else if (strength.bucket === "中" || industry.bucket === "相关行业") {
+    prospectStatus = "fair";
+    prospectText = "公司与行业处于中等水平，发展空间取决于团队与直属领导。";
+  }
+
+  const st = (status) => COMPANY_STATUS_META[status]?.text || "未知";
+  const summaryText = intel?.summary ? ` 背调摘要：${intel.summary}` : "";
+
+  return [
+    {
+      title: "规模与稳定性",
+      status: scaleStatus,
+      statusText: st(scaleStatus),
+      text: `规模「${job.scale || "未知"}」判定为${scale.bucket}：${scale.detail}。${credit.insured_count != null ? `工商参保人数约 ${insuredText}。` : ""}`,
+      tags: { size: [scale.bucket], strength: [strength.bucket] },
+    },
+    {
+      title: "行业匹配度",
+      status: matchStatus,
+      statusText: st(matchStatus),
+      text: `行业「${job.industry || "未知"}」判定为${industry.bucket}：${industry.detail}。目标岗位方向为「${job.job_title || "未知"}」。`,
+      tags: { match: [industry.bucket], strength: [strength.bucket] },
+    },
+    {
+      title: "综合实力",
+      status: strengthStatus,
+      statusText: st(strengthStatus),
+      text: `融资 / 性质「${job.financing || "未知"}」判定为${strength.bucket}：${strength.detail}。${credit.registered_capital ? `注册资本 ${credit.registered_capital}。` : ""}`,
+      tags: { strength: [strength.bucket], size: [scale.bucket] },
+    },
+    {
+      title: "口碑与劳动纠纷",
+      status: reputationStatus,
+      statusText: st(reputationStatus),
+      text: `${reputation.detail}${summaryText}`,
+      tags: { risk: [reputation.bucket], strength: [strength.bucket] },
+    },
+    {
+      title: "加班文化",
+      status: overtimeStatus,
+      statusText: st(overtimeStatus),
+      text: overtimeText,
+      tags: { risk: [reputation.bucket], size: [scale.bucket] },
+    },
+    {
+      title: "薪资构成真实性",
+      status: salaryStatus,
+      statusText: st(salaryStatus),
+      text: salaryNote,
+      tags: { strength: [strength.bucket], risk: [reputation.bucket] },
+    },
+    {
+      title: "外包 / 派遣风险",
+      status: outsourceStatus,
+      statusText: st(outsourceStatus),
+      text: outsourceText,
+      tags: { match: [industry.bucket], risk: [reputation.bucket] },
+    },
+    {
+      title: "发展前景",
+      status: prospectStatus,
+      statusText: st(prospectStatus),
+      text: prospectText,
+      tags: { strength: [strength.bucket], size: [scale.bucket], match: [industry.bucket] },
+    },
+  ];
+}
+
+function buildCompanyPromptContext(job, settings, intel, companyName) {
+  return {
+    company: companyName || "该公司",
+    registered: String(intel?.registered_name || "").trim() || companyName || "未知",
+    job: String(job.job_title || "").trim() || "该岗位",
+    industry: String(job.industry || "").trim() || "未知行业",
+    city: String(job.city || settings?.search_city_name || "").trim() || "所在城市",
+    salary: String(job.salary_range || "").trim() || "薪资面议",
+    scale: String(job.scale || "").trim() || "规模未知",
+    financing: String(job.financing || "").trim() || "融资未知",
+    insured: intel?.credit?.insured_count != null ? String(intel.credit.insured_count) : "未知",
+  };
+}
+
+function fillCompanyPrompt(template, ctx) {
+  return String(template).replace(/\{(\w+)\}/g, (m, key) => (ctx[key] != null && ctx[key] !== "" ? String(ctx[key]) : "未知"));
+}
+
+function parseExpectedCities(settings) {
+  try {
+    const list = JSON.parse(settings?.expected_cities || "[]");
+    return Array.isArray(list) ? list.filter(Boolean).map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function buildCompanyTabPayload(job, settings, intel, allJobs) {
+  const scale = parseCompanyScale(job.scale);
+  const industry = classifyCompanyIndustry(job.industry);
+  const strength = classifyCompanyStrength(job, intel);
+  const reputation = classifyCompanyReputation(job, intel);
+  const nature = describeCompanyNature(job);
+  const companyName = String(job.company_name || "").trim() || "未知公司";
+  const registeredName = String(intel?.registered_name || "").trim();
+  const currentValues = {
+    size: scale.bucket,
+    match: industry.bucket,
+    strength: strength.bucket,
+    risk: reputation.bucket,
+  };
+
+  const ctx = buildCompanyPromptContext(job, settings, intel, companyName);
+  const prompts = COMPANY_PROMPT_LIBRARY.map((tpl, idx) => ({
+    idx,
+    title: tpl.title,
+    tags: tpl.tags,
+    text: fillCompanyPrompt(tpl.text, ctx),
+  }));
+  const points = buildCompanyEvaluationPoints(job, intel, settings, scale, industry, strength, reputation);
+
+  const expectedCities = parseExpectedCities(settings);
+  const cityName = String(job.city || settings?.search_city_name || "").trim();
+  const isTargetCity = Boolean(
+    cityName && (expectedCities.some((c) => cityName.includes(c)) || cityName === String(settings?.search_city_name || ""))
+  );
+  const targetMin = Number(settings?.target_salary_min_k || 0);
+  const targetMax = Number(settings?.target_salary_max_k || 0);
+  const salaryText = String(job.salary_range || "").trim();
+
+  const profileItems = [
+    {
+      label: "公司名称",
+      value: companyName,
+      note: registeredName && registeredName !== companyName
+        ? `工商全称：${registeredName}`
+        : registeredName
+          ? "招聘名与工商全称一致"
+          : "未深查工商全称，可在下方「背景调查入口」核实",
+    },
+    { label: "人员规模", value: String(job.scale || "").trim() ? `${job.scale} · ${scale.bucket}` : "未知", note: scale.detail },
+    { label: "所属行业", value: String(job.industry || "").trim() ? `${job.industry} · ${industry.bucket}` : "未知", note: industry.detail },
+    { label: "公司性质 / 融资", value: nature.value, note: nature.note },
+    {
+      label: "所在城市",
+      value: cityName || "未知",
+      note: cityName
+        ? (isTargetCity ? "目标城市 · 通勤可接受" : "非目标城市 · 需评估通勤或搬迁")
+        : "城市未知，建议面试时确认办公地点",
+    },
+    {
+      label: "招聘人",
+      value: `${job.recruiter_title || "HR"}${job.recruiter_name ? ` · ${job.recruiter_name}` : ""}`,
+      note: `${job.recruiter_active || "活跃度未知"} · 可直接在 Boss 上沟通，留意是否为猎头或外包`,
+    },
+    {
+      label: "经营口碑",
+      value: `风险分 ${Number(job.risk_score || 0)}`,
+      note: reputation.detail,
+    },
+    {
+      label: "岗位薪资",
+      value: salaryText || "未知",
+      note: targetMin ? `你的期望 ${targetMin}-${targetMax || "?"}K，可用下方薪资提示词做市场对标` : "未设置期望薪资，可在设置中补充",
+    },
+  ];
+
+  const pool = Array.isArray(allJobs) ? allJobs : [];
+  const companyKey = job.normalized_company || companyName;
+  const sameSize = scale.bucket !== "未知" ? pool.filter((j) => parseCompanyScale(j.scale).bucket === scale.bucket).length : 0;
+  const sameIndustry = job.industry ? pool.filter((j) => String(j.industry || "") === String(job.industry)).length : 0;
+  const sameCompany = companyKey ? pool.filter((j) => String(j.normalized_company || j.company_name || "") === String(companyKey)).length : 0;
+  const historyCount = Array.isArray(job.company_history) ? job.company_history.length : 0;
+  const summary = [
+    scale.bucket !== "未知" ? `同规模（${scale.bucket}）岗位 ${sameSize} 个` : "同规模岗位：规模未知",
+    job.industry ? `同行业（${job.industry}）岗位 ${sameIndustry} 个` : "同行业岗位：行业未知",
+    `同公司岗位 ${sameCompany} 个`,
+    `本公司沟通记录 ${historyCount} 次`,
+    `本岗位风险分 ${Number(job.risk_score || 0)}`,
+  ];
+
+  const searchBiz = registeredName || companyName;
+  const links = [
+    { name: "天眼查", desc: "工商 / 股权 / 司法风险", url: `https://www.tianyancha.com/search?key=${encodeURIComponent(searchBiz)}` },
+    { name: "爱企查", desc: "工商 / 参保人数 / 经营异常", url: `https://aiqicha.baidu.com/s?q=${encodeURIComponent(searchBiz)}` },
+    { name: "企查查", desc: "行政处罚 / 案件 / 股权穿透", url: `https://www.qcc.com/web/search?key=${encodeURIComponent(searchBiz)}` },
+    { name: "职Q 公司点评", desc: "员工点评 / 面试经验 / 公司评分", url: `https://zhiq.zhaopin.com/gongsidianping?keyword=${encodeURIComponent(companyName)}` },
+    { name: "脉脉", desc: "在职爆料 / 团队氛围 / 裁员", url: `https://maimai.cn/web/search_center?type=company&query=${encodeURIComponent(companyName)}` },
+    { name: "知乎", desc: "真实评价 / 避雷帖 / 行业讨论", url: `https://www.zhihu.com/search?q=${encodeURIComponent(companyName + " 公司 怎么样")}` },
+  ];
+
+  const introFull = String(job.company_intro || "").trim();
+  return {
+    job,
+    companyName,
+    registeredName,
+    scale,
+    industry,
+    strength,
+    reputation,
+    nature,
+    companyIntro: introFull.length > 160 ? `${introFull.slice(0, 160)}…` : introFull,
+    profileItems,
+    points,
+    prompts,
+    links,
+    summary,
+    currentValues,
+  };
+}
+
+function companyTagsMatch(tags, filters) {
+  return COMPANY_FILTER_GROUPS.every((group) => {
+    const selected = filters?.[group.key];
+    if (!selected) return true;
+    const values = tags?.[group.key];
+    return Array.isArray(values) && values.includes(selected);
+  });
+}
+
+function companyTagBadgesHtml(tags, currentValues) {
+  const shortMap = Object.fromEntries(COMPANY_FILTER_GROUPS.map((g) => [g.key, g.short]));
+  return Object.entries(tags || {})
+    .flatMap(([key, values]) =>
+      (Array.isArray(values) ? values : [])
+        .filter((v) => v && (!currentValues || currentValues[key] === v))
+        .map((v) => `<span class="company-tag">${esc(shortMap[key] || key)} · ${esc(v)}</span>`)
+    )
+    .join("");
+}
+
+function companyPointsHtml(points, currentValues) {
+  if (!points.length) {
+    return `<div class="company-empty">当前筛选组合下暂无评价要点，点「全部」或「重置筛选」查看全部。</div>`;
+  }
+  return points
+    .map((p) => `
+      <div class="company-point">
+        <div class="company-point-head">
+          <span class="company-point-title">${esc(p.title)}</span>
+          <span class="company-status company-status-${esc(p.status)}">${esc(p.statusText)}</span>
+        </div>
+        <p class="company-point-text">${esc(p.text)}</p>
+        <div class="company-point-tags">${companyTagBadgesHtml(p.tags, currentValues)}</div>
+      </div>`)
+    .join("");
+}
+
+function companyPromptsHtml(prompts, currentValues) {
+  if (!prompts.length) {
+    return `<div class="company-empty">当前筛选组合下暂无提示词，点「全部」或「重置筛选」查看全部。</div>`;
+  }
+  return prompts
+    .map((p) => `
+      <div class="company-prompt">
+        <div class="company-prompt-head">
+          <span class="company-prompt-title">${esc(p.title)}</span>
+          <button type="button" class="btn btn-secondary btn-xs company-prompt-copy" data-prompt-idx="${p.idx}">一键复制</button>
+        </div>
+        <div class="company-prompt-tags">${companyTagBadgesHtml(p.tags, currentValues)}</div>
+        <p class="company-prompt-preview">${esc(p.text)}</p>
+      </div>`)
+    .join("");
+}
+
+function companyFilterChipsHtml(filters, currentValues) {
+  return COMPANY_FILTER_GROUPS.map((group) => {
+    const options = ["", ...group.options];
+    return `
+      <div class="company-filter-row">
+        <span class="company-filter-label">${esc(group.label)}</span>
+        <div class="company-filter-chips" data-group="${esc(group.key)}">
+          ${options
+            .map((value) => {
+              const active = (filters?.[group.key] || "") === value;
+              const isCurrent = Boolean(value) && currentValues?.[group.key] === value;
+              const label = value || "全部";
+              return `<button type="button" class="company-chip${active ? " active" : ""}" data-group="${esc(group.key)}" data-value="${esc(value)}" aria-pressed="${active}">${esc(label)}${isCurrent ? '<span class="company-chip-now">当前</span>' : ""}</button>`;
+            })
+            .join("")}
+        </div>
+      </div>`;
+  }).join("");
+}
+
+function renderCompanyTabHtml(payload) {
+  const filters = state.companyTabFilters || {};
+  const visiblePoints = payload.points.filter((p) => companyTagsMatch(p.tags, filters));
+  const visiblePrompts = payload.prompts.filter((p) => companyTagsMatch(p.tags, filters));
+
+  return `
+    <div class="company-summary-strip">
+      <span class="summary-title">按公司维度</span>
+      ${payload.summary.map((s) => `<span class="meta-pill">${esc(s)}</span>`).join("")}
+    </div>
+
+    <div class="surface-box">
+      <div class="company-section-head">
+        <h3>公司画像</h3>
+        <span class="muted">来自岗位记录与工商背调，缺失项显示「未知」</span>
+      </div>
+      <div class="company-profile-grid">
+        ${payload.profileItems
+          .map(
+            (it) => `
+          <div class="company-profile-item">
+            <span class="company-profile-label">${esc(it.label)}</span>
+            <strong class="company-profile-value">${esc(it.value)}</strong>
+            <span class="company-profile-note">${esc(it.note)}</span>
+          </div>`
+          )
+          .join("")}
+      </div>
+      ${payload.companyIntro ? `<p class="company-intro">公司简介：${esc(payload.companyIntro)}</p>` : ""}
+    </div>
+
+    <div class="surface-box company-filter-box">
+      <div class="company-filter-head">
+        <strong>分类筛选</strong>
+        <span class="muted">点选分类会同时过滤「评价要点」与「提示词库」；标注「当前」的是该岗位实际分类</span>
+        <button type="button" class="btn btn-ghost btn-xs" id="company-filter-reset">重置筛选</button>
+      </div>
+      ${companyFilterChipsHtml(filters, payload.currentValues)}
+    </div>
+
+    <div class="surface-box">
+      <div class="company-section-head">
+        <h3>评价要点</h3>
+        <span class="muted"><strong id="company-points-count">${visiblePoints.length}</strong> 条</span>
+      </div>
+      <div class="company-points" id="company-points-list">${companyPointsHtml(visiblePoints, payload.currentValues)}</div>
+    </div>
+
+    <div class="surface-box">
+      <div class="company-section-head">
+        <h3>背调提示词库</h3>
+        <span class="muted"><strong id="company-prompts-count">${visiblePrompts.length}</strong> 条 · 复制内容会自动带上当前公司 / 岗位上下文</span>
+      </div>
+      <div class="company-prompts" id="company-prompts-list">${companyPromptsHtml(visiblePrompts, payload.currentValues)}</div>
+    </div>
+
+    <div class="surface-box">
+      <div class="company-section-head">
+        <h3>背景调查入口</h3>
+        <span class="muted">新窗口打开 · 搜索词：${esc(payload.registeredName || payload.companyName)}</span>
+      </div>
+      <div class="company-links">
+        ${payload.links
+          .map(
+            (l) => `<a class="company-link-tile" href="${esc(l.url)}" target="_blank" rel="noreferrer">
+              <span class="company-link-name">${esc(l.name)}<span class="company-link-arrow">↗</span></span>
+              <span class="company-link-desc">${esc(l.desc)}</span>
+            </a>`
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
+function wireCompanyTab(payload) {
+  const pane = els.jobInspectorPane;
+  if (!pane) return;
+  const filters = state.companyTabFilters;
+  const pointsBox = pane.querySelector("#company-points-list");
+  const promptsBox = pane.querySelector("#company-prompts-list");
+  const pointsCount = pane.querySelector("#company-points-count");
+  const promptsCount = pane.querySelector("#company-prompts-count");
+  if (!pointsBox || !promptsBox) return;
+
+  const bindCopyButtons = () => {
+    pane.querySelectorAll("[data-prompt-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const item = payload.prompts[Number(btn.dataset.promptIdx)];
+        if (!item) return;
+        try {
+          await navigator.clipboard.writeText(item.text);
+          const original = btn.textContent;
+          btn.textContent = "已复制 ✓";
+          setTimeout(() => { btn.textContent = original || "一键复制"; }, 1600);
+          els.liveLogLatest.textContent = `已复制「${item.title}」提示词（已带上 ${payload.companyName} 与岗位上下文）`;
+        } catch {
+          alert("复制失败，请手动选中提示词文本复制");
+        }
+      });
+    });
+  };
+
+  const applyFilters = () => {
+    const points = payload.points.filter((p) => companyTagsMatch(p.tags, filters));
+    const prompts = payload.prompts.filter((p) => companyTagsMatch(p.tags, filters));
+    pointsBox.innerHTML = companyPointsHtml(points, payload.currentValues);
+    promptsBox.innerHTML = companyPromptsHtml(prompts, payload.currentValues);
+    if (pointsCount) pointsCount.textContent = String(points.length);
+    if (promptsCount) promptsCount.textContent = String(prompts.length);
+    bindCopyButtons();
+  };
+
+  pane.querySelectorAll(".company-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const group = chip.dataset.group;
+      const value = chip.dataset.value || "";
+      if (!group) return;
+      filters[group] = (filters[group] || "") === value ? "" : value;
+      pane.querySelectorAll(`.company-chip[data-group="${group}"]`).forEach((x) => {
+        const on = (filters[group] || "") === (x.dataset.value || "");
+        x.classList.toggle("active", on);
+        x.setAttribute("aria-pressed", String(on));
+      });
+      applyFilters();
+    });
+  });
+
+  pane.querySelector("#company-filter-reset")?.addEventListener("click", () => {
+    COMPANY_FILTER_GROUPS.forEach((g) => { filters[g.key] = ""; });
+    pane.querySelectorAll(".company-chip").forEach((x) => {
+      const on = (x.dataset.value || "") === "";
+      x.classList.toggle("active", on);
+      x.setAttribute("aria-pressed", String(on));
+    });
+    applyFilters();
+  });
+
+  bindCopyButtons();
+}
+
 async function renderInspector(fetchFresh = false) {
   if (!state.selectedJobId) {
     els.jobInspectorPane.innerHTML = `<div class="empty-state">在左侧选择一个岗位，即可一键发送打招呼语和图片简历。</div>`;
@@ -1142,6 +1815,12 @@ async function renderInspector(fetchFresh = false) {
   const alreadyContacted = CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory);
   const crossPlatNames = [...new Set(crossPlatformHistory.map((h) => platformFullLabel(h.platform || "boss")))];
 
+  if (state.companyFilterJobId !== job.id) {
+    state.companyFilterJobId = job.id;
+    state.companyTabFilters = { size: "", match: "", strength: "", risk: "" };
+  }
+  const companyPayload = buildCompanyTabPayload(job, settings, intel, state.data?.jobs || []);
+
   els.jobInspectorPane.innerHTML = `
     <div class="inspector-head">
       <div>
@@ -1172,6 +1851,7 @@ async function renderInspector(fetchFresh = false) {
     <div class="inspector-tabs" role="tablist" aria-label="岗位详情切换">
       <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">一键打招呼与岗位详情</button>
       <button type="button" role="tab" id="itab-risk" aria-selected="${state.inspectorTab === "risk"}">公司排雷与回复后追问</button>
+      <button type="button" role="tab" id="itab-company" aria-selected="${state.inspectorTab === "company"}">公司评价与背景</button>
     </div>
 
     <div role="tabpanel" aria-labelledby="itab-match" ${state.inspectorTab === "match" ? "" : "hidden"}>
@@ -1336,6 +2016,12 @@ async function renderInspector(fetchFresh = false) {
         </div>
       </div>
     </div>
+
+    <div role="tabpanel" aria-labelledby="itab-company" ${state.inspectorTab === "company" ? "" : "hidden"}>
+      <div class="panel-inner company-tab">
+        ${renderCompanyTabHtml(companyPayload)}
+      </div>
+    </div>
   `;
 
   // Wire sub-tabs
@@ -1348,6 +2034,8 @@ async function renderInspector(fetchFresh = false) {
       ipanels.forEach((p) => { p.hidden = p.getAttribute("aria-labelledby") !== t.id; });
     });
   });
+
+  wireCompanyTab(companyPayload);
 
   const greetingEl = document.getElementById("insp-greeting");
   const lenEl = document.getElementById("insp-greeting-len");
