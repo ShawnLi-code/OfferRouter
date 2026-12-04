@@ -1,8 +1,9 @@
 import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { DATA_DIR } from "./db.mjs";
+import { DATA_DIR, getSettings } from "./db.mjs";
 import { calculateBikePlusMetroMetrics } from "./commute.mjs";
 
 const RUNS_DIR = path.join(DATA_DIR, "ego-runs");
@@ -26,11 +27,111 @@ export function getActiveLock() {
   };
 }
 
+function buildEgoExecEnv() {
+  const env = { ...process.env };
+  if (process.platform !== "win32") {
+    const home = os.homedir();
+    const extraDirs = [
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      path.join(home, ".local", "bin"),
+      path.join(home, ".local", "share", "ego", "active_version_dir"),
+    ];
+    const parts = String(env.PATH || "").split(path.delimiter).filter(Boolean);
+    for (const d of extraDirs) {
+      if (!parts.includes(d)) parts.push(d);
+    }
+    env.PATH = parts.join(path.delimiter);
+  }
+  return env;
+}
+
+export function resolveEgoBrowserBinary(customPath = "") {
+  const home = os.homedir();
+  let settingPath = "";
+  try {
+    settingPath = String(getSettings()?.ego_browser_path || "").trim();
+  } catch {}
+
+  const explicitCandidates = [
+    { p: String(customPath || "").trim(), source: "param" },
+    { p: String(process.env.EGO_BROWSER_PATH || "").trim(), source: "env" },
+    { p: settingPath, source: "setting" },
+  ];
+  for (const item of explicitCandidates) {
+    if (item.p && fs.existsSync(item.p)) {
+      return { bin: item.p, source: item.source, exists: true };
+    }
+  }
+
+  const exeName = process.platform === "win32" ? "ego-browser.exe" : "ego-browser";
+  const standardCandidates = process.platform === "win32"
+    ? [
+        path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser.exe"),
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ego", "active_version_dir", "ego-browser.exe") : "",
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "ego", "ego-browser.exe") : "",
+        path.join(home, ".local", "bin", "ego-browser.exe"),
+      ]
+    : process.platform === "darwin"
+      ? [
+          path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser"),
+          path.join(home, ".local", "bin", "ego-browser"),
+          "/opt/homebrew/bin/ego-browser",
+          "/usr/local/bin/ego-browser",
+          "/Applications/Ego.app/Contents/MacOS/ego-browser",
+        ]
+      : [
+          path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser"),
+          path.join(home, ".local", "bin", "ego-browser"),
+          "/usr/local/bin/ego-browser",
+          "/usr/bin/ego-browser",
+        ];
+
+  for (const candidate of standardCandidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return { bin: candidate, source: "standard_dir", exists: true };
+    }
+  }
+
+  const envObj = buildEgoExecEnv();
+  const pathDirs = String(envObj.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const names = process.platform === "win32" ? ["ego-browser.exe", "ego-browser.cmd", "ego-browser"] : [exeName];
+    for (const n of names) {
+      const full = path.join(dir, n);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return { bin: full, source: "path", exists: true };
+        }
+      } catch {}
+    }
+  }
+
+  return { bin: "ego-browser", source: "fallback", exists: false };
+}
+
+export function getEgoInstallHint(platform = process.platform) {
+  if (platform === "darwin") {
+    return "macOS 请先安装 Ego Lite（确认 ~/.local/share/ego/active_version_dir/ego-browser 或 /opt/homebrew/bin/ego-browser 可用），并启动后扫码登录 Boss 直聘。";
+  }
+  if (platform === "linux") {
+    return "Linux 请先安装 Ego Lite（~/.local/share/ego/active_version_dir/ego-browser 或 /usr/local/bin/ego-browser），并在桌面环境完成 Boss 扫码登录。";
+  }
+  return "Windows 请确认已安装 Ego Lite（%USERPROFILE%\\.local\\share\\ego\\active_version_dir\\ego-browser.exe），并在里面扫码登录 Boss 直聘。";
+}
+
 function killChildTree(child) {
   if (!child) return;
   try {
     if (process.platform === "win32" && child.pid) {
       spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+    } else if (process.platform !== "win32" && child.pid) {
+      try {
+        process.kill(-child.pid, "SIGTERM");
+      } catch {
+        child.kill("SIGTERM");
+      }
+      return;
     }
   } catch {}
   try { child.kill("SIGTERM"); } catch {}
@@ -139,18 +240,20 @@ export async function withEgoSlot(
   }
 }
 
-function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, scope = null } = {}) {
+export function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, scope = null } = {}) {
   const filePath = path.join(RUNS_DIR, `${Date.now()}-${scriptName}.mjs`);
   fs.writeFileSync(filePath, code, "utf8");
   const entry = `await import('${pathToFileURL(filePath).href}')`;
   const slot = scope ? slotsByScope.get(scope) : null;
+  const resolved = resolveEgoBrowserBinary();
+  const execEnv = buildEgoExecEnv();
 
   if (!onLine) {
     return new Promise((resolve, reject) => {
       const child = execFile(
-        "ego-browser",
+        resolved.bin,
         ["nodejs", "-e", entry],
-        { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 },
+        { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: execEnv, windowsHide: true },
         (err, stdout, stderr) => {
           if (slot && slot.childProc === child) slot.childProc = null;
           const combined = [stdout, stderr].filter(Boolean).join("\n");
@@ -158,6 +261,9 @@ function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, sc
             return reject(new Error("任务已被用户手动中止"));
           }
           if (err) {
+            if (err.code === "ENOENT") {
+              return reject(new Error(`未检测到 ego-browser（${getEgoInstallHint()}）`));
+            }
             return reject(new Error(`${err.message}\n${combined}`.trim()));
           }
           resolve({ stdout: stdout || "", stderr: stderr || "", combined });
@@ -168,7 +274,11 @@ function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, sc
   }
 
   return new Promise((resolve, reject) => {
-    const child = spawn("ego-browser", ["nodejs", "-e", entry], { windowsHide: true });
+    const child = spawn(resolved.bin, ["nodejs", "-e", entry], {
+      windowsHide: true,
+      detached: process.platform !== "win32",
+      env: execEnv,
+    });
     if (slot) slot.childProc = child;
     let stdout = "";
     let stderr = "";
@@ -202,7 +312,11 @@ function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, sc
     child.on("error", (err) => {
       clearTimeout(timer);
       if (slot && slot.childProc === child) slot.childProc = null;
-      reject(err);
+      if (err.code === "ENOENT") {
+        reject(new Error(`未检测到 ego-browser（${getEgoInstallHint()}）`));
+      } else {
+        reject(err);
+      }
     });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -220,7 +334,61 @@ function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = null, sc
   });
 }
 
-function parseMarkedJson(output, marker = "RESULT_JSON:") {
+export async function checkEgoEnvironment(customPath = "", { probeProfiles = false } = {}) {
+  const resolved = resolveEgoBrowserBinary(customPath);
+  const hint = getEgoInstallHint();
+  if (!resolved.exists) {
+    return {
+      ok: false,
+      installed: false,
+      bin: resolved.bin,
+      source: resolved.source,
+      profiles: [],
+      platform: process.platform,
+      install_hint: hint,
+      message: "未在本机检测到 ego-browser 可执行文件",
+    };
+  }
+  if (!probeProfiles) {
+    return {
+      ok: true,
+      installed: true,
+      bin: resolved.bin,
+      source: resolved.source,
+      profiles: [],
+      platform: process.platform,
+      install_hint: hint,
+      message: `已检测到 ego-browser (${resolved.bin})`,
+    };
+  }
+  try {
+    const profiles = await listEgoProfiles();
+    return {
+      ok: true,
+      installed: true,
+      bin: resolved.bin,
+      source: resolved.source,
+      profiles: Array.isArray(profiles) ? profiles : [],
+      platform: process.platform,
+      install_hint: hint,
+      message: `Ego 引擎正常，检测到 ${(profiles || []).length} 个浏览器配置`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      installed: true,
+      bin: resolved.bin,
+      source: resolved.source,
+      profiles: [],
+      error: err.message,
+      platform: process.platform,
+      install_hint: hint,
+      message: `已找到 ego-browser，但读取账号配置失败（请确认 Ego 客户端已启动或路径权限正常）：${err.message}`,
+    };
+  }
+}
+
+export function parseMarkedJson(output, marker = "RESULT_JSON:") {
   const lines = String(output).split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i].startsWith(marker)) {
@@ -545,22 +713,25 @@ function normalizeParsedResume(trackKey, p) {
 
   const skillText = cleanSection(p.skillText, "专业技能");
   const knownSkillTokens = [
-    "Python", "Pytest", "HTTPX", "asyncio", "FastAPI", "Playwright", "Selenium", "Requests", "Allure",
-    "Postman", "Apifox", "JMeter", "Docker", "Linux", "SQL", "MySQL", "SQLite", "Java", "Git",
-    "RAG", "LLM", "Prompt", "MCP", "Function Call", "DeepSeek", "LangChain", "React", "Wireshark", "Charles",
+    "Java", "Spring Boot", "Spring Cloud", "Golang", "Go", "Python", "FastAPI", "Django", "Node.js", "NestJS",
+    "TypeScript", "JavaScript", "React", "Next.js", "Vue", "Nuxt", "Vite", "Webpack", "Tailwind", "小程序", "Flutter",
+    "MySQL", "PostgreSQL", "Redis", "Kafka", "RabbitMQ", "SQL", "SQLite", "Docker", "Kubernetes", "K8s", "Linux", "Git",
+    "PyTorch", "Transformer", "LLM", "大模型", "RAG", "Agent", "Prompt", "MCP", "Function Call", "DeepSeek", "LangChain", "vLLM",
+    "PRD", "Figma", "Axure", "Sketch", "B端", "SaaS", "数据分析", "A/B测试", "用户增长", "内容运营",
+    "Pytest", "HTTPX", "Playwright", "Selenium", "Requests", "Allure", "Postman", "Apifox", "JMeter", "Wireshark", "Charles",
   ];
   const skills = knownSkillTokens.filter((k) =>
     `${p.fullRawText}`.toLowerCase().includes(k.toLowerCase())
   );
-  if (skillText && skills.length < 4) {
-    skills.push(...skillText.split(/[，,。\n；;]+/).map((s) => s.trim()).filter((s) => s.length >= 2 && s.length <= 24).slice(0, 8));
+  if (skillText && skills.length < 6) {
+    skills.push(...skillText.split(/[，,。\n；;、]+/).map((s) => s.trim()).filter((s) => s.length >= 2 && s.length <= 24).slice(0, 14));
   }
 
   return {
     track_key: trackKey,
     source: "boss_ego_sync",
     candidate_name: p.candidateName || "",
-    years_label: p.yearsLabel || "1年经验",
+    years_label: p.yearsLabel || "",
     summary: cleanSection(p.summaryText, "个人优势"),
     skills: [...new Set(skills)],
     experiences,
@@ -604,17 +775,19 @@ export function isBossVerificationUrl(rawUrl, bodyText = "") {
 export async function scrapeBossJobs({
   profileId,
   query = "AI测试",
-  city = "101280100",
+  city = "100010000",
   maxJobs = 8,
   minHrActive = "week",
   minDelayMs = 4500,
   maxDelayMs = 8500,
   existingIds = [],
   skipExisting = true,
-  filterMinSalaryK = 7,
+  filterMinSalaryK = 0,
   excludeIntern = true,
-  excludeNonQa = true,
-  targetCityName = "广州",
+  excludeNonQa = false,
+  jobProfilePreset = "general",
+  customExcludeKeywords = [],
+  targetCityName = "",
   bossJobType = "",
   bossExperience = "",
   bossSalary = "",
@@ -625,6 +798,8 @@ export async function scrapeBossJobs({
   const safeMinDelay = Math.max(3000, Number(minDelayMs) || 4500);
   const safeMaxDelay = Math.max(safeMinDelay + 1000, Number(maxDelayMs) || 8500);
   const safeClickBudget = Math.max(safeMax + 5, Math.min(55, Number(maxClicksPerStep) || 32));
+  const cleanCityTarget = String(targetCityName || "").replace(/市$/, "").trim();
+  const normalizedCityName = cleanCityTarget === "全国" ? "" : cleanCityTarget;
 
   return withEgoSlot({ scope: profileId, label: `抓取 Boss 岗位「${query}」(${profileId})`, kind: "PATROL", onLog }, async () => {
     const filterTags = [
@@ -645,10 +820,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 const knownSet = new Set(${JSON.stringify(existingIds)});
 const skipExisting = ${JSON.stringify(Boolean(skipExisting))};
-const filterMinSalaryK = ${JSON.stringify(Number(filterMinSalaryK ?? 7))};
+const filterMinSalaryK = ${JSON.stringify(Number(filterMinSalaryK ?? 0))};
 const excludeIntern = ${JSON.stringify(Boolean(excludeIntern))};
 const excludeNonQa = ${JSON.stringify(Boolean(excludeNonQa))};
-const targetCityName = ${JSON.stringify(String(targetCityName || "广州").replace(/市$/, ""))};
+const jobProfilePreset = ${JSON.stringify(String(jobProfilePreset || "general"))};
+const customExcludeKeywords = ${JSON.stringify(Array.isArray(customExcludeKeywords) ? customExcludeKeywords.map((s) => String(s || "").toLowerCase()).filter(Boolean) : [])};
+const targetCityName = ${JSON.stringify(normalizedCityName)};
 const maxClickBudget = ${safeClickBudget};
 
 function parseSalaryMinK(sal) {
@@ -752,20 +929,23 @@ for (let idx = 0; idx < maxScanCards && collected.length < totalTarget && detail
     continue;
   }
 
-  // 列表零点击预筛：拦截实习、低于最低薪资、<本市异地>与明显非测试岗位（年限不设硬门槛）
+  // 列表零点击预筛：拦截实习、低于最低薪资、明确异地（仅在指定目标城市时）、自定义排除词；非 qa_ai 赛道不再拦截开发/产品/运营等岗位
   let preSkipReason = "";
   const t = String(listMeta.jobName || "");
+  const tLow = t.toLowerCase();
   const exp = String(listMeta.jobExperience || "");
   if (excludeIntern && (/实习|兼职|校招|管培生|暑期/.test(t) || listMeta.daysPerWeekDesc || /(天\\/周|个月|在校|应届)/.test(exp))) {
     preSkipReason = "实习/应届";
+  } else if (customExcludeKeywords.some((kw) => tLow.includes(kw))) {
+    preSkipReason = "自定义排除";
   } else if (filterMinSalaryK > 0) {
     const salMin = parseSalaryMinK(listMeta.salaryDesc);
     if (salMin !== null && salMin < filterMinSalaryK) preSkipReason = "低于起薪";
   }
-  if (!preSkipReason && (listMeta.outland || (listMeta.cityName && targetCityName && !listMeta.cityName.includes(targetCityName)))) {
+  if (!preSkipReason && targetCityName && (listMeta.outland || (listMeta.cityName && !listMeta.cityName.includes(targetCityName)))) {
     preSkipReason = "异地";
   }
-  if (!preSkipReason && excludeNonQa) {
+  if (!preSkipReason && jobProfilePreset === "qa_ai" && excludeNonQa) {
     const obviousNonQa = /销售|商务|BD|客服|运营|产品经理|产品专家|产品策划|Java开发|前端开发|后端开发|全栈开发|算法工程师|解决方案工程师|实施工程师|自动驾驶|智能驾驶|智驾测试|路测员|安全员|动环|充电桩|电气.*调试|自控调试|硬件测试|元器件测试|整车集成|车身域|EMC|安规|射频测试|测试\\s*[\\/／]\\s*(?:C|Java|Python|开发)/i.test(t);
     if (obviousNonQa && !/软件测试|AI测试|大模型测试|模型评测|AI评测/.test(t)) {
       preSkipReason = "明显非软件AI测";
@@ -1414,8 +1594,14 @@ try {
   });
 }
 
-export async function syncBossContactedChats({ profileId, maxItems = 60, onLog = () => {} }) {
-  return withEgoSlot({ scope: profileId, label: `同步 Boss 历史沟通记录 (${profileId})`, kind: "INTERACTIVE", onLog }, async () => {
+export async function syncBossContactedChats({
+  profileId,
+  maxItems = 60,
+  handOffOnVerify = true,
+  kind = "INTERACTIVE",
+  onLog = () => {},
+}) {
+  return withEgoSlot({ scope: profileId, label: `同步 Boss 历史沟通记录 (${profileId})`, kind, onLog }, async () => {
     onLog(`正在打开 ${profileId} 的 Boss 聊天列表核对历史已沟通公司...`);
     const code = `
 const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
@@ -1433,12 +1619,16 @@ try {
       || /请完成安全验证|拖动滑块|点击按钮进行验证|访问异常|账号异常|扫码登录/.test(body);
   });
   if (verify) {
-    handedOff = true;
     const url = await page.url().catch(() => "");
-    await task.handOff();
+    if (${Boolean(handOffOnVerify)}) {
+      handedOff = true;
+      await task.handOff();
+    } else {
+      await task.finish({ keep: [] }).catch(() => {});
+    }
     console.log("RESULT_JSON:" + JSON.stringify({
       status: "VERIFICATION_REQUIRED",
-      taskSpaceId: task.spaceId,
+      taskSpaceId: ${Boolean(handOffOnVerify)} ? task.spaceId : null,
       url,
       chats: [],
       message: "同步 Boss 沟通列表需要登录或安全验证，请在 Ego 完成后重试",

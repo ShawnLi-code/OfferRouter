@@ -10,44 +10,100 @@ permissions:
   contents: write
 
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+            is_windows: true
+            is_linux: false
+            is_macos_intel: false
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+            bundles: dmg
+            is_windows: false
+            is_linux: false
+            is_macos_intel: false
+          - platform: macos-latest
+            target: x86_64-apple-darwin
+            bundles: dmg
+            is_windows: false
+            is_linux: false
+            is_macos_intel: true
+          - platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb,appimage
+            is_windows: false
+            is_linux: true
+            is_macos_intel: false
+
+    runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js (syntax check & Tauri CLI)
         uses: actions/setup-node@v4
         with:
           node-version: "24"
           cache: "npm"
 
+      - name: Install Linux Tauri system dependencies
+        if: matrix.is_linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.is_macos_intel && 'x86_64-apple-darwin' || '' }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: ${{ matrix.target }}
 
-      - name: Install dependencies and run tests
+      - name: Install Tauri CLI and run Rust tests & frontend syntax check
         run: |
           npm ci
-          npm test
+          node --check public/app.js
+          cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri bundles & create GitHub Release
+      - name: Build pure Rust Tauri bundles & create GitHub Release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: "Boss AI Router v__VERSION__"
-          releaseBody: "请下载 Windows 安装包（*-setup.exe）或直接在桌面端内点击「检查更新 / 一键更新」。"
+          releaseName: "OfferRouter v__VERSION__"
+          releaseBody: |
+            ## OfferRouter v__VERSION__（纯 Rust + Tauri 2 原生单文件版）
+
+            - **零本地监听端口 / 零 Node.js 运行时依赖**：完全基于纯 Rust 后端 + Tauri 2 IPC + 系统原生 WebView，安装包约 10–15MB。
+            - **Linux 命令行服务器无头自检**：支持 `./OfferRouter --self-test` 在无桌面环境的一线 Linux 服务器执行完整端到端自检。
+
+            ### 下载对应安装包
+            - **Windows (x64)**：`*-setup.exe`（安装包）、`*.msi` 或 `OfferRouter-portable-x64.exe`（单文件便携版）
+            - **macOS (Apple Silicon M1/M2/M3/M4)**：`*aarch64.dmg`
+            - **macOS (Intel)**：`*x64.dmg`
+            - **Linux (x64)**：`*.AppImage`（全发行版通用免安装，需 `chmod +x`）、`*.deb`（Ubuntu/Debian）或 `OfferRouter-linux-x64`（独立可执行文件）
+
+            > **macOS 首次打开提示“无法验证开发者 / 已损坏”？** 拖入「应用程序」后在终端执行一次：
+            > `xattr -cr /Applications/OfferRouter.app`
+
+            ### 使用前仅需一步
+            所有平台均已内置完整 Rust 引擎，启动即可直接使用；使用抓岗与自动沟通功能前请确认本机已安装并登录 **ego-browser**（打开软件点击左下角「环境自检」可一键校验）。
           releaseDraft: false
           prerelease: false
-          args: --bundles nsis,msi
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
 
-      - name: Upload standalone boss-ai-router.exe to Release
+      - name: Upload standalone Windows executable
+        if: matrix.is_windows
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -57,7 +113,31 @@ jobs:
             $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
             $tag = "v$ver"
           }
-          $exe = "src-tauri\target\release\boss-ai-router.exe"
-          if (Test-Path $exe) {
-            gh release upload $tag $exe --clobber
+          $exe = "src-tauri\target\${{ matrix.target }}\release\boss-ai-router.exe"
+          if (-not (Test-Path $exe)) {
+            $exe = "src-tauri\target\release\boss-ai-router.exe"
           }
+          if (Test-Path $exe) {
+            Copy-Item $exe "OfferRouter-portable-x64.exe" -Force
+            gh release upload $tag "OfferRouter-portable-x64.exe" --clobber
+          }
+
+      - name: Upload standalone Linux executable
+        if: matrix.is_linux
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if [[ ! "$TAG" == v* ]]; then
+            VER=$(node -p "require('./package.json').version")
+            TAG="v${VER}"
+          fi
+          BIN="src-tauri/target/${{ matrix.target }}/release/boss-ai-router"
+          if [ ! -f "$BIN" ]; then
+            BIN="src-tauri/target/release/boss-ai-router"
+          fi
+          if [ -f "$BIN" ]; then
+            cp "$BIN" OfferRouter-linux-x64
+            chmod +x OfferRouter-linux-x64
+            gh release upload "$TAG" OfferRouter-linux-x64 --clobber
+          fi

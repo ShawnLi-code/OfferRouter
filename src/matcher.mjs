@@ -1,3 +1,11 @@
+import {
+  QA_CAPABILITY_TAXONOMY,
+  KNOWN_CHINA_CITIES,
+  extractDynamicResumeCapabilities,
+  getJobProfilePreset,
+  parseKeywordList,
+} from "./profiles.mjs";
+
 export const DEFAULT_TARGET_ROLES = [
   "AI应用测试",
   "AI测试",
@@ -12,33 +20,9 @@ export const DEFAULT_TARGET_ROLES = [
 
 /**
  * 开源 ATS / BossFlow 启发的多维度能力词典：
- * 支持中英文同义词归一（例如 接口自动化 ≈ API测试 ≈ Requests/Postman，Prompt ≈ 提示词）。
+ * 保留默认 QA+AI 词表导出以兼容历史测试，同时按职业赛道动态切换词典并融合简历自定义技能。
  */
-export const CAPABILITY_TAXONOMY = [
-  // Core QA & Work Content
-  { key: "功能测试", cluster: "core_qa", weight: 1.4, aliases: ["功能测试", "黑盒测试", "系统测试", "冒烟测试", "业务测试"] },
-  { key: "测试用例", cluster: "core_qa", weight: 1.3, aliases: ["测试用例", "测试计划", "测试方案", "测试报告", "需求评审"] },
-  { key: "缺陷管理", cluster: "core_qa", weight: 1.1, aliases: ["缺陷管理", "bug定位", "缺陷跟踪", "复现", "质量保障", "全流程"] },
-  { key: "回归测试", cluster: "core_qa", weight: 1.0, aliases: ["回归测试", "集成测试", "联调测试", "验收测试", "uat"] },
-  // API & Automation
-  { key: "接口测试", cluster: "automation_api", weight: 1.5, aliases: ["接口测试", "api测试", "接口自动化", "postman", "requests", "http接口", "restful"] },
-  { key: "Python自动化", cluster: "automation_api", weight: 1.5, aliases: ["python", "pytest", "unittest", "自动化脚本", "自动化框架", "自动化测试"] },
-  { key: "UI自动化", cluster: "automation_api", weight: 1.3, aliases: ["playwright", "selenium", "ui自动化", "web自动化", "app自动化", "appium"] },
-  { key: "CI/CD持续集成", cluster: "automation_api", weight: 1.1, aliases: ["ci/cd", "cicd", "jenkins", "gitlab", "allure", "git"] },
-  // Perf, Infra & DB
-  { key: "性能测试", cluster: "perf_infra", weight: 1.2, aliases: ["性能测试", "压测", "压力测试", "jmeter", "locust", "负载测试"] },
-  { key: "数据库/SQL", cluster: "perf_infra", weight: 1.2, aliases: ["sql", "mysql", "数据库", "redis", "数据校验"] },
-  { key: "Linux/Docker", cluster: "perf_infra", weight: 1.1, aliases: ["linux", "docker", "抓包", "charles", "fiddler", "日志定位"] },
-  { key: "多端/兼容性测试", cluster: "perf_infra", weight: 1.1, aliases: ["兼容", "android", "ios", "小程序", "web后台", "客户端"] },
-  // AI, LLM, RAG, Eval & Training
-  { key: "大模型/AI测试", cluster: "ai_eval", weight: 1.6, aliases: ["大模型", "llm", "ai测试", "ai应用", "生成式ai", "aigc", "智能问答", "对话机器人"] },
-  { key: "模型效果评测", cluster: "ai_eval", weight: 1.6, aliases: ["评测", "模型评估", "效果评估", "评测集", "benchmark", "幻觉", "badcase", "准确率", "召回率"] },
-  { key: "RAG/知识库", cluster: "ai_eval", weight: 1.5, aliases: ["rag", "知识库", "向量库", "向量检索", "milvus", "chromadb", "embedding"] },
-  { key: "Prompt/提示词", cluster: "ai_eval", weight: 1.5, aliases: ["prompt", "提示词", "prompt调优", "提示词工程", "上下文工程"] },
-  { key: "Agent/工作流", cluster: "ai_eval", weight: 1.4, aliases: ["agent", "智能体", "dify", "langchain", "coze", "工作流"] },
-  { key: "语音/外呼/实时交互", cluster: "ai_eval", weight: 1.7, aliases: ["外呼", "语音机器人", "语音交互", "智能音箱", "智能语音", "语音助手", "asr", "tts", "vad", "barge-in", "打断", "唤醒", "sip", "voip", "freeswitch", "webrtc", "全双工", "wer", "cer", "ttfa", "首响", "呼叫中心", "对话机器人", "智能客服", "声学"] },
-  { key: "AI训练/微调标注", cluster: "ai_eval", weight: 1.3, aliases: ["ai训练", "语料", "标注", "sft", "rlhf", "微调", "数据集", "质检"] },
-];
+export const CAPABILITY_TAXONOMY = QA_CAPABILITY_TAXONOMY;
 
 export function isVoiceOutboundJob(job = {}) {
   const title = String(job.job_title || "");
@@ -58,6 +42,35 @@ const CLUSTER_LABELS = {
   automation_api: "接口与自动化工程",
   perf_infra: "性能/SQL/Linux定位",
   ai_eval: "AI/大模型/RAG/Prompt评测",
+  backend_lang: "服务端语言与框架",
+  data_storage: "数据库与缓存架构",
+  distributed: "微服务与高并发架构",
+  infra_ops: "容器化与云原生运维",
+  fe_core: "前端基础与TypeScript",
+  fe_framework: "主流前端框架(React/Vue)",
+  fe_eng: "前端工程化与构建",
+  fe_cross: "跨端与小程序研发",
+  fe_perf: "前端性能优化与可视化",
+  ai_core: "大模型原理与多模态",
+  ai_framework: "深度学习训练框架",
+  ai_train: "模型微调与对齐",
+  ai_app: "Agent与RAG工程",
+  ai_infra: "模型推理加速与部署",
+  ai_domain: "NLP/CV/语音算法",
+  pm_core: "需求分析与原型规划",
+  pm_domain: "B端/C端业务产品",
+  pm_ai: "AI产品与工作流设计",
+  pm_data: "数据分析与商业化",
+  ops_user: "用户与私域运营",
+  ops_content: "内容与新媒体运营",
+  ops_growth: "活动策划与投放增长",
+  ops_ecom: "电商与达人合作",
+  ops_data: "运营数据复盘与推进",
+  design_ui: "UI视觉与设计规范",
+  design_ux: "UX交互与体验架构",
+  design_tool: "专业设计工具链",
+  design_plus: "动效与AIGC创意设计",
+  custom_resume: "简历核心技能命中",
 };
 
 function normalizeText(text = "") {
@@ -136,11 +149,13 @@ export function parseSalaryRangeK(salaryText = "") {
 }
 
 export function evaluateSalaryFit(salaryText = "", settings = {}) {
-  const minSalaryK = settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null
-    ? 7
-    : Number(settings.filter_min_salary_k);
-  const targetMinK = Number(settings.target_salary_min_k || 9);
-  const targetMaxK = Number(settings.target_salary_max_k || 12);
+  const isLegacyQaFallback = !settings.job_profile_preset || settings.job_profile_preset === "qa_ai";
+  const hasMinSetting = settings.filter_min_salary_k !== undefined && settings.filter_min_salary_k !== null && settings.filter_min_salary_k !== "";
+  const minSalaryK = hasMinSetting ? Number(settings.filter_min_salary_k) : (isLegacyQaFallback ? 7 : 0);
+  const hasTargetMin = settings.target_salary_min_k !== undefined && settings.target_salary_min_k !== null && settings.target_salary_min_k !== "";
+  const hasTargetMax = settings.target_salary_max_k !== undefined && settings.target_salary_max_k !== null && settings.target_salary_max_k !== "";
+  const targetMinK = hasTargetMin ? Number(settings.target_salary_min_k) : (isLegacyQaFallback ? 9 : 0);
+  const targetMaxK = hasTargetMax ? Number(settings.target_salary_max_k) : (isLegacyQaFallback ? 12 : 0);
   const parsed = parseSalaryRangeK(salaryText);
 
   if (parsed.min === null) {
@@ -164,6 +179,18 @@ export function evaluateSalaryFit(salaryText = "", settings = {}) {
       below_min: true,
       weight_bonus: -15,
       rank: 0,
+    };
+  }
+
+  if (targetMinK <= 0 || targetMaxK <= 0 || targetMaxK < targetMinK) {
+    return {
+      ...parsed,
+      tier: "OPEN",
+      label: parsed.raw || "薪资达标",
+      highlighted: false,
+      below_min: false,
+      weight_bonus: 0,
+      rank: 2,
     };
   }
 
@@ -230,11 +257,13 @@ export function evaluateSalaryFit(salaryText = "", settings = {}) {
 
 function parseAllowedCities(targetCityOrSettings = "广州") {
   if (Array.isArray(targetCityOrSettings)) {
-    return targetCityOrSettings.map((c) => String(c || "").replace(/市$/, "").trim()).filter(Boolean);
+    const cleaned = targetCityOrSettings.map((c) => String(c || "").replace(/市$/, "").trim()).filter(Boolean);
+    if (cleaned.includes("全国")) return [];
+    return cleaned;
   }
   if (targetCityOrSettings && typeof targetCityOrSettings === "object") {
     const rawExpected = targetCityOrSettings.expected_cities;
-    if (rawExpected) {
+    if (rawExpected !== undefined && rawExpected !== null && String(rawExpected).trim() !== "") {
       let arr = [];
       if (Array.isArray(rawExpected)) arr = rawExpected;
       else {
@@ -246,13 +275,22 @@ function parseAllowedCities(targetCityOrSettings = "广州") {
         }
       }
       const cleaned = arr.map((c) => String(c || "").replace(/市$/, "").trim()).filter(Boolean);
+      if (cleaned.includes("全国")) return [];
       if (cleaned.length > 0) return [...new Set(cleaned)];
     }
-    const single = String(targetCityOrSettings.search_city_name || "广州").replace(/市$/, "").trim();
-    return single ? [single] : [];
+    if (targetCityOrSettings.search_city_name !== undefined && targetCityOrSettings.search_city_name !== null) {
+      const s = String(targetCityOrSettings.search_city_name).replace(/市$/, "").trim();
+      if (!s || s === "全国") return [];
+      return [s];
+    }
+    if (targetCityOrSettings.job_profile_preset && targetCityOrSettings.job_profile_preset !== "qa_ai") {
+      return [];
+    }
+    return ["广州"];
   }
-  const single = String(targetCityOrSettings || "广州").replace(/市$/, "").trim();
-  return single ? [single] : [];
+  const single = String(targetCityOrSettings || "").replace(/市$/, "").trim();
+  if (!single || single === "全国") return [];
+  return [single];
 }
 
 function detectExplicitRemoteCity(job, targetCityOrSettings = "广州") {
@@ -264,8 +302,7 @@ function detectExplicitRemoteCity(job, targetCityOrSettings = "广州") {
   const workAddr = String(job.work_address || "").trim();
   const jobCity = String(job.city || "").replace(/市$/, "").trim();
 
-  const knownCities = ["北京", "上海", "广州", "深圳", "杭州", "成都", "武汉", "南京", "苏州", "芜湖", "西安", "重庆", "长沙", "天津", "青岛", "厦门", "合肥", "郑州"];
-  const others = knownCities.filter((c) => !allowedSet.has(c));
+  const others = KNOWN_CHINA_CITIES.filter((c) => !allowedSet.has(c));
   if (others.length === 0) return "";
   const othersAlternation = others.join("|");
   const containsAllowed = (text) => allowed.some((c) => text.includes(c));
@@ -320,23 +357,34 @@ function getCandidateYears(resume) {
 }
 
 /**
- * 第一关：硬性岗位与经验过滤漏斗
+ * 第一关：通用岗位资格与经验过滤漏斗
  * 1) 过滤实习 / 校招 / 兼职
- * 2) 过滤产品 / 开发 / 算法 / 销售 / 运营 / 硬件路测 / 纯低壁垒标注等非测试岗位
- * 3) 年限分级：优先 1-3年 / 经验不限；3-5年仅当高度测试相关时考虑保留；5-10年淘汰
+ * 1.5) 用户自定义排除词
+ * 2) 按当前职业赛道预设执行相关度与偏离赛道拦截（qa_ai 保留完整软件/AI测试漏斗，其它赛道各按专属词典判定，general/custom 不做行业排斥）
+ * 2.5) 最低起薪门槛
+ * 2.6) 期望城市白名单异地拦截
+ * 3) 年限分级过滤（支持 all / fresh_0_1 / 1_3_only / prefer_1_3_allow_3_5 / prefer_3_5 / prefer_5_plus）
  */
-export function evaluateJobEligibility(job, settings = {}) {
+export function evaluateJobEligibility(job, settings = {}, resume = null) {
   const title = String(job.job_title || "").trim();
   const jd = String(job.jd_text || "").trim();
   const expReq = String(job.experience_req || "").trim();
   const fullLower = normalizeText(`${title}\n${jd}`);
 
+  const presetKey = settings.job_profile_preset || (settings.filter_exclude_non_qa === "false" ? "general" : "qa_ai");
+  const preset = getJobProfilePreset(presetKey);
+  const isQaPreset = preset.key === "qa_ai";
+
   const excludeIntern = settings.filter_exclude_intern !== "false";
-  const excludeNonQa = settings.filter_exclude_non_qa !== "false";
+  const excludeOffDomain = isQaPreset
+    ? settings.filter_exclude_non_qa !== "false"
+    : (settings.filter_exclude_off_domain !== "false" && settings.filter_exclude_non_qa !== "false");
   const excludeRemote = settings.filter_exclude_remote !== "false";
-  const targetCityName = String(settings.search_city_name || "广州").trim();
+  const targetCityName = settings.search_city_name !== undefined ? String(settings.search_city_name || "").trim() : "广州";
   const expMode = settings.filter_exp_mode || "prefer_1_3_allow_3_5";
   const salaryFit = evaluateSalaryFit(job.salary_range, settings);
+  const customExcludeKws = parseKeywordList(settings.custom_exclude_keywords);
+  const customIncludeKws = parseKeywordList(settings.custom_include_keywords);
 
   // 1. 实习 / 兼职 / 校招拦截
   if (excludeIntern) {
@@ -356,22 +404,53 @@ export function evaluateJobEligibility(job, settings = {}) {
     }
   }
 
-  // 计算软件测试与AI评测相关度
+  // 1.5 用户自定义排除词
+  if (customExcludeKws.length > 0) {
+    const hitEx = customExcludeKws.find((kw) => matchesAlias(fullLower, kw));
+    if (hitEx) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "CUSTOM_EXCLUDED",
+        filter_reason: `已过滤·命中自定义排除词（${hitEx}）`,
+        qa_relevance: 0,
+        exp_tier: "OFF_DOMAIN",
+        exp_badge: `排除·${hitEx}`,
+      };
+    }
+  }
+
+  // 计算当前赛道相关度
+  const activeTaxonomy = [...preset.taxonomy, ...extractDynamicResumeCapabilities(resume, settings, preset.taxonomy)];
   const titleHasCoreQa = /软件测试|测试工程师|测试开发|测开|AI测试|AI应用测试|大模型测试|模型评测|AI评测|^测试$|功能测试|自动化测试|接口测试|QA|Quality/i.test(title);
   const titleHasSoftTest = /测试|评测/i.test(title);
   const titleHasPromptOrTrainer = /提示词|prompt|ai训练/i.test(title);
-  const jdQaCaps = CAPABILITY_TAXONOMY.filter((cap) => hasCapability(normalizeText(jd), cap));
-  const coreQaCapsCount = jdQaCaps.filter((c) => ["core_qa", "automation_api", "perf_infra"].includes(c.cluster)).length;
-  const aiEvalCapsCount = jdQaCaps.filter((c) => c.cluster === "ai_eval").length;
-  const qaRelevance = Math.min(
-    100,
-    (titleHasCoreQa ? 50 : titleHasSoftTest ? 38 : titleHasPromptOrTrainer ? 28 : 0) +
-      Math.min(35, coreQaCapsCount * 7) +
-      Math.min(25, aiEvalCapsCount * 7)
-  );
+  const titlePositive = isQaPreset
+    ? (titleHasCoreQa || titleHasSoftTest)
+    : Boolean(preset.titlePositiveRegex?.test(title));
 
-  // 2. 非测试类杂岗过滤
-  if (excludeNonQa) {
+  const jdMatchedCaps = activeTaxonomy.filter((cap) => hasCapability(normalizeText(jd), cap));
+  const coreQaCapsCount = jdMatchedCaps.filter((c) => ["core_qa", "automation_api", "perf_infra"].includes(c.cluster)).length;
+  const aiEvalCapsCount = jdMatchedCaps.filter((c) => c.cluster === "ai_eval").length;
+
+  let qaRelevance = 60;
+  if (isQaPreset) {
+    qaRelevance = Math.min(
+      100,
+      (titleHasCoreQa ? 50 : titleHasSoftTest ? 38 : titleHasPromptOrTrainer ? 28 : 0) +
+        Math.min(35, coreQaCapsCount * 7) +
+        Math.min(25, aiEvalCapsCount * 7)
+    );
+  } else if (preset.key === "general" || preset.key === "custom") {
+    const customHits = customIncludeKws.filter((kw) => matchesAlias(fullLower, kw)).length;
+    const watchHits = parseKeywordList(settings.watchlist_keywords).filter((kw) => matchesAlias(fullLower, kw)).length;
+    qaRelevance = Math.min(100, 45 + Math.min(35, jdMatchedCaps.length * 9) + Math.min(20, (customHits + watchHits) * 10));
+  } else {
+    qaRelevance = Math.min(100, (titlePositive ? 55 : 0) + Math.min(45, jdMatchedCaps.length * 11));
+  }
+
+  // 2. 赛道杂岗过滤
+  if (isQaPreset && excludeOffDomain) {
     // A. 硬件 / 驾驶路测 / 车身域整车 / 电子实验室 / 动环电力 / 纯低壁垒标注市场测评（保留智能音箱/语音AI/音频机器人软硬件联动测试）
     const voiceAiHardwareException = isVoiceOutboundJob(job) || /音箱|语音|音频|声学|ASR|TTS|唤醒|打断|外呼|对话机器人/i.test(`${title}\n${jd.slice(0, 500)}`);
     const hardNonVoiceHardware = /自动驾驶.*测试|智能驾驶测试|试驾|安全员|路测员|开车测试|车身域|整车集成|电子元器件|动环|电力监控|电磁兼容|EMC|安规|老化测试|仪器仪表/.test(`${title}\n${jd.slice(0, 400)}`);
@@ -473,9 +552,45 @@ export function evaluateJobEligibility(job, settings = {}) {
         exp_badge: "非测试岗",
       };
     }
+  } else if (preset.key === "custom" && excludeOffDomain && customIncludeKws.length > 0) {
+    const matchedInclude = customIncludeKws.some((kw) => matchesAlias(fullLower, kw));
+    if (!matchedInclude) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "NON_TARGET_ROLE",
+        filter_reason: `已过滤·未命中自定义目标词（${customIncludeKws.slice(0, 3).join("、")}）`,
+        qa_relevance: qaRelevance,
+        exp_tier: "OFF_DOMAIN",
+        exp_badge: "未命中目标词",
+      };
+    }
+  } else if (!isQaPreset && preset.key !== "general" && preset.key !== "custom" && excludeOffDomain) {
+    if (preset.offDomainRegex && preset.offDomainRegex.test(title) && !titlePositive) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "NON_TARGET_ROLE",
+        filter_reason: `已过滤·明显偏离「${preset.label}」方向`,
+        qa_relevance: qaRelevance,
+        exp_tier: "OFF_DOMAIN",
+        exp_badge: "偏离赛道",
+      };
+    }
+    if (!titlePositive && qaRelevance < 22) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "NON_TARGET_ROLE",
+        filter_reason: `已过滤·标题与JD未体现「${preset.label}」核心技能`,
+        qa_relevance: qaRelevance,
+        exp_tier: "OFF_DOMAIN",
+        exp_badge: "赛道相关性低",
+      };
+    }
   }
 
-  // 2.5 最低薪资门槛过滤（起薪低于最低期望默认 7K 直接淘汰）
+  // 2.5 最低薪资门槛过滤
   if (salaryFit.below_min) {
     return {
       eligible: false,
@@ -488,12 +603,12 @@ export function evaluateJobEligibility(job, settings = {}) {
     };
   }
 
-  // 2.6 异地/跨城工作地过滤（支持单城或多期望城市白名单）
+  // 2.6 异地/跨城工作地过滤（支持单城或多期望城市白名单；全国/未设时不拦）
   if (excludeRemote) {
     const remoteCity = detectExplicitRemoteCity(job, settings);
     if (remoteCity) {
       const allowedList = parseAllowedCities(settings);
-      const allowedText = allowedList.length > 1 ? "期望城市" : (allowedList[0] || targetCityName);
+      const allowedText = allowedList.length > 1 ? "期望城市" : (allowedList[0] || targetCityName || "目标城市");
       return {
         eligible: false,
         filter_status: "FILTERED",
@@ -506,10 +621,32 @@ export function evaluateJobEligibility(job, settings = {}) {
     }
   }
 
-  // 3. 经验年限筛选机制：1-3年最高权重全留；3-5年仅高度相关测试可留；5年以上淘汰
+  // 3. 经验年限筛选机制
   const reqExp = parseExperienceYears(expReq, jd);
-  if (expMode !== "all") {
-    if (reqExp.min >= 5) {
+  if (expMode !== "all" && expMode !== "prefer_5_plus") {
+    if (expMode === "fresh_0_1" && reqExp.min >= 3) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "EXP_OUT_OF_RANGE",
+        filter_reason: `已过滤·当前设定仅保留应届/1年以内/不限（该岗要求 ${reqExp.label}）`,
+        qa_relevance: qaRelevance,
+        exp_tier: "TOO_HIGH",
+        exp_badge: `${reqExp.label}超档`,
+      };
+    }
+    if (expMode === "prefer_3_5" && reqExp.min >= 10) {
+      return {
+        eligible: false,
+        filter_status: "FILTERED",
+        filter_category: "EXP_OUT_OF_RANGE",
+        filter_reason: `已过滤·经验要求 ${reqExp.label}（超出 3-5年档位上限）`,
+        qa_relevance: qaRelevance,
+        exp_tier: "TOO_HIGH",
+        exp_badge: `${reqExp.label}超档`,
+      };
+    }
+    if ((expMode === "1_3_only" || expMode === "prefer_1_3_allow_3_5") && reqExp.min >= 5) {
       return {
         eligible: false,
         filter_status: "FILTERED",
@@ -520,7 +657,7 @@ export function evaluateJobEligibility(job, settings = {}) {
         exp_badge: `${reqExp.label}超档`,
       };
     }
-    if (reqExp.min >= 3) {
+    if ((expMode === "1_3_only" || expMode === "prefer_1_3_allow_3_5") && reqExp.min >= 3) {
       if (expMode === "1_3_only") {
         return {
           eligible: false,
@@ -532,13 +669,15 @@ export function evaluateJobEligibility(job, settings = {}) {
           exp_badge: `${reqExp.label}`,
         };
       }
-      const highlyQaRelated = titleHasCoreQa && (coreQaCapsCount >= 2 || aiEvalCapsCount >= 2) && qaRelevance >= 62;
-      if (!highlyQaRelated) {
+      const highlyRelated = isQaPreset
+        ? (titleHasCoreQa && (coreQaCapsCount >= 2 || aiEvalCapsCount >= 2) && qaRelevance >= 62)
+        : (titlePositive && qaRelevance >= 60);
+      if (!highlyRelated) {
         return {
           eligible: false,
           filter_status: "FILTERED",
           filter_category: "EXP_OUT_OF_RANGE",
-          filter_reason: `已过滤·要求 ${reqExp.label} 且测试核心匹配度不足以冲刺`,
+          filter_reason: `已过滤·要求 ${reqExp.label} 且核心匹配度不足以冲刺`,
           qa_relevance: qaRelevance,
           exp_tier: "STRETCH_3_5",
           exp_badge: `${reqExp.label}·相关性不足`,
@@ -551,7 +690,7 @@ export function evaluateJobEligibility(job, settings = {}) {
         filter_reason: "",
         qa_relevance: qaRelevance,
         exp_tier: "STRETCH_3_5",
-        exp_badge: "3-5年·测试强相关可冲刺",
+        exp_badge: `3-5年·${isQaPreset ? "测试" : "方向"}强相关可冲刺`,
       };
     }
   }
@@ -562,8 +701,8 @@ export function evaluateJobEligibility(job, settings = {}) {
     filter_category: "PASS",
     filter_reason: "",
     qa_relevance: qaRelevance,
-    exp_tier: "IDEAL_1_3",
-    exp_badge: reqExp.label === "经验不限" ? "经验不限·契合" : "1-3年黄金契合",
+    exp_tier: expMode === "all" ? "FLEXIBLE" : "IDEAL_1_3",
+    exp_badge: reqExp.label === "经验不限" ? "经验不限·契合" : `${reqExp.label}·契合`,
   };
 }
 
@@ -576,7 +715,11 @@ export function evaluateJobEligibility(job, settings = {}) {
  * 5. 项目经历与场景相关性 (10)
  */
 export function matchResumeToJob(job, resume, settings = {}) {
-  const eligibility = evaluateJobEligibility(job, settings);
+  const eligibility = evaluateJobEligibility(job, settings, resume);
+  const presetKey = settings.job_profile_preset || (settings.filter_exclude_non_qa === "false" ? "general" : "qa_ai");
+  const preset = getJobProfilePreset(presetKey);
+  const isQaPreset = preset.key === "qa_ai";
+
   const jobTitle = String(job.job_title || "");
   const jdText = String(job.jd_text || "");
   const fullJdLower = normalizeText(`${jobTitle}\n${jdText}`);
@@ -596,7 +739,9 @@ export function matchResumeToJob(job, resume, settings = {}) {
     ...(resume?.projects || []).map((p) => `${p.name || ""} ${p.role || ""} ${p.content || ""}`),
   ].join("\n"));
 
-  const jdCaps = CAPABILITY_TAXONOMY.filter((cap) => hasCapability(fullJdLower, cap)).map((cap) => {
+  const activeTaxonomy = [...preset.taxonomy, ...extractDynamicResumeCapabilities(resume, settings, preset.taxonomy)];
+
+  const jdCaps = activeTaxonomy.filter((cap) => hasCapability(fullJdLower, cap)).map((cap) => {
     const inMust = hasCapability(mustLower, cap) || hasCapability(normalizeText(jobTitle), cap);
     const inBonus = !inMust && hasCapability(bonusLower, cap);
     return {
@@ -612,7 +757,7 @@ export function matchResumeToJob(job, resume, settings = {}) {
   const missingKeywords = missingCaps.map((c) => c.key);
   const missingMustHaves = missingCaps.filter((c) => c.tier === "must").map((c) => c.key);
 
-  // D1: 核心工作内容重合度 (35分) — 修复空/无测试JD默认给高分的漏洞
+  // D1: 核心工作内容重合度 (35分)
   const jdDutyCaps = jdCaps.filter((c) => hasCapability(dutyLower, c) || c.tier === "must");
   const dutyDenom = jdDutyCaps.reduce((s, c) => s + c.weight, 0);
   const dutyMatched = jdDutyCaps.filter((c) => hasCapability(workBlobLower, c) || hasCapability(resumeLower, c));
@@ -625,8 +770,10 @@ export function matchResumeToJob(job, resume, settings = {}) {
     const dutyRatio = dutyNum / dutyDenom;
     const clusterRatio = matchedClusters.length / activeJdClusters.length;
     workContentScore = Math.round(Math.min(35, (dutyRatio * 0.68 + clusterRatio * 0.32) * 35));
-  } else if (/测试|评测/.test(jobTitle) && jdText.length > 20) {
+  } else if (isQaPreset && /测试|评测/.test(jobTitle) && jdText.length > 20) {
     workContentScore = 18;
+  } else if (!isQaPreset && jdText.length > 20 && eligibility.eligible) {
+    workContentScore = matchedCaps.length > 0 ? 22 : 14;
   }
 
   // D2: 关键技能栈命中率 (25分)
@@ -634,43 +781,63 @@ export function matchResumeToJob(job, resume, settings = {}) {
   const techNum = matchedCaps.reduce((s, c) => s + c.effectiveWeight, 0);
   const techStackScore =
     jdCaps.length === 0
-      ? 4
+      ? (isQaPreset ? 4 : 10)
       : techDenom > 0
         ? Math.round(Math.min(25, (techNum / techDenom) * 25))
         : 6;
 
   // D3: 目标岗位方向契合度 (15分)
   let roleScore = 4;
-  const isPureQaOrAiTest = /AI应用测试|AI测试|大模型测试|模型评测|AI评测|测试工程师|软件测试|QA|测试开发|测开|^测试$/i.test(jobTitle);
-  const isPromptOrTrainer = /提示词|Prompt|AI训练/i.test(jobTitle);
-  if (!eligibility.eligible && eligibility.filter_category === "NON_QA_ROLE") {
+  if (isQaPreset) {
+    const isPureQaOrAiTest = /AI应用测试|AI测试|大模型测试|模型评测|AI评测|测试工程师|软件测试|QA|测试开发|测开|^测试$/i.test(jobTitle);
+    const isPromptOrTrainer = /提示词|Prompt|AI训练/i.test(jobTitle);
+    if (!eligibility.eligible && eligibility.filter_category === "NON_QA_ROLE") {
+      roleScore = 2;
+    } else if (isPureQaOrAiTest && jdCaps.length > 0) {
+      roleScore = 15;
+    } else if (isPureQaOrAiTest) {
+      roleScore = 13;
+    } else if (isPromptOrTrainer && eligibility.qa_relevance >= 40) {
+      roleScore = 11;
+    } else if (/测试|评测/i.test(jobTitle)) {
+      roleScore = 12;
+    }
+  } else if (!eligibility.eligible && ["NON_TARGET_ROLE", "CUSTOM_EXCLUDED"].includes(eligibility.filter_category)) {
     roleScore = 2;
-  } else if (isPureQaOrAiTest && jdCaps.length > 0) {
-    roleScore = 15;
-  } else if (isPureQaOrAiTest) {
-    roleScore = 13;
-  } else if (isPromptOrTrainer && eligibility.qa_relevance >= 40) {
-    roleScore = 11;
-  } else if (/测试|评测/i.test(jobTitle)) {
-    roleScore = 12;
+  } else if (preset.titlePositiveRegex?.test(jobTitle)) {
+    roleScore = jdCaps.length > 0 ? 15 : 13;
+  } else {
+    const userKws = [
+      ...parseKeywordList(settings.watchlist_keywords),
+      ...parseKeywordList(settings.custom_include_keywords),
+      ...(resume?.skills || []),
+    ].filter((k) => String(k || "").trim().length >= 2);
+    const titleKwHit = userKws.some((k) => jobTitle.toLowerCase().includes(String(k).toLowerCase()));
+    roleScore = titleKwHit ? 14 : matchedCaps.length >= 2 ? 12 : 9;
   }
 
   // D4: 硬性资历与学历门槛 (15分)
   const candYears = getCandidateYears(resume);
   const reqExp = parseExperienceYears(job.experience_req, jdText);
   let expPts = 10;
-  let expNote = "经验要求契合（1-3年/不限黄金档）";
-  if (reqExp.min >= 5) {
+  let expNote = `经验要求契合（${reqExp.label}）`;
+  const expMode = settings.filter_exp_mode || "prefer_1_3_allow_3_5";
+  if (expMode === "all" || expMode === "prefer_5_plus") {
     expPts = 10;
-    expNote = `经验要求 ${reqExp.label}（按不限处理）`;
+    expNote = `经验要求 ${reqExp.label}`;
+  } else if (reqExp.min >= 5) {
+    expPts = 10;
+    expNote = `经验要求 ${reqExp.label}（按放宽口径处理）`;
   } else if (reqExp.min >= 3) {
     expPts = eligibility.eligible ? 7 : 4;
     expNote = eligibility.eligible
-      ? `3-5年强相关测试岗，可冲刺（建议微调简历突出独立测试闭环）`
+      ? `${reqExp.label}强相关岗，可冲刺（建议突出核心交付闭环）`
       : `要求 ${reqExp.label}，当前 ${candYears}年经验偏弱`;
   } else if (eligibility.filter_category === "INTERN_OR_PARTTIME") {
     expPts = 2;
     expNote = `实习/校招岗（${reqExp.label}）`;
+  } else if (isQaPreset) {
+    expNote = "经验要求契合（1-3年/不限黄金档）";
   }
 
   const degReq = String(job.education_req || "");
@@ -683,11 +850,15 @@ export function matchResumeToJob(job, resume, settings = {}) {
   const hardGateScore = expPts + eduPts;
 
   // D5: 项目经历与业务场景相关性 (10分)
-  const domainHits = ["web", "saas", "android", "客户端", "自动化", "知识库", "rag", "prompt", "评测", "大模型", "企业", "采购", "营销"]
-    .filter((tok) => fullJdLower.includes(tok) && resumeLower.includes(tok));
-  const hasQuantifiable = /\d+\+|闭环|独立负责|全流程/.test(resumeBlob);
+  const domainTokens = [
+    "web", "saas", "android", "ios", "客户端", "自动化", "知识库", "rag", "prompt", "评测",
+    "大模型", "agent", "微服务", "高并发", "react", "vue", "typescript", "java", "golang",
+    "python", "sql", "产品", "增长", "运营", "设计", "figma", "企业", "电商", "金融", "营销",
+  ];
+  const domainHits = domainTokens.filter((tok) => fullJdLower.includes(tok) && resumeLower.includes(tok));
+  const hasQuantifiable = /\d+\+|%|闭环|独立负责|全流程|主导|搭建|优化/.test(resumeBlob);
   const projectScore =
-    jdCaps.length === 0
+    jdCaps.length === 0 && isQaPreset
       ? 2
       : Math.min(10, Math.round((domainHits.length >= 3 ? 7 : domainHits.length * 2 + 2) + (hasQuantifiable ? 3 : 1)));
 
@@ -701,7 +872,8 @@ export function matchResumeToJob(job, resume, settings = {}) {
   let adviceLabel = "建议微调简历后投";
   let adviceSummary = "";
 
-  const yearsDesc = resume?.years_label || "当前简历";
+  const yearsDesc = resume?.years_label || "";
+  const domainNoun = isQaPreset ? "测试" : (preset.key === "general" || preset.key === "custom" ? "岗位" : preset.label.split("/")[0].trim());
   if (!eligibility.eligible) {
     applyAdvice = "LOW_FIT";
     adviceLabel = "已过滤";
@@ -709,20 +881,20 @@ export function matchResumeToJob(job, resume, settings = {}) {
   } else if (hardBlocked || matchScore < 55) {
     applyAdvice = "LOW_FIT";
     adviceLabel = "匹配偏低";
-    adviceSummary = `岗位核心职责与${yearsDesc}测试经历重合度偏低（${matchScore}分），建议优先沟通高契合测试岗。`;
+    adviceSummary = `岗位核心职责与${yearsDesc ? `${yearsDesc}` : "当前简历"}经历重合度偏低（${matchScore}分），建议优先沟通高契合岗位。`;
   } else if (eligibility.exp_tier === "STRETCH_3_5") {
     applyAdvice = "REVISE_FIRST";
     adviceLabel = "3-5年可冲刺";
-    adviceSummary = `虽标 3-5 年但高度聚焦测试工作（命中：${matchedKeywords.slice(0, 4).join("、") || "软件测试"}），可在招呼语中突出自研平台与自动化闭环直接冲刺。`;
+    adviceSummary = `虽标 ${reqExp.label} 但核心方向高度契合（命中：${matchedKeywords.slice(0, 4).join("、") || domainNoun}），可在招呼语中突出核心项目交付成果直接冲刺。`;
   } else if (coreScore >= 72 && matchScore >= 76 && missingMustHaves.length <= 2) {
     applyAdvice = "DIRECT_APPLY";
     adviceLabel = "强烈推荐沟通";
-    adviceSummary = `经验要求与核心工作内容（${matchedClusters.map((c) => CLUSTER_LABELS[c]).join("、") || "软件质量保障"}）高度契合，建议直接一键打招呼并附图片简历。`;
+    adviceSummary = `经验要求与核心能力（${matchedClusters.map((c) => CLUSTER_LABELS[c] || c).join("、") || domainNoun}）高度契合，建议直接一键打招呼并附简历。`;
   } else {
     applyAdvice = "REVISE_FIRST";
     adviceLabel = "匹配良好·可沟通";
     adviceSummary = missingMustHaves.length
-      ? `核心测试栈契合，JD 额外关注「${missingMustHaves.slice(0, 3).join("、")}」，可在打招呼话术中突出相近实战快速破冰。`
+      ? `核心能力栈契合，JD 额外关注「${missingMustHaves.slice(0, 3).join("、")}」，可在打招呼话术中突出相近实战快速破冰。`
       : `整体契合度良好（${matchScore}分，${expNote}），可直接打招呼沟通具体业务场景。`;
   }
   if (eligibility.eligible && salaryFit.highlighted) {
@@ -733,25 +905,25 @@ export function matchResumeToJob(job, resume, settings = {}) {
   if (missingMustHaves.length > 0 && eligibility.eligible) {
     reviseSuggestions.push(`若真实具备「${missingMustHaves.slice(0, 3).join("、")}」相关实战，请在个人优势第1-2行与对应项目首句前置写出关键词及指标。`);
   }
-  if (missingCaps.some((c) => c.cluster === "ai_eval") && /rag|prompt|大模型|评测/i.test(resumeBlob)) {
+  if (isQaPreset && missingCaps.some((c) => c.cluster === "ai_eval") && /rag|prompt|大模型|评测/i.test(resumeBlob)) {
     reviseSuggestions.push("可将过往 AI/Prompt/RAG 问答效果验证经验具体化为评测用例规模与准确率提升数据。");
   }
   if (eligibility.exp_tier === "STRETCH_3_5") {
-    reviseSuggestions.push("该岗要求 3-5年，建议前置突出「独立负责全流程测试体系/千条级用例/自动化提效闭环」成熟度。");
+    reviseSuggestions.push(`该岗要求 ${reqExp.label}，建议前置突出「独立负责核心模块 / 可量化业务成果 / 提效闭环」成熟度。`);
   }
   if (reviseSuggestions.length === 0 && eligibility.eligible) {
-    reviseSuggestions.push("核心工作职责与 2 年真实经历契合度高，保持现有时间线直接投递即可。");
+    reviseSuggestions.push("核心工作职责与当前简历经历契合度高，保持现有真实时间线直接投递即可。");
   }
 
   const baseExperiences = resume?.experiences || [];
   const baseProjects = resume?.projects || [];
-  const tailoredSummary = buildTailoredSummary(job, resume, matchedKeywords, missingMustHaves);
+  const tailoredSummary = buildTailoredSummary(job, resume, matchedKeywords, missingMustHaves, preset);
   const tailoredProjects = baseProjects.map((proj) => ({
     ...proj,
     highlighted: jdCaps.some((cap) => hasCapability(normalizeText(proj.content || ""), cap)),
     tailored_note: matchedKeywords.length
-      ? `前置突出：${matchedKeywords.slice(0, 4).join("、")} 对应场景的测试闭环与量化成果`
-      : "补充与该岗位直接相关的测试覆盖与缺陷闭环数据",
+      ? `前置突出：${matchedKeywords.slice(0, 4).join("、")} 对应场景的实战交付与量化成果`
+      : `补充与「${jobTitle || "目标岗位"}」直接相关的项目产出与数据结果`,
   }));
   const tailoredExperiences = baseExperiences.map((exp) => ({
     ...exp,
@@ -760,7 +932,7 @@ export function matchResumeToJob(job, resume, settings = {}) {
       : "当前工作职责与 JD 核心要求吻合度高，保留真实数据成果即可",
   }));
 
-  const greetingTemplates = buildGreetingTemplates(job, resume, matchedKeywords, missingMustHaves, applyAdvice);
+  const greetingTemplates = buildGreetingTemplates(job, resume, matchedKeywords, missingMustHaves, applyAdvice, preset);
   const isTechRecruiter = /总监|经理|CTO|老板|创始人|CEO|Lead/i.test(job.recruiter_title || "");
   const defaultTemplate = isTechRecruiter
     ? greetingTemplates[1]
@@ -770,7 +942,7 @@ export function matchResumeToJob(job, resume, settings = {}) {
 
   const tailoredResume = {
     track_key: resume?.track_key || "A",
-    years_label: resume?.years_label || "2年经验",
+    years_label: resume?.years_label || "",
     candidate_name: resume?.candidate_name || "",
     original_summary: resume?.summary || "",
     tailored_summary: tailoredSummary,
@@ -796,7 +968,7 @@ export function matchResumeToJob(job, resume, settings = {}) {
       hard_gate: { score: hardGateScore, max: 15, label: "资历门槛", note: expNote },
       project_context: { score: projectScore, max: 10, label: "项目场景相关" },
     },
-    matched_clusters: matchedClusters.map((c) => CLUSTER_LABELS[c]),
+    matched_clusters: matchedClusters.map((c) => CLUSTER_LABELS[c] || c),
     matched_keywords: matchedKeywords,
     missing_keywords: missingKeywords,
     missing_must_haves: missingMustHaves,
@@ -841,38 +1013,64 @@ export function factGuardCheck(originalResume, tailoredResume) {
   };
 }
 
-function buildTailoredSummary(job, resume, matched, missingMustHaves) {
+function buildTailoredSummary(job, resume, matched, missingMustHaves, preset = null) {
   const base = (resume?.summary || "").trim();
-  const focus = matched.length ? matched.slice(0, 5).join(" / ") : "软件与AI应用全流程质量保障";
-  const roleHint = job.job_title || "AI测试工程师";
+  const isQa = !preset || preset.key === "qa_ai";
+  const defaultFocus = isQa ? "软件与AI应用全流程质量保障" : "核心岗位职责与项目落地能力";
+  const focus = matched.length ? matched.slice(0, 5).join(" / ") : defaultFocus;
+  const roleHint = job.job_title || (isQa ? "目标岗位" : preset.label);
   const prefix = `【针对「${job.company_name || "目标团队"} · ${roleHint}」适配侧重】重点突出 ${focus} 实战交付经验。`;
   if (!base) {
-    return `${prefix}具备 2 年软件与 AI 应用测试实战经验，熟悉功能/接口/自动化测试体系及大模型 RAG/Prompt 效果验证。`;
+    return `${prefix}建议结合简历中真实项目经历补充核心技术栈与可量化业务成果。`;
   }
   const gapHint = missingMustHaves.length ? `\n（建议按真实项目酌情补充：${missingMustHaves.slice(0, 3).join("、")}）` : "";
   return `${prefix}\n${base}${gapHint}`;
 }
 
-export function buildGreetingTemplates(job, resume, matchedKeywords = [], missingMustHaves = [], applyAdvice = "DIRECT_APPLY") {
-  const title = job.job_title || "测试工程师";
-  const years = resume?.years_label || "1年经验";
-  const highlights = matchedKeywords.length
-    ? matchedKeywords.slice(0, 3).join("、")
-    : "大模型评测、Python接口自动化及流式压测";
+export function buildGreetingTemplates(job, resume, matchedKeywords = [], missingMustHaves = [], applyAdvice = "DIRECT_APPLY", preset = null) {
+  const isQa = !preset || preset.key === "qa_ai";
+  const title = job.job_title || "该岗位";
+  const yearsRaw = String(resume?.years_label || "").trim();
+  const yearsTxt = yearsRaw ? `具备${yearsRaw}` : "具备相关实战经历";
+  const skillFallback = Array.isArray(resume?.skills) && resume.skills.length > 0
+    ? resume.skills.slice(0, 3).join("、")
+    : (isQa ? "大模型评测与接口自动化" : "核心技术栈与项目交付");
+  const highlights = matchedKeywords.length ? matchedKeywords.slice(0, 3).join("、") : skillFallback;
   const clip = (s) => (s.length > 120 ? `${s.slice(0, 117)}...` : s);
 
+  if (!isQa) {
+    const direct = clip(
+      `您好！看到贵司在招${title}，我${yearsTxt}，熟悉${highlights}并主导过完整项目交付落地，与岗位要求非常契合，盼发简历详聊！`
+    );
+    const tech = clip(
+      `您好！对贵司${title}非常感兴趣。过往独立承担核心模块研发与交付，熟练掌握${highlights}并擅长快速定位解决线上复杂问题，期待交流！`
+    );
+    const bridge = clip(
+      applyAdvice === "REVISE_FIRST" && missingMustHaves.length
+        ? `您好！关注到贵司${title}岗位，我具备扎实的${highlights}项目底座，对${missingMustHaves[0]}方向上手很快，方便发份简历请您看看吗？`
+        : `您好！看到贵司${title}岗位与我过往经历很匹配，熟悉${highlights}与跨团队协作推进，希望能发份简历进一步沟通！`
+    );
+    return [
+      { key: "direct", label: "高匹配直投", text: direct },
+      { key: "tech", label: "突出技术成果", text: tech },
+      { key: "bridge", label: "精炼礼貌破冰", text: bridge },
+    ];
+  }
+
+  const qaYears = yearsRaw || "1年经验";
+  const qaHighlights = matchedKeywords.length ? matchedKeywords.slice(0, 3).join("、") : "大模型评测、Python接口自动化及流式压测";
   const direct = clip(
-    `您好！看到贵司在招${title}，我有${years}AI应用与软件测试实战，熟悉${highlights}并主导过端云与SaaS全链路质量闭环，最快一周到岗，盼发简历详聊！`
+    `您好！看到贵司在招${title}，我有${qaYears}AI应用与软件测试实战，熟悉${qaHighlights}并主导过全链路质量闭环，可尽快到岗，盼发简历详聊！`
   );
 
   const tech = clip(
-    `您好！对贵司${title}很感兴趣。过往独立负责千条评测基线、${highlights}及自研测试平台落地，擅长用自动化脚本与抓包排障闭环线上问题，期待沟通！`
+    `您好！对贵司${title}很感兴趣。过往独立负责评测基线、${qaHighlights}及自动化测试工具落地，擅长用脚本与抓包排障闭环线上问题，期待沟通！`
   );
 
   const bridge = clip(
     applyAdvice === "REVISE_FIRST" && missingMustHaves.length
-      ? `您好！关注到贵司${title}岗位，我具备扎实的${highlights}与全链路测试开发底座，对${missingMustHaves[0]}业务场景上手很快，方便发份简历请您看看吗？`
-      : `您好！我有${years}软件与AI测试经验，熟练掌握${highlights}与高并发压测排障，与贵司${title}日常工作很契合，希望能发份简历和您交流！`
+      ? `您好！关注到贵司${title}岗位，我具备扎实的${qaHighlights}与全链路测试开发底座，对${missingMustHaves[0]}业务场景上手很快，方便发份简历请您看看吗？`
+      : `您好！我有${qaYears}软件与AI测试经验，熟练掌握${qaHighlights}与接口压测排障，与贵司${title}日常工作很契合，希望能发份简历和您交流！`
   );
 
   return [
@@ -914,7 +1112,7 @@ export function selectTopBatchJobIds(jobs = [], limit = 20, activeProfileId = "P
     if (!j || j.filter_status === "FILTERED" || j.blacklisted) continue;
     if (CONTACTED_JOB_STATUSES.has(j.status)) continue;
     const hist = Array.isArray(j.company_history) ? j.company_history : [];
-    if (hist.some((h) => !h.profile_id || h.profile_id === activeProfileId)) continue;
+    if (hist.some((h) => h.status !== "DRAFT" && (!h.profile_id || h.profile_id === activeProfileId))) continue;
     picked.push(j.id);
     if (picked.length >= cap) break;
   }

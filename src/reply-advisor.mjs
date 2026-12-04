@@ -6,11 +6,17 @@ const TECH_TOPIC_RULES = [
   { key: "perf_test", label: "性能压测", regex: /性能测试|压测|jmeter|loadrunner|locust/i },
   { key: "app_test", label: "App/移动端测试", regex: /app测试|移动端|ios测试|android测试|\badb\b|monkey/i },
   { key: "api_auto", label: "接口自动化", regex: /接口自动化|api自动化|接口测试|pytest|postman|requests|rest/i },
-  { key: "ai_eval", label: "AI/大模型测试", regex: /大模型|\bllm\b|\brag\b|\bagent\b|智能体|评测|提示词|prompt|\bai\b/i },
+  { key: "ai_eval", label: "AI/大模型", regex: /大模型|\bllm\b|\brag\b|\bagent\b|智能体|评测|提示词|prompt|\bai\b/i },
+  { key: "frontend", label: "前端开发", regex: /\breact\b|\bvue\b|typescript|javascript|next\.?js|nuxt|vite|webpack|小程序|前端/i },
+  { key: "backend", label: "后端/微服务", regex: /微服务|高并发|kafka|rabbitmq|redis|spring|\bgolang\b|\bgo\b|node\.?js|fastapi|django/i },
+  { key: "k8s_ops", label: "容器/云原生", regex: /docker|kubernetes|\bk8s\b|ci\/cd|jenkins|linux/i },
+  { key: "product_pm", label: "产品规划", regex: /产品规划|\bprd\b|原型|需求分析|b端|saas|商业化/i },
+  { key: "design_ux", label: "UI/UX设计", regex: /figma|sketch|交互设计|视觉设计|组件库|design\s*system/i },
+  { key: "ops_growth", label: "运营增长", regex: /用户运营|内容运营|新媒体|投流|私域|增长|roi/i },
   { key: "security_test", label: "安全测试", regex: /安全测试|渗透|漏洞/i },
   { key: "java_stack", label: "Java", regex: /\bjava\b/i },
   { key: "python_stack", label: "Python", regex: /\bpython\b/i },
-  { key: "sql_db", label: "SQL/数据库", regex: /\bsql\b|mysql|数据库/i },
+  { key: "sql_db", label: "SQL/数据库", regex: /\bsql\b|mysql|postgresql|数据库/i },
 ];
 
 function cleanResumeText(str = "") {
@@ -48,26 +54,31 @@ function analyzeResumeCapabilities(job = {}, resume = {}) {
     projects.map((p) => `${p.name || ""} ${p.content || p.description || ""}`).join(" "),
   ].join(" ");
 
-  const years = resume.years_label || "1年经验";
+  const years = String(resume.years_label || "").trim();
   const matched = Array.isArray(job.match?.matched_keywords) ? job.match.matched_keywords.slice(0, 3) : [];
-  const coreSkills = matched.length ? matched.join("、") : (skills.slice(0, 3).join("、") || "功能与接口测试");
+  const coreSkills = matched.length ? matched.join("、") : (skills.slice(0, 3).join("、") || "核心业务与项目交付");
 
+  const hasQaRole = /测试|评测|\bqa\b/i.test(`${resumeCorpus} ${job.job_title || ""}`);
   const hasAiTest = /AI|大模型|RAG|提示词|智能体|Agent/i.test(resumeCorpus);
   const hasApiAuto = /接口自动化|接口测试|Pytest|Postman|Python/i.test(resumeCorpus);
-  const spokenStrength = hasAiTest && hasApiAuto
-    ? "AI应用测试和接口自动化"
-    : hasAiTest
-      ? "AI应用功能与评测"
-      : hasApiAuto
-        ? "功能测试和接口自动化"
-        : (skills.slice(0, 2).join("和") || "功能测试与问题排查");
-
-  const highlightPhrase = hasAiTest
-    ? "主要做大模型/AI功能测试、接口自动化和日常排查"
-    : "主要做全流程功能测试、接口自动化和抓包定位";
+  let spokenStrength = skills.slice(0, 2).join("和") || "项目实战与业务落地";
+  let highlightPhrase = `主要做${spokenStrength}与全流程交付`;
+  if (hasQaRole) {
+    spokenStrength = hasAiTest && hasApiAuto
+      ? "AI应用测试和接口自动化"
+      : hasAiTest
+        ? "AI应用功能与评测"
+        : hasApiAuto
+          ? "功能测试和接口自动化"
+          : (skills.slice(0, 2).join("和") || "功能测试与问题排查");
+    highlightPhrase = hasAiTest
+      ? "主要做大模型/AI功能测试、接口自动化和日常排查"
+      : "主要做全流程功能测试、接口自动化和抓包定位";
+  }
 
   return {
     years,
+    hasQaRole,
     coreSkills,
     spokenStrength,
     highlightPhrase,
@@ -216,8 +227,11 @@ export function analyzeConversationAndSuggestReplies({
   const hl = analyzeResumeCapabilities(job, resume);
   const { intent, intent_label, strategy_tip, lastHrText, sentImgRecently, topicCheck } = detectConversationIntent(cleanMsgs, customHint, hl);
   const roleName = job.job_title || "这个岗位";
-  const salIdealMin = settings.target_salary_min_k || "9";
-  const salIdealMax = settings.target_salary_max_k || "12";
+  const yearsPhrase = hl.years || "相关实战经验";
+  const salMinNum = Number(settings.target_salary_min_k || 0);
+  const salMaxNum = Number(settings.target_salary_max_k || 0);
+  const hasSalaryRange = salMinNum > 0 && salMaxNum >= salMinNum;
+  const salaryExpr = hasSalaryRange ? `${salMinNum}-${salMaxNum}K 左右` : "结合岗位定级和薪资结构沟通";
 
   let templates = [];
 
@@ -235,7 +249,9 @@ export function analyzeConversationAndSuggestReplies({
         key: "ask_daily_split",
         label: "顺便了解团队分工",
         tag: "开启新话题",
-        text: `对了，方便提前了解下咱们组这个岗日常主要测哪块业务呀？功能、接口和专项测试大概怎么分配呢？`,
+        text: hl.hasQaRole
+          ? `对了，方便提前了解下咱们组这个岗日常主要测哪块业务呀？功能、接口和专项测试大概怎么分配呢？`
+          : `对了，方便提前了解下咱们组这个岗目前的核心业务和日常工作重心大概怎么分配呢？`,
       },
       {
         key: "wait_calmly",
@@ -251,13 +267,13 @@ export function analyzeConversationAndSuggestReplies({
         key: "honest_transfer",
         label: "坦诚现状+可快速补齐",
         tag: "推荐 · 说人话",
-        text: `实话讲，${askedName}我在之前项目里单独写得不算多，主要还是做${hl.spokenStrength}为主。不过自动化断言和排查逻辑是相通的，现在配合 AI 辅助生成脚本上手很快，您可以先看看我简历判断下~`,
+        text: `实话讲，${askedName}我在之前项目里单独负责得不算多，主要还是做${hl.spokenStrength}为主。不过底层工程思路是相通的，我上手很快，您可以先看看我简历判断下~`,
       },
       {
         key: "ask_real_ratio",
         label: "反问岗位实际比例",
         tag: "防踩坑",
-        text: `${askedName}这块我实战相对少一些，过往重点在${hl.spokenStrength}。方便问下咱们这个岗进组后是纯写${askedName}脚本，还是功能、接口和业务测试都会一起扛呢？`,
+        text: `${askedName}这块我实战相对少一些，过往重点在${hl.spokenStrength}。方便问下咱们这个岗进组后是专项聚焦${askedName}，还是多模块都会一起承担呢？`,
       },
       {
         key: "short_sincere",
@@ -272,19 +288,19 @@ export function analyzeConversationAndSuggestReplies({
         key: "impact",
         label: "坦诚年限+实干上手快",
         tag: "推荐尝试",
-        text: `理解您看重经验！我目前确实是${hl.years}，不过平时一直在独立扛项目里的${hl.spokenStrength}，排障和推进习惯挺扎实的。如果年限不是一刀切，希望能发简历给您看看实际做的东西~`,
+        text: `理解您看重经验！我目前具备${yearsPhrase}，平时一直在独立扛项目里的${hl.spokenStrength}，排障和推进习惯挺扎实的。如果年限不是一刀切，希望能发简历给您看看实际做的东西~`,
       },
       {
         key: "probe_junior",
         label: "体面留余地+问相近岗",
         tag: "留备用机会",
-        text: `明白，如果「${roleName}」硬性要 3 年以上也没关系，多谢您提前告知！要是有偏${hl.spokenStrength}的初/中级测试坑位，也欢迎优先考虑我，祝招人顺利~`,
+        text: `明白，如果「${roleName}」对年限有硬性卡线也没关系，多谢您提前告知！要是有偏${hl.spokenStrength}的相近坑位，也欢迎优先考虑我，祝招人顺利~`,
       },
       {
         key: "polite_close",
         label: "礼貌收尾致谢",
         tag: "礼貌结束",
-        text: `好的明白，非常感谢您的反馈与回复！后续如果有适配经验要求的测试岗位欢迎随时联系，祝招聘顺利！`,
+        text: `好的明白，非常感谢您的反馈与回复！后续如果有适配经验要求的岗位欢迎随时联系，祝招聘顺利！`,
       },
     ];
   } else if (intent === "POLITE_REJECT") {
@@ -293,13 +309,13 @@ export function analyzeConversationAndSuggestReplies({
         key: "polite_thanks",
         label: "体面致谢留好感",
         tag: "推荐",
-        text: `好的谢谢您回复！如果后续贵司测试团队有适合 ${hl.years}、侧重${hl.spokenStrength}的机会，欢迎再联系我，祝招聘顺利！`,
+        text: `好的谢谢您回复！如果后续贵司团队有适合我（${yearsPhrase}、侧重${hl.spokenStrength}）的机会，欢迎再联系我，祝招聘顺利！`,
       },
       {
         key: "ask_other_role",
         label: "顺带探问相近岗位",
         tag: "挖潜机会",
-        text: `感谢告知！顺便请教下，咱们团队最近还有偏功能、接口或 AI 测试方向的其他岗位在招吗？我这块上手挺快的。`,
+        text: `感谢告知！顺便请教下，咱们团队最近还有偏${hl.spokenStrength}方向的其他岗位在招吗？我这块上手挺快的。`,
       },
       {
         key: "short_ack",
@@ -320,7 +336,7 @@ export function analyzeConversationAndSuggestReplies({
         key: "send_and_ask",
         label: "发简历+顺便问工作制",
         tag: "双向了解",
-        text: `简历发您啦，请查收~ 顺便想了解下咱们这个岗位日常是双休吗，主要负责哪条业务线的测试呢？`,
+        text: `简历发您啦，请查收~ 顺便想了解下咱们这个岗位日常是双休吗，主要负责哪条业务线的工作呢？`,
       },
       {
         key: "send_short",
@@ -356,19 +372,19 @@ export function analyzeConversationAndSuggestReplies({
         key: "salary_range",
         label: "报期望薪资+快速到岗",
         tag: "推荐",
-        text: `我目前期望薪资在 ${salIdealMin}-${salIdealMax}K 左右（具体也可以结合定级和奖金结构聊），如果双方合适，我一周内就能办理入职到岗。`,
+        text: `我目前期望薪资可以${salaryExpr}，如果双方合适，我一周内就能办理入职到岗。`,
       },
       {
         key: "salary_ask_struct",
         label: "报范围+反问定级结构",
         tag: "稳健谈判",
-        text: `期望月薪主要看 ${salIdealMin}-${salIdealMax}K，到岗时间很灵活。想顺便问下咱们这个岗对应的薪资结构、公积金和是否双休呢？`,
+        text: `期望薪资希望${salaryExpr}，到岗时间很灵活。想顺便问下咱们这个岗对应的薪资结构、公积金和是否双休呢？`,
       },
       {
         key: "availability",
         label: "强调随时能到岗",
         tag: "效率优先",
-        text: `我现在随时可以安排到岗，期望月薪在 ${salIdealMin}-${salIdealMax}K 区间，如果能力匹配咱们随时约聊！`,
+        text: `我现在随时可以安排到岗，薪资期望主要看${salaryExpr}，如果能力匹配咱们随时约聊！`,
       },
     ];
   } else if (intent === "TECH_PROBE") {
@@ -380,14 +396,16 @@ export function analyzeConversationAndSuggestReplies({
         label: topicCheck.isDurationQ ? "按真实年限+项目大白话回答" : "用项目里干过的实事直接答",
         tag: "推荐 · 说人话",
         text: topicCheck.isDurationQ
-          ? `${matchedName}我实际做了有 ${hl.years}了${concreteTail}。平时定位 Bug、写回归脚本和提效都自己扛，细节都在简历里，我发您看下？`
-          : `${matchedName}这块我一直有在做${concreteTail}，常用 ${hl.coreSkills}。平时都是自己写用例、跑回归再抓包定位问题，方便的话我发您简历看具体案例~`,
+          ? `${matchedName}我实际有 ${yearsPhrase}${concreteTail}。平时推进交付与定位排查都直接上手扛，细节都在简历里，我发您看下？`
+          : `${matchedName}这块我一直有在做${concreteTail}，常用 ${hl.coreSkills}。平时从需求拆解到上线排障都有落地闭环，方便的话我发您简历看具体案例~`,
       },
       {
         key: "tech_deep",
-        label: "补充日常排障与闭环习惯",
+        label: "补充日常排障与协作习惯",
         tag: "突出务实",
-        text: `日常测需求除了功能与接口验证，我也习惯抓包看请求日志、写点小脚本跑回归和对比数据，尽量把问题复现步骤拆透后再抛给开发，沟通效率会高很多。`,
+        text: hl.hasQaRole
+          ? `日常测需求除了功能与接口验证，我也习惯抓包看请求日志、写点小脚本跑回归和对比数据，尽量把问题复现步骤拆透后再抛给开发，沟通效率会高很多。`
+          : `日常工作里我习惯先把业务边界和关键指标梳理清楚，遇到复杂问题会直接看日志和数据链路定位根因，和团队协作效率很高。`,
       },
       {
         key: "tech_chat",
@@ -423,13 +441,13 @@ export function analyzeConversationAndSuggestReplies({
         key: "follow_img",
         label: "自然接话+顺便了解业务",
         tag: "推荐",
-        text: `谢谢回复！我平时主要做${hl.spokenStrength}，这边先把高清图片简历发您看看；顺便想了解下咱们这个岗位日常核心测哪块、是否双休呢？`,
+        text: `谢谢回复！我平时主要做${hl.spokenStrength}，这边先把高清图片简历发您看看；顺便想了解下咱们这个岗位日常核心负责哪块、是否双休呢？`,
       },
       {
         key: "follow_probe",
         label: "探底工作制与岗位重点",
         tag: "防踩坑",
-        text: `您好！想了解下咱们「${roleName}」日常主要偏功能/接口还是专项测试，工作制是不是双休呀？我这块过往主要负责 ${hl.coreSkills}。`,
+        text: `您好！想了解下咱们「${roleName}」日常主要偏哪块业务，工作制是不是双休呀？我这块过往主要负责 ${hl.coreSkills}。`,
       },
       {
         key: "follow_call",
@@ -468,7 +486,7 @@ export async function generateContextualReplies({
     return {
       ...base,
       used_llm: false,
-      llm_notice: "尚未填写 AI API Key：当前先展示本地参考。去「巡检与账号设置」填好 Key 并保存后，即可由 DeepSeek V4.1 Flash Fast 结合你的真实经历生成口语化回复。",
+      llm_notice: "尚未填写 AI API Key：当前先展示本地规则推荐。去「巡检与账号设置」选好模型并填好 Key 后，即可由大模型结合你的真实经历生成口语化回复。",
     };
   }
 
@@ -502,7 +520,7 @@ export async function generateContextualReplies({
     `【岗位 JD】\n${(job.jd_text || "").slice(0, 900)}`,
     "",
     `【候选人真实简历】`,
-    `- 真实经验标签：${resume.years_label || "1年经验"}`,
+    `- 真实经验标签：${resume.years_label || "未填写"}`,
     `- 个人简介：${cleanResumeText(resume.summary || "").slice(0, 500)}`,
     `- 技能列表：${(resume.skills || []).join("、")}`,
     expText ? `- 工作经历：\n${expText}` : "",

@@ -1,5 +1,6 @@
 import http from "node:http";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,11 +9,15 @@ import {
   DEFAULT_FOLLOWUP_PROMPT,
   DEFAULT_PROFILE_ID,
   PDF_DIR,
+  PLATFORM_DEFS,
   PROJECT_ROOT,
   RESUME_ASSETS_DIR,
+  VALID_PLATFORMS,
+  ackSyncEvents,
   addBlacklistCompanies,
   addDeliveryLog,
   checkBlacklisted,
+  clearPlatformBreaker,
   clearTrackBreaker,
   countTodayDeliveries,
   createBlacklistLookup,
@@ -35,8 +40,11 @@ import {
   listJobs,
   listKnownExternalIds,
   listPatrolRuns,
+  listPlatformSyncStates,
+  listSyncEvents,
   normalizeCompanyRoot,
   pickBestMatchedJobForChat,
+  platformLabel,
   purgeFilteredJobs,
   recordPatrolRun,
   removeBlacklistCompany,
@@ -51,6 +59,7 @@ import {
   updateJobRouting,
   upsertJob,
 } from "./db.mjs";
+import { syncPlatforms } from "./platform-sync.mjs";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "./scoring.mjs";
 import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
 import { searchCompaniesBatchIntel, searchCompanyBackgroundIntel } from "./websearch.mjs";
@@ -63,7 +72,21 @@ import {
 } from "./updater.mjs";
 import { analyzeConversationAndSuggestReplies, generateContextualReplies } from "./reply-advisor.mjs";
 import {
+  BOSS_CITY_OPTIONS,
+  COMPANY_RISK_MODES,
+  EXPERIENCE_MODE_OPTIONS,
+  LLM_PROVIDER_PRESETS,
+  findBossCityByCode,
+  findBossCityByName,
+  getJobProfilePreset,
+  matchesSmartTag,
+  parseKeywordList,
+  parseSmartTags,
+  serializeProfilePresets,
+} from "./profiles.mjs";
+import {
   abortActiveEgoTask,
+  checkEgoEnvironment,
   enrichJobDetailsAndCommuteViaEgo,
   fetchBossConversationMessages,
   fetchBossProfilePhone,
@@ -145,7 +168,10 @@ async function scoreAndStoreJob(rawJob, { runWebSearch = true, useLlm = false } 
     await new Promise((r) => setTimeout(r, 900));
   }
 
-  const risk = evaluateJobRisk(rawJob, intel, { blacklisted });
+  const risk = evaluateJobRisk(rawJob, intel, {
+    blacklisted,
+    riskMode: settings.company_risk_mode || "strict_bgcheck",
+  });
   const activeProfileId = getActiveProfileId(tracks);
   const validProfileIds = new Set(tracks.map((t) => t.profile_id).filter(Boolean));
   const isContacted = ["DELIVERED", "REPLIED", "INTERVIEW"].includes(rawJob.status);
@@ -186,7 +212,7 @@ async function autoComputeCommuteForJobs(jobs = [], onLog = () => {}) {
   const settings = getSettings();
   const homeAddress = String(settings.home_address || "").trim();
   if (!homeAddress) return;
-  const homeCity = String(settings.home_city || "广州").trim();
+  const homeCity = String(settings.home_city || settings.search_city_name || "").replace(/全国/, "").trim() || "广州";
   const targets = jobs.filter(
     (j) => (j.filter_status || "PASS") === "PASS" && (j.commute?.status !== "DONE" || j.commute?.home_address !== homeAddress)
   );
@@ -227,12 +253,16 @@ function resolveBossFilterParams(settings = {}) {
     return { bossJobType: "", bossExperience: "", bossSalary: "" };
   }
   const bossJobType = settings.filter_exclude_intern !== "false" ? "1901" : "";
-  const bossExperience =
-    settings.filter_exp_mode === "1_3_only"
-      ? "101,103,104"
-      : settings.filter_exp_mode === "all"
-        ? ""
-        : "101,103,104,105";
+  const expMap = {
+    fresh_0_1: "102,101,103",
+    "1_3_only": "101,103,104",
+    prefer_1_3_allow_3_5: "101,103,104,105",
+    prefer_3_5: "101,104,105,106",
+    all: "",
+    prefer_5_plus: "",
+  };
+  const mode = String(settings.filter_exp_mode || "all");
+  const bossExperience = mode in expMap ? expMap[mode] : "";
   return {
     bossJobType,
     bossExperience,
@@ -240,12 +270,12 @@ function resolveBossFilterParams(settings = {}) {
   };
 }
 
-function parseWatchlistKeywords(settings) {
-  try {
-    const arr = JSON.parse(settings.watchlist_keywords || "[]");
-    if (Array.isArray(arr) && arr.length > 0) return arr.map((s) => String(s).trim()).filter(Boolean);
-  } catch {}
-  return [...DEFAULT_TARGET_ROLES];
+function parseWatchlistKeywords(settings = {}) {
+  const parsed = parseKeywordList(settings.watchlist_keywords);
+  if (parsed.length > 0) return parsed;
+  const preset = getJobProfilePreset(settings.job_profile_preset || "general");
+  if (preset.defaultWatchlist?.length > 0) return [...preset.defaultWatchlist];
+  return [];
 }
 
 async function storeScrapedBatch(scrapedJobs = [], { profileId, query }) {
@@ -285,14 +315,19 @@ async function runDailyPatrol({
     const targetKeywords = Array.isArray(keywords) && keywords.length > 0
       ? keywords.map((k) => String(k).trim()).filter(Boolean)
       : parseWatchlistKeywords(settings);
-    const targetCity = city || settings.search_city || "101280100";
+    if (targetKeywords.length === 0) {
+      throw new Error("请先在巡检词栏中添加至少 1 个搜索岗位关键词，或打开「新手引导」选择职业赛道");
+    }
+    const targetCity = city || settings.search_city || "100010000";
     const targetMax = Math.max(1, Math.min(25, Number(maxPerKeyword || settings.scrape_max_jobs || 10)));
     const targetHr = minHrActive || settings.min_hr_active || "week";
-    const mode = "single";
-    const filterMinSalaryK = settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null ? 7 : Number(settings.filter_min_salary_k);
+    const filterMinSalaryK = settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null ? 0 : Number(settings.filter_min_salary_k);
     const excludeIntern = settings.filter_exclude_intern !== "false";
-    const excludeNonQa = settings.filter_exclude_non_qa !== "false";
-    const targetCityName = settings.search_city_name || "广州";
+    const jobProfilePreset = settings.job_profile_preset || (settings.filter_exclude_non_qa === "false" ? "general" : "qa_ai");
+    const excludeNonQa = jobProfilePreset === "qa_ai" && settings.filter_exclude_non_qa !== "false";
+    const customExcludeKeywords = parseKeywordList(settings.custom_exclude_keywords);
+    const cityObj = findBossCityByCode(targetCity);
+    const targetCityName = cityObj ? cityObj.name : (settings.search_city_name || "");
     const bossFilters = resolveBossFilterParams(settings);
     const MAX_PROFILE_CLICKS_PER_RUN = 80;
 
@@ -355,6 +390,8 @@ async function runDailyPatrol({
           filterMinSalaryK,
           excludeIntern,
           excludeNonQa,
+          jobProfilePreset,
+          customExcludeKeywords,
           targetCityName,
           ...bossFilters,
           maxClicksPerStep: Math.min(28, MAX_PROFILE_CLICKS_PER_RUN - profileClicks + 2),
@@ -487,8 +524,27 @@ function findChromeExecutable() {
     return candidates.find((p) => fs.existsSync(p)) || "";
   }
   if (process.platform === "darwin") {
-    const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    return fs.existsSync(macChrome) ? macChrome : "";
+    const macCandidates = [
+      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+      "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ];
+    return macCandidates.find((p) => fs.existsSync(p)) || "";
+  }
+  const linuxNames = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"];
+  const dirs = [
+    ...String(process.env.PATH || "").split(path.delimiter).filter(Boolean),
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/google/chrome",
+  ];
+  for (const d of dirs) {
+    for (const n of linuxNames) {
+      const full = path.join(d, n);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+      } catch {}
+    }
   }
   return "";
 }
@@ -517,7 +573,7 @@ function openUrlInGoogleChrome(targetUrl) {
   return { browser: "系统默认浏览器", url: safeUrl };
 }
 
-function toSlimJobSummary(j, lookupHistory, lookupBlacklist) {
+function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags = []) {
   const comm = j.commute || {};
   return {
     id: j.id,
@@ -551,10 +607,15 @@ function toSlimJobSummary(j, lookupHistory, lookupBlacklist) {
     filter_reason: j.filter_reason,
     status: j.status,
     notes: j.notes,
+    platform: j.platform || "boss",
+    platform_stage: j.platform_stage || "",
+    last_synced_at: j.last_synced_at || "",
+    external_meta: j.external_meta || {},
     boss_unread_count: j.boss_unread_count,
     boss_stage: j.boss_stage,
     is_favorite: Boolean(j.is_favorite),
     is_voice_outbound: isVoiceOutboundJob(j),
+    smart_tag_ids: smartTags.filter((t) => matchesSmartTag(j, t)).map((t) => t.id),
     jd_snippet: String(j.jd_text || "").slice(0, 260),
     created_at: j.created_at,
     updated_at: j.updated_at,
@@ -594,9 +655,10 @@ function buildStatePayload() {
     has_llm_key: Boolean(settings.llm_api_key),
   };
   const allJobs = listJobs();
+  const smartTags = parseSmartTags(settings.custom_smart_tags);
   const lookupHistory = createCompanyHistoryLookup();
   const lookupBlacklist = createBlacklistLookup();
-  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist));
+  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags));
   return {
     version: getCurrentVersion(),
     settings: maskedSettings,
@@ -610,11 +672,21 @@ function buildStatePayload() {
     funnel: getFunnelStats(allJobs),
     patrol_runs: listPatrolRuns(25),
     scrape_telemetry: getScrapeTelemetry(allJobs),
-    logs: listDeliveryLogs(300),
+    logs: listDeliveryLogs(400),
+    platform_defs: PLATFORM_DEFS,
+    platforms_status: listPlatformSyncStates(),
+    unnotified_events: listSyncEvents({ unnotifiedOnly: true, limit: 50 }),
     recentEvents: recentLogs,
     activeLock: getActiveLock(),
     patrolRunning,
-    defaultWatchlist: DEFAULT_TARGET_ROLES,
+    defaultWatchlist: parseWatchlistKeywords(settings),
+    profile_presets: serializeProfilePresets(),
+    city_options: BOSS_CITY_OPTIONS,
+    llm_presets: LLM_PROVIDER_PRESETS,
+    risk_modes: COMPANY_RISK_MODES,
+    exp_modes: EXPERIENCE_MODE_OPTIONS,
+    smart_tags: smartTags,
+    os_info: { platform: process.platform, arch: process.arch },
   };
 }
 
@@ -680,7 +752,122 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && pathname === "/api/health") {
-      return sendJson(res, 200, { ok: true, app: "boss-ai-router", version: getCurrentVersion() });
+      return sendJson(res, 200, {
+        ok: true,
+        app: "offerrouter",
+        legacy_app: "boss-ai-router",
+        version: getCurrentVersion(),
+        platform: process.platform,
+        arch: process.arch,
+        node: process.version,
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/preflight") {
+      const settings = getSettings();
+      const probeProfiles = url.searchParams.get("probeProfiles") === "1";
+      const ego = await checkEgoEnvironment(settings.ego_browser_path || "", { probeProfiles });
+      return sendJson(res, 200, {
+        ok: true,
+        os: { platform: process.platform, arch: process.arch, release: os.release() },
+        node: { version: process.version, ok: true },
+        chrome_detected: Boolean(findChromeExecutable()),
+        ego,
+        llm: {
+          configured: isLlmConfigured(settings),
+          base_url: settings.llm_base_url || "",
+          model: settings.llm_model || "",
+        },
+        profile: {
+          onboarding_completed: settings.onboarding_completed === "true",
+          preset: settings.job_profile_preset || "general",
+          risk_mode: settings.company_risk_mode || "balanced",
+        },
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/profile/apply-preset") {
+      const body = await readBody(req).catch(() => ({}));
+      const presetKey = String(body.job_profile_preset || "general").trim();
+      const preset = getJobProfilePreset(presetKey);
+      const riskMode = ["balanced", "big_tech", "strict_bgcheck"].includes(body.company_risk_mode)
+        ? body.company_risk_mode
+        : "balanced";
+
+      const watchArr = body.watchlist_keywords !== undefined
+        ? parseKeywordList(body.watchlist_keywords)
+        : [...(preset.defaultWatchlist || [])];
+      const expectedArr = body.expected_cities !== undefined
+        ? parseKeywordList(body.expected_cities)
+        : [];
+      const firstCityObj = expectedArr.length > 0 ? findBossCityByName(expectedArr[0]) : null;
+      const explicitCityObj = body.search_city ? findBossCityByCode(body.search_city) : null;
+      const targetCityCode = explicitCityObj?.code || firstCityObj?.code || "100010000";
+      const targetCityName = explicitCityObj?.name || firstCityObj?.name || (expectedArr[0] || "全国");
+
+      const smartTags = body.custom_smart_tags !== undefined
+        ? parseSmartTags(body.custom_smart_tags)
+        : (preset.defaultSmartTags || []);
+
+      const patch = {
+        job_profile_preset: preset.key,
+        company_risk_mode: riskMode,
+        onboarding_completed: "true",
+        watchlist_keywords: JSON.stringify(watchArr),
+        search_query: watchArr[0] || "",
+        search_city: targetCityCode,
+        search_city_name: targetCityName,
+        expected_cities: JSON.stringify(expectedArr),
+        filter_exclude_intern: body.filter_exclude_intern === false || body.filter_exclude_intern === "false" ? "false" : "true",
+        filter_exclude_non_qa: preset.key === "qa_ai" && body.filter_exclude_off_domain !== "false" && body.filter_exclude_off_domain !== false ? "true" : "false",
+        filter_exclude_off_domain: body.filter_exclude_off_domain === false || body.filter_exclude_off_domain === "false" ? "false" : "true",
+        filter_exclude_remote: expectedArr.length > 0 && !expectedArr.includes("全国") ? "true" : "false",
+        filter_min_salary_k: String(Math.max(0, Number(body.filter_min_salary_k ?? 0) || 0)),
+        target_salary_min_k: String(Math.max(0, Number(body.target_salary_min_k ?? 0) || 0)),
+        target_salary_max_k: String(Math.max(0, Number(body.target_salary_max_k ?? 0) || 0)),
+        filter_exp_mode: String(body.filter_exp_mode || "all"),
+        home_address: String(body.home_address || "").trim(),
+        home_city: String(body.home_city || (targetCityName === "全国" ? "" : targetCityName)).trim(),
+        custom_include_keywords: String(body.custom_include_keywords || "").trim(),
+        custom_exclude_keywords: String(body.custom_exclude_keywords || "").trim(),
+        custom_smart_tags: JSON.stringify(smartTags),
+      };
+      if (body.llm_base_url !== undefined) patch.llm_base_url = String(body.llm_base_url || "").trim();
+      if (body.llm_model !== undefined) patch.llm_model = String(body.llm_model || "").trim();
+      if (body.llm_api_key && body.llm_api_key !== "******") patch.llm_api_key = String(body.llm_api_key).trim();
+      saveSettings(patch);
+
+      if (body.profile_id || body.profile_name || body.daily_limit != null) {
+        const trackPatch = {};
+        if (body.profile_id) trackPatch.profile_id = String(body.profile_id).trim();
+        if (body.profile_name) trackPatch.profile_name = String(body.profile_name).trim();
+        if (body.daily_limit != null) {
+          trackPatch.daily_limit = Math.max(1, Math.min(DEFAULT_DAILY_LIMIT, Number(body.daily_limit) || DEFAULT_DAILY_LIMIT));
+        }
+        updateAccountTrack("A", trackPatch);
+      }
+
+      if (body.resume_summary !== undefined || body.resume_skills !== undefined || body.resume_years_label !== undefined) {
+        const curResume = getPrimaryResume();
+        const nextSkills = body.resume_skills !== undefined ? parseKeywordList(body.resume_skills) : (curResume.skills || []);
+        saveResume("A", {
+          ...curResume,
+          source: curResume.source === "template" ? "manual" : curResume.source,
+          summary: body.resume_summary !== undefined ? String(body.resume_summary || "").trim() : curResume.summary,
+          years_label: body.resume_years_label !== undefined ? String(body.resume_years_label || "").trim() : curResume.years_label,
+          skills: nextSkills,
+        });
+      }
+
+      const allJobs = listJobs();
+      if (body.recalculate !== false && allJobs.length > 0) {
+        for (const j of allJobs) {
+          await scoreAndStoreJob(j, { runWebSearch: false });
+        }
+      }
+
+      logEvent(`✅ 已应用求职画像「${preset.label}」（${riskMode === "balanced" ? "大众平衡" : riskMode === "big_tech" ? "大厂稳健" : "严背调避险"}）`);
+      return sendJson(res, 200, { ok: true, state: buildStatePayload() });
     }
 
     if (req.method === "GET" && pathname === "/api/state") {
@@ -697,7 +884,7 @@ const server = http.createServer(async (req, res) => {
       };
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
-        "Content-Disposition": `attachment; filename="boss-ai-router-export-${new Date().toISOString().slice(0, 10)}.json"`,
+        "Content-Disposition": `attachment; filename="offerrouter-export-${new Date().toISOString().slice(0, 10)}.json"`,
       });
       res.end(JSON.stringify(data, null, 2));
       return;
@@ -720,18 +907,20 @@ const server = http.createServer(async (req, res) => {
       const settings = getSettings();
       const check = body.download_url ? null : await checkGithubUpdate(settings.github_repo);
       const downloadUrl = body.download_url || check?.asset?.download_url;
-      const fileName = body.file_name || check?.asset?.name || "boss-ai-router-update.exe";
+      const fileName = body.file_name || check?.asset?.name || "offerrouter-update.bin";
       if (!downloadUrl) {
-        return sendJson(res, 400, { error: "当前 GitHub Release 未提供可下载的 Windows 更新包" });
+        return sendJson(res, 400, { error: "当前 GitHub Release 未提供适配本机系统的安装包" });
       }
       logEvent(`开始下载更新包：${fileName}...`);
       const downloaded = await downloadAndPrepareUpdate(downloadUrl, fileName, (prog) => {
         broadcast("update-progress", prog);
       });
-      logEvent(`下载完成（${Math.round(downloaded.size / 1024 / 1024)} MB），即将启动安装并重启应用...`);
+      logEvent(`下载完成（${Math.round(downloaded.size / 1024 / 1024)} MB），即将打开安装程序...`);
       const launchRes = launchUpdateInstaller(downloaded.path, process.env.BOSS_ROUTER_EXE_PATH || "");
       sendJson(res, 200, { ok: true, ...launchRes });
-      setTimeout(() => process.exit(42), 600);
+      if (launchRes.autoExit !== false) {
+        setTimeout(() => process.exit(42), 600);
+      }
       return;
     }
 
@@ -784,6 +973,13 @@ const server = http.createServer(async (req, res) => {
       if (patch.llm_api_key === "******") delete patch.llm_api_key;
       saveSettings(patch);
       const filterKeys = [
+        "job_profile_preset",
+        "company_risk_mode",
+        "expected_cities",
+        "filter_exclude_off_domain",
+        "custom_include_keywords",
+        "custom_exclude_keywords",
+        "custom_smart_tags",
         "filter_min_salary_k",
         "target_salary_min_k",
         "target_salary_max_k",
@@ -1099,20 +1295,33 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const knownIds = body.skipExisting === false ? [] : listKnownExternalIds();
       const singleTargetMax = Math.max(1, Math.min(50, Number(body.maxJobs ?? settings.scrape_max_jobs ?? 10)));
       const bossFilters = resolveBossFilterParams(settings);
+      const fallbackWatchlist = parseWatchlistKeywords(settings);
+      const singleKw = String(body.query || settings.search_query || fallbackWatchlist[0] || "").trim();
+      if (!singleKw) {
+        return sendJson(res, 400, { error: "请输入要采集的岗位关键词" });
+      }
+      const targetCity = body.city || settings.search_city || "100010000";
+      const cityObj = findBossCityByCode(targetCity);
+      const targetCityName = cityObj ? cityObj.name : (settings.search_city_name || "");
+      const jobProfilePreset = settings.job_profile_preset || (settings.filter_exclude_non_qa === "false" ? "general" : "qa_ai");
+      const excludeNonQa = jobProfilePreset === "qa_ai" && settings.filter_exclude_non_qa !== "false";
+      const customExcludeKeywords = parseKeywordList(settings.custom_exclude_keywords);
       const scrapeRes = await scrapeBossJobs({
         profileId,
-        query: body.query || settings.search_query || "AI测试",
-        city: body.city || settings.search_city || "101280100",
+        query: singleKw,
+        city: targetCity,
         maxJobs: singleTargetMax,
         minHrActive: body.minHrActive || settings.min_hr_active || "week",
         minDelayMs: body.minDelayMs ?? settings.delay_min_ms ?? 4500,
         maxDelayMs: body.maxDelayMs ?? settings.delay_max_ms ?? 8500,
         existingIds: knownIds,
         skipExisting: body.skipExisting !== false,
-        filterMinSalaryK: settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null ? 7 : Number(settings.filter_min_salary_k),
+        filterMinSalaryK: settings.filter_min_salary_k === "" || settings.filter_min_salary_k == null ? 0 : Number(settings.filter_min_salary_k),
         excludeIntern: settings.filter_exclude_intern !== "false",
-        excludeNonQa: settings.filter_exclude_non_qa !== "false",
-        targetCityName: settings.search_city_name || "广州",
+        excludeNonQa,
+        jobProfilePreset,
+        customExcludeKeywords,
+        targetCityName,
         ...bossFilters,
         maxClicksPerStep: Math.min(55, singleTargetMax + 5),
         onLog: (m) => logEvent(m),
@@ -1134,7 +1343,6 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         }
       }
 
-      const singleKw = body.query || settings.search_query || "AI测试";
       const singleMax = Number(body.maxJobs ?? settings.scrape_max_jobs ?? 8);
       const startedSingle = new Date().toISOString();
       const batch = await storeScrapedBatch(scrapedJobs, { profileId, query: singleKw });
@@ -1194,7 +1402,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         const updated = await scoreAndStoreJob(j, { runWebSearch: false });
         if ((updated.filter_status || "PASS") === "PASS") passCount++;
       }
-      logEvent(`已按精筛规则与 2年主简历重算全部 ${jobs.length} 条岗位（保留精选 ${passCount} 条，过滤杂岗 ${jobs.length - passCount} 条）`);
+      logEvent(`已按精筛规则与当前主简历重算全部 ${jobs.length} 条岗位（保留精选 ${passCount} 条，过滤杂岗 ${jobs.length - passCount} 条）`);
       return sendJson(res, 200, { ok: true, count: jobs.length, passCount, state: buildStatePayload() });
     }
 
@@ -1208,7 +1416,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const body = await readBody(req).catch(() => ({}));
       const settings = getSettings();
       const homeAddress = (body.home_address || settings.home_address || "").trim();
-      const homeCity = (body.home_city || settings.home_city || "广州").trim();
+      const homeCity = (body.home_city || settings.home_city || settings.search_city_name || "").replace(/全国/, "").trim() || "广州";
       if (!homeAddress) {
         return sendJson(res, 400, { error: "请先在「巡检计划与设置」填写你的居住地址后再测算通勤" });
       }
@@ -1253,7 +1461,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const body = await readBody(req).catch(() => ({}));
       const settings = getSettings();
       const homeAddress = (body.home_address || settings.home_address || "").trim();
-      const homeCity = (body.home_city || settings.home_city || "广州").trim();
+      const homeCity = (body.home_city || settings.home_city || settings.search_city_name || "").replace(/全国/, "").trim() || "广州";
       if (!homeAddress) {
         return sendJson(res, 400, { error: "请先在「巡检计划与设置」填写居住地址" });
       }
@@ -1590,6 +1798,78 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       return sendJson(res, 200, { ok: true, syncedCount, updatedCount, matchedCompanies: [...new Set(matchedCompanies)], state: buildStatePayload() });
     }
 
+    if (req.method === "GET" && pathname === "/api/platforms/status") {
+      return sendJson(res, 200, {
+        ok: true,
+        platform_defs: PLATFORM_DEFS,
+        platforms: listPlatformSyncStates(),
+        unnotified_events: listSyncEvents({ unnotifiedOnly: true, limit: 50 }),
+      });
+    }
+
+    const clearPlatBreakerMatch = pathname.match(/^\/api\/platforms\/([a-z0-9_-]+)\/clear-breaker$/i);
+    if (req.method === "POST" && clearPlatBreakerMatch) {
+      const plat = String(clearPlatBreakerMatch[1] || "").toLowerCase();
+      if (!VALID_PLATFORMS.has(plat)) {
+        return sendJson(res, 400, { error: `不支持的平台标识：${plat}` });
+      }
+      clearPlatformBreaker(plat);
+      logEvent(`已手动解除【${platformLabel(plat)}】今日熔断`);
+      return sendJson(res, 200, {
+        ok: true,
+        platform: plat,
+        platforms_status: listPlatformSyncStates(),
+        state: buildStatePayload(),
+      });
+    }
+
+    if (req.method === "GET" && pathname === "/api/sync-events") {
+      const unnotifiedOnly = url.searchParams.get("unnotified") === "1" || url.searchParams.get("unnotified") === "true";
+      const platform = url.searchParams.get("platform") || null;
+      const limit = Number(url.searchParams.get("limit") || 100);
+      return sendJson(res, 200, {
+        ok: true,
+        events: listSyncEvents({ unnotifiedOnly, platform, limit }),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/sync-events/ack") {
+      const body = await readBody(req).catch(() => ({}));
+      const ids = body.all
+        ? listSyncEvents({ unnotifiedOnly: true, limit: 200 }).map((e) => e.id)
+        : (Array.isArray(body.eventIds) ? body.eventIds : []);
+      const acked = ackSyncEvents(ids);
+      return sendJson(res, 200, {
+        ok: true,
+        acked,
+        unnotified_events: listSyncEvents({ unnotifiedOnly: true, limit: 50 }),
+      });
+    }
+
+    if (req.method === "POST" && pathname === "/api/deliveries/sync-platforms") {
+      const body = await readBody(req).catch(() => ({}));
+      const mode = body.mode === "scheduled" ? "scheduled" : "interactive";
+      const platforms = Array.isArray(body.platforms) && body.platforms.length > 0
+        ? body.platforms
+        : PLATFORM_DEFS.map((d) => d.platform);
+      const result = await syncPlatforms({
+        platforms,
+        mode,
+        profileId: body.profileId || getActiveProfileId(),
+        skipBroken: body.skipBroken !== false,
+        onLog: (m, lvl) => logEvent(m, lvl),
+      });
+      if (result.changed) {
+        logEvent(`🔔 多平台同步发现 ${result.new_events.length} 条新变化`);
+      } else {
+        logEvent(`🔄 多平台只读同步完成，无新增变化`);
+      }
+      if (body.lightweight) {
+        return sendJson(res, 200, result);
+      }
+      return sendJson(res, 200, { ...result, state: buildStatePayload() });
+    }
+
     const chatSyncMatch = pathname.match(/^\/api\/jobs\/(\d+)\/chat\/sync$/);
     if (req.method === "POST" && chatSyncMatch) {
       const job = getJob(Number(chatSyncMatch[1]));
@@ -1769,8 +2049,13 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
 
       const onlySendImage = Boolean(body.onlySendImage);
       const history = getCompanyDeliveryHistory(job.company_name);
+      const activeHistory = history.filter((h) => h.status !== "DRAFT");
+      const currentPlatform = job.platform || "boss";
       const alreadyThisJob = ["DELIVERED", "REPLIED", "INTERVIEW"].includes(job.status);
-      const sameAccountMatch = history.find((h) => !h.profile_id || h.profile_id === profileId);
+      const sameAccountMatch = activeHistory.find(
+        (h) => (h.platform || "boss") === currentPlatform && (!h.profile_id || h.profile_id === profileId)
+      );
+      const crossPlatformMatches = activeHistory.filter((h) => (h.platform || "boss") !== currentPlatform);
       const alreadyThisAccount = Boolean(sameAccountMatch)
         || (alreadyThisJob && (!job.assigned_profile_id || job.assigned_profile_id === profileId));
 
@@ -1780,6 +2065,18 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
           code: "DUPLICATE_GREETING",
           error: `防重复拦截：该岗位/公司「${job.company_name}」此前已由 ${sameAccountMatch?.profile_id || profileId} 沟通过（${when || "近期"}），已阻止重复发送！如需补发图片简历请点「补发图片简历」。`,
           duplicate: sameAccountMatch || { job_id: job.id, profile_id: profileId, created_at: job.updated_at },
+        });
+      }
+
+      if (!onlySendImage && !body.forceRepeat && crossPlatformMatches.length > 0) {
+        const platNames = [...new Set(crossPlatformMatches.map((h) => platformLabel(h.platform || "boss")))];
+        const latestCross = crossPlatformMatches[0];
+        const when = (latestCross?.created_at || "").slice(0, 10);
+        return sendJson(res, 409, {
+          code: "CROSS_PLATFORM_DUPLICATE",
+          platforms: [...new Set(crossPlatformMatches.map((h) => h.platform || "boss"))],
+          error: `跨平台防重复拦截：公司「${job.company_name}」此前已在【${platNames.join("、")}】投递过（${when || "近期"}），已阻止重复投递！若确认需要跨平台补投，可确认后强投（forceRepeat）。`,
+          duplicate: latestCross,
         });
       }
 
@@ -1975,5 +2272,5 @@ server.requestTimeout = 0;
 server.headersTimeout = 0;
 
 server.listen(PORT, "127.0.0.1", () => {
-  console.log(`Boss AI Router v${getCurrentVersion()} running at http://127.0.0.1:${PORT}`);
+  console.log(`OfferRouter v${getCurrentVersion()} running at http://127.0.0.1:${PORT}`);
 });

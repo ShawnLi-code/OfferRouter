@@ -2,6 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { getJobProfilePreset, parseKeywordList } from "./profiles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -16,7 +17,10 @@ fs.mkdirSync(PDF_DIR, { recursive: true });
 export const RESUME_ASSETS_DIR = path.join(DATA_DIR, "resume-assets");
 fs.mkdirSync(RESUME_ASSETS_DIR, { recursive: true });
 
-const DB_PATH = path.join(DATA_DIR, "router.db");
+export const DB_PATH = process.env.ROUTER_DB_PATH
+  ? path.resolve(process.env.ROUTER_DB_PATH)
+  : path.join(DATA_DIR, "router.db");
+fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 export const db = new DatabaseSync(DB_PATH);
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
@@ -157,6 +161,35 @@ db.exec(`
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS platform_sync_state (
+    platform TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    profile_id TEXT NOT NULL DEFAULT 'Profile 1',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'IDLE',
+    breaker_date TEXT NOT NULL DEFAULT '',
+    breaker_reason TEXT NOT NULL DEFAULT '',
+    last_sync_at TEXT NOT NULL DEFAULT '',
+    last_ok_at TEXT NOT NULL DEFAULT '',
+    last_cursor_json TEXT NOT NULL DEFAULT '{}',
+    last_summary_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sync_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    event_type TEXT NOT NULL,
+    dedup_key TEXT NOT NULL UNIQUE,
+    company_name TEXT NOT NULL DEFAULT '',
+    job_title TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    notified INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
 `);
 
 // Schema migration for existing local router.db databases
@@ -189,14 +222,43 @@ ensureColumn("jobs", "chat_messages_json", "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn("jobs", "boss_unread_count", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("jobs", "boss_stage", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("jobs", "is_favorite", "INTEGER NOT NULL DEFAULT 0");
+ensureColumn("jobs", "platform", "TEXT NOT NULL DEFAULT 'boss'");
+ensureColumn("jobs", "platform_stage", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("jobs", "external_meta_json", "TEXT NOT NULL DEFAULT '{}'");
+ensureColumn("jobs", "last_synced_at", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("delivery_logs", "normalized_company", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("delivery_logs", "job_title", "TEXT NOT NULL DEFAULT ''");
 ensureColumn("delivery_logs", "text_sent", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("delivery_logs", "image_sent", "INTEGER NOT NULL DEFAULT 0");
 ensureColumn("delivery_logs", "image_status", "TEXT NOT NULL DEFAULT 'NONE'");
+ensureColumn("delivery_logs", "platform", "TEXT NOT NULL DEFAULT 'boss'");
+ensureColumn("delivery_logs", "proof_json", "TEXT NOT NULL DEFAULT '{}'");
+
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
+  CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(normalized_company);
+  CREATE INDEX IF NOT EXISTS idx_delivery_logs_platform_status ON delivery_logs(platform, status);
+  CREATE INDEX IF NOT EXISTS idx_sync_events_notified ON sync_events(notified, created_at);
+`);
 
 export const DEFAULT_DAILY_LIMIT = 180;
 export const DEFAULT_PROFILE_ID = "Profile 1";
+export const PLATFORM_DEFS = [
+  { platform: "boss", label: "Boss直聘", short_label: "Boss" },
+  { platform: "zhaopin", label: "智联招聘", short_label: "智联" },
+  { platform: "job51", label: "前程无忧 51job", short_label: "51job" },
+  { platform: "nowcoder", label: "牛客网", short_label: "牛客" },
+  { platform: "email163", label: "163邮箱 / ATS", short_label: "163邮箱" },
+];
+export const VALID_PLATFORMS = new Set(PLATFORM_DEFS.map((p) => p.platform));
+export function normalizePlatform(platform = "boss") {
+  const p = String(platform || "boss").trim().toLowerCase();
+  return VALID_PLATFORMS.has(p) ? p : "boss";
+}
+export function platformLabel(platform = "boss") {
+  const p = normalizePlatform(platform);
+  return PLATFORM_DEFS.find((d) => d.platform === p)?.label || p;
+}
 const now = () => new Date().toISOString();
 export const todayStr = () => new Date().toISOString().slice(0, 10);
 
@@ -224,7 +286,22 @@ db.exec(`
   UPDATE delivery_logs
   SET text_sent = 1
   WHERE status = 'DELIVERED' AND text_sent = 0 AND action != 'SEND_IMAGE_ONLY';
+  UPDATE jobs SET platform = 'boss' WHERE platform = '' OR platform IS NULL;
+  UPDATE delivery_logs
+  SET platform = COALESCE(NULLIF(platform, ''), (SELECT j.platform FROM jobs j WHERE j.id = delivery_logs.job_id), 'boss')
+  WHERE platform = '' OR platform IS NULL;
 `);
+
+function seedPlatformSyncStates() {
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
+    VALUES (?, ?, ?, 1, 'IDLE', ?)
+  `);
+  const ts = now();
+  for (const def of PLATFORM_DEFS) {
+    stmt.run(def.platform, def.label, DEFAULT_PROFILE_ID, ts);
+  }
+}
 
 function seedDefaults() {
   const existingTracks = db.prepare("SELECT COUNT(*) AS cnt FROM account_tracks").get().cnt;
@@ -246,9 +323,9 @@ function seedDefaults() {
       "A",
       "template",
       "候选人",
-      "1年经验",
-      "请点击“从 Boss 同步最新”读取账号线上简历，或在此手动补充你的真实项目与技能素材。",
-      JSON.stringify(["Python", "Pytest", "Playwright", "LLM评测", "RAG测试", "Agent自动化", "接口自动化", "CI/CD"]),
+      "",
+      "请点击“从 Boss 同步最新”读取账号线上简历，或在此手动补充你的项目经历与核心技能。",
+      JSON.stringify([]),
       JSON.stringify([]),
       JSON.stringify([]),
       JSON.stringify([]),
@@ -258,20 +335,28 @@ function seedDefaults() {
   }
 
   const defaultFollowupPrompt = [
-    "你正在帮求职者在 Boss 直聘上回复 HR 或技术面试官。请严格遵守以下原则：",
-    "1. 说人话、像真人在微信/Boss上打字聊天：语气自然平和、口语化、每条 35～95 字；严禁书面总结腔和套话（不要写“独立负责…落地”“统筹…生态”“闭环赋能”“三言两语聊不细”等 AI 味表达），禁止使用 • 列表符号或省略号截断。",
+    "你正在帮求职者在招聘平台上回复 HR 或技术面试官。请严格遵守以下原则：",
+    "1. 说人话、像真人在招聘平台或微信上打字聊天：语气自然平和、口语化、每条 35～95 字；严禁书面总结腔和套话（不要写“独立负责…落地”“统筹…生态”“闭环赋能”“三言两语聊不细”等 AI 味表达），禁止使用 • 列表符号或省略号截断。",
     "2. 严格基于候选人【真实简历】回复，严禁硬往不相关的经历上靠：",
     "   - 对方问到的方向如果简历里有真实做过，挑最贴合的 1 件事/工具用大白话讲清楚具体做了啥、做了多久，不夸大年限或职责；",
-    "   - 如果对方问的技术栈在简历里很少或没写（例如问 UI 自动化多久，但简历主做接口/AI 应用测试），必须坦诚说自己这块做得少、平时主要做哪块，再顺带提一句思路相通可快速补齐，并反问岗位日常工作占比，绝对不能硬吹“这块实战很多”。",
+    "   - 如果对方问的技术栈或业务经验在简历里很少或没写，必须坦诚说自己这块做得少、平时主要负责哪块，再顺带提一句思路相通可快速上手，并反问岗位日常工作占比，绝对不能硬吹“这块实战很多”。",
     "3. 看懂对话上下文：如果最后一条已经是求职者自己发出的回复或图片简历，不要再重复回答上一个问题，改为提醒先等对方看消息，仅提供 3 条轻量跟进或确认岗位细节的备选。",
     "4. 输出 3 套不同角度的回复：方案1 直奔主题对标真实经历；方案2 补充细节或反问确认岗位实际情况；方案3 简短口语版（30～55字）。",
   ].join("\n");
 
   const defaultSettings = {
-    search_query: "AI测试",
-    search_city: "101280100",
-    search_city_name: "广州",
-    expected_cities: JSON.stringify(["广州", "深圳", "杭州", "上海", "成都"]),
+    job_profile_preset: "general",
+    company_risk_mode: "balanced",
+    onboarding_completed: "false",
+    filter_exclude_off_domain: "true",
+    custom_include_keywords: "",
+    custom_exclude_keywords: "",
+    custom_smart_tags: "[]",
+    ego_browser_path: "",
+    search_query: "",
+    search_city: "100010000",
+    search_city_name: "全国",
+    expected_cities: "[]",
     scrape_max_jobs: "5",
     min_hr_active: "week",
     delay_min_ms: "4500",
@@ -279,40 +364,30 @@ function seedDefaults() {
     auto_web_search: "true",
     auto_check_update: "true",
     github_repo: "ShawnLi-code/boss-ai-router",
-    llm_base_url: "https://api.commandcode.ai/provider/v1",
-    llm_model: "deepseek/deepseek-v4.1-flash-fast",
+    llm_base_url: "https://api.deepseek.com/v1",
+    llm_model: "deepseek-chat",
     llm_api_key: "",
     followup_reply_prompt: defaultFollowupPrompt,
     primary_resume_track: "A",
     scan_mode: "single",
     filter_exclude_intern: "true",
-    filter_exclude_non_qa: "true",
-    filter_exclude_remote: "true",
+    filter_exclude_non_qa: "false",
+    filter_exclude_remote: "false",
     boss_native_filter: "true",
     boss_salary_filter: "",
-    filter_min_salary_k: "7",
-    target_salary_min_k: "9",
-    target_salary_max_k: "12",
-    filter_exp_mode: "prefer_1_3_allow_3_5",
+    filter_min_salary_k: "0",
+    target_salary_min_k: "0",
+    target_salary_max_k: "0",
+    filter_exp_mode: "all",
     home_address: "",
-    home_city: "广州",
+    home_city: "",
     deliver_auto_send: "true",
     deliver_send_image: "true",
     daily_check_enabled: "true",
     daily_check_time: "09:30",
     last_daily_check_date: "",
     last_daily_check_summary: "",
-    watchlist_keywords: JSON.stringify([
-      "AI应用测试",
-      "AI测试",
-      "软件测试",
-      "测试工程师",
-      "AI评测",
-      "大模型测试工程师",
-      "模型评测工程师",
-      "AI训练师",
-      "提示词工程师",
-    ]),
+    watchlist_keywords: "[]",
   };
   const upsertSetting = db.prepare(`
     INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)
@@ -321,10 +396,10 @@ function seedDefaults() {
     upsertSetting.run(k, v, now());
   }
 
-  // 若旧库此前未配过模型接口（三项均为空），自动预填 Command Code GOAT + DeepSeek V4.1 Flash Fast
+  // 若旧库此前未配过模型接口（URL 与模型均为空），自动预填通用的 DeepSeek 官方预设
   const llmRows = db.prepare("SELECT key, value FROM settings WHERE key IN ('llm_base_url', 'llm_model', 'llm_api_key', 'followup_reply_prompt')").all();
   const llmMap = Object.fromEntries(llmRows.map((r) => [r.key, r.value]));
-  if (!llmMap.llm_base_url && !llmMap.llm_model && !llmMap.llm_api_key) {
+  if (!llmMap.llm_base_url && !llmMap.llm_model) {
     db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'llm_base_url'").run(defaultSettings.llm_base_url, now());
     db.prepare("UPDATE settings SET value = ?, updated_at = ? WHERE key = 'llm_model'").run(defaultSettings.llm_model, now());
   }
@@ -334,11 +409,11 @@ function seedDefaults() {
 }
 
 export const DEFAULT_FOLLOWUP_PROMPT = [
-  "你正在帮求职者在 Boss 直聘上回复 HR 或技术面试官。请严格遵守以下原则：",
-  "1. 说人话、像真人在微信/Boss上打字聊天：语气自然平和、口语化、每条 35～95 字；严禁书面总结腔和套话（不要写“独立负责…落地”“统筹…生态”“闭环赋能”“三言两语聊不细”等 AI 味表达），禁止使用 • 列表符号或省略号截断。",
+  "你正在帮求职者在招聘平台上回复 HR 或技术面试官。请严格遵守以下原则：",
+  "1. 说人话、像真人在招聘平台或微信上打字聊天：语气自然平和、口语化、每条 35～95 字；严禁书面总结腔和套话（不要写“独立负责…落地”“统筹…生态”“闭环赋能”“三言两语聊不细”等 AI 味表达），禁止使用 • 列表符号或省略号截断。",
   "2. 严格基于候选人【真实简历】回复，严禁硬往不相关的经历上靠：",
   "   - 对方问到的方向如果简历里有真实做过，挑最贴合的 1 件事/工具用大白话讲清楚具体做了啥、做了多久，不夸大年限或职责；",
-  "   - 如果对方问的技术栈在简历里很少或没写（例如问 UI 自动化多久，但简历主做接口/AI 应用测试），必须坦诚说自己这块做得少、平时主要做哪块，再顺带提一句思路相通可快速补齐，并反问岗位日常工作占比，绝对不能硬吹“这块实战很多”。",
+  "   - 如果对方问的技术栈或业务经验在简历里很少或没写，必须坦诚说自己这块做得少、平时主要负责哪块，再顺带提一句思路相通可快速上手，并反问岗位日常工作占比，绝对不能硬吹“这块实战很多”。",
   "3. 看懂对话上下文：如果最后一条已经是求职者自己发出的回复或图片简历，不要再重复回答上一个问题，改为提醒先等对方看消息，仅提供 3 条轻量跟进或确认岗位细节的备选。",
   "4. 输出 3 套不同角度的回复：方案1 直奔主题对标真实经历；方案2 补充细节或反问确认岗位实际情况；方案3 简短口语版（30～55字）。",
 ].join("\n");
@@ -395,8 +470,48 @@ function migrateSingleAccountV1() {
   upsertSetting.run("single_account_180_v1", "true", ts);
 }
 
+function migrateUniversalOfferRouterV1() {
+  const flag = db.prepare("SELECT value FROM settings WHERE key = 'offerrouter_universal_v1'").get();
+  if (flag?.value === "true") return;
+
+  const ts = now();
+  const upsertSetting = db.prepare(`
+    INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+
+  const jobsCount = db.prepare("SELECT COUNT(*) AS cnt FROM jobs").get()?.cnt || 0;
+  const nonTplResumes = db.prepare("SELECT COUNT(*) AS cnt FROM resumes WHERE source != 'template'").get()?.cnt || 0;
+  const watchRow = db.prepare("SELECT value FROM settings WHERE key = 'watchlist_keywords'").get();
+  const queryRow = db.prepare("SELECT value FROM settings WHERE key = 'search_query'").get();
+  const watchlist = parseKeywordList(watchRow?.value || "");
+  const hasQaHistory = watchlist.some((k) => /测试|评测/.test(k)) || /测试|评测/.test(String(queryRow?.value || ""));
+  const isLegacyDb = jobsCount > 0 || nonTplResumes > 0 || hasQaHistory;
+
+  if (isLegacyDb) {
+    const qaPreset = getJobProfilePreset("qa_ai");
+    upsertSetting.run("onboarding_completed", "true", ts);
+    upsertSetting.run("job_profile_preset", "qa_ai", ts);
+    upsertSetting.run("company_risk_mode", "strict_bgcheck", ts);
+    upsertSetting.run("filter_exclude_off_domain", "true", ts);
+    const curTagsRow = db.prepare("SELECT value FROM settings WHERE key = 'custom_smart_tags'").get();
+    const curTagsStr = String(curTagsRow?.value || "").trim();
+    if (!curTagsStr || curTagsStr === "[]") {
+      upsertSetting.run("custom_smart_tags", JSON.stringify(qaPreset.defaultSmartTags), ts);
+    }
+  } else {
+    upsertSetting.run("onboarding_completed", "false", ts);
+    upsertSetting.run("job_profile_preset", "general", ts);
+    upsertSetting.run("company_risk_mode", "balanced", ts);
+  }
+
+  upsertSetting.run("offerrouter_universal_v1", "true", ts);
+}
+
 seedDefaults();
 migrateSingleAccountV1();
+migrateUniversalOfferRouterV1();
+seedPlatformSyncStates();
 
 export function getSettings() {
   const rows = db.prepare("SELECT key, value FROM settings").all();
@@ -472,6 +587,163 @@ export function isProfileBreakerActive(profileId) {
     return { active: true, reason: row.breaker_reason || "今日曾触发安全验证" };
   }
   return null;
+}
+
+export function listPlatformSyncStates() {
+  const today = todayStr();
+  const rows = db.prepare("SELECT * FROM platform_sync_state").all();
+  const order = new Map(PLATFORM_DEFS.map((d, i) => [d.platform, i]));
+  rows.sort((a, b) => (order.get(a.platform) ?? 99) - (order.get(b.platform) ?? 99));
+  return rows.map((r) => ({
+    ...r,
+    enabled: Boolean(r.enabled),
+    breaker_active: r.breaker_date === today,
+    last_cursor: safeJson(r.last_cursor_json, {}),
+    last_summary: safeJson(r.last_summary_json, {}),
+  }));
+}
+
+export function getPlatformSyncState(platform) {
+  const p = normalizePlatform(platform);
+  const row = db.prepare("SELECT * FROM platform_sync_state WHERE platform = ?").get(p);
+  if (!row) return null;
+  const today = todayStr();
+  return {
+    ...row,
+    enabled: Boolean(row.enabled),
+    breaker_active: row.breaker_date === today,
+    last_cursor: safeJson(row.last_cursor_json, {}),
+    last_summary: safeJson(row.last_summary_json, {}),
+  };
+}
+
+export function isPlatformBreakerActive(platform) {
+  const p = normalizePlatform(platform);
+  const row = db.prepare("SELECT breaker_date, breaker_reason, status FROM platform_sync_state WHERE platform = ?").get(p);
+  if (!row) return null;
+  if (row.breaker_date === todayStr()) {
+    return { active: true, platform: p, status: row.status, reason: row.breaker_reason || "今日曾触发登录失效或安全验证" };
+  }
+  return null;
+}
+
+export function updatePlatformSyncState(platform, patch = {}) {
+  const p = normalizePlatform(platform);
+  const ts = now();
+  db.prepare(`
+    UPDATE platform_sync_state
+    SET profile_id = COALESCE(?, profile_id),
+        enabled = COALESCE(?, enabled),
+        status = COALESCE(?, status),
+        breaker_date = COALESCE(?, breaker_date),
+        breaker_reason = COALESCE(?, breaker_reason),
+        last_sync_at = COALESCE(?, last_sync_at),
+        last_ok_at = COALESCE(?, last_ok_at),
+        last_cursor_json = COALESCE(?, last_cursor_json),
+        last_summary_json = COALESCE(?, last_summary_json),
+        updated_at = ?
+    WHERE platform = ?
+  `).run(
+    patch.profile_id ?? null,
+    patch.enabled !== undefined && patch.enabled !== null ? (patch.enabled ? 1 : 0) : null,
+    patch.status ?? null,
+    patch.breaker_date ?? null,
+    patch.breaker_reason ?? null,
+    patch.last_sync_at ?? null,
+    patch.last_ok_at ?? null,
+    patch.last_cursor !== undefined ? JSON.stringify(patch.last_cursor || {}) : null,
+    patch.last_summary !== undefined ? JSON.stringify(patch.last_summary || {}) : null,
+    ts,
+    p
+  );
+  return getPlatformSyncState(p);
+}
+
+export function tripPlatformBreaker(platform, reason = "触发登录失效或安全验证", status = "VERIFICATION_REQUIRED") {
+  const p = normalizePlatform(platform);
+  const ts = now();
+  return updatePlatformSyncState(p, {
+    status,
+    breaker_date: todayStr(),
+    breaker_reason: reason,
+    last_sync_at: ts,
+  });
+}
+
+export function clearPlatformBreaker(platform) {
+  const p = normalizePlatform(platform);
+  return updatePlatformSyncState(p, {
+    status: "IDLE",
+    breaker_date: "",
+    breaker_reason: "",
+  });
+}
+
+export function recordSyncEvent(evt = {}) {
+  const platform = normalizePlatform(evt.platform);
+  const dedupKey = String(evt.dedup_key || "").trim();
+  if (!dedupKey) throw new Error("sync_event requires non-empty dedup_key");
+  const existing = db.prepare("SELECT * FROM sync_events WHERE dedup_key = ?").get(dedupKey);
+  if (existing) {
+    return { inserted: false, event: hydrateSyncEvent(existing) };
+  }
+  const ts = evt.created_at || now();
+  const info = db.prepare(`
+    INSERT INTO sync_events (
+      platform, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    platform,
+    evt.job_id ?? null,
+    evt.event_type || "STAGE_CHANGE",
+    dedupKey,
+    evt.company_name ?? "",
+    evt.job_title ?? "",
+    evt.summary ?? "",
+    JSON.stringify(evt.payload ?? {}),
+    evt.notified ? 1 : 0,
+    ts
+  );
+  const row = db.prepare("SELECT * FROM sync_events WHERE id = ?").get(info.lastInsertRowid);
+  return { inserted: true, event: hydrateSyncEvent(row) };
+}
+
+export function listSyncEvents({ unnotifiedOnly = false, platform = null, limit = 100 } = {}) {
+  const conds = [];
+  const params = [];
+  if (unnotifiedOnly) {
+    conds.push("notified = 0");
+  }
+  if (platform) {
+    conds.push("platform = ?");
+    params.push(normalizePlatform(platform));
+  }
+  const whereSql = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  params.push(Math.max(1, Number(limit) || 100));
+  return db.prepare(`
+    SELECT * FROM sync_events
+    ${whereSql}
+    ORDER BY id DESC
+    LIMIT ?
+  `).all(...params).map(hydrateSyncEvent);
+}
+
+export function ackSyncEvents(eventIds = []) {
+  const ids = Array.isArray(eventIds)
+    ? eventIds.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0)
+    : [];
+  if (ids.length === 0) return 0;
+  const placeholders = ids.map(() => "?").join(", ");
+  const info = db.prepare(`UPDATE sync_events SET notified = 1 WHERE id IN (${placeholders})`).run(...ids);
+  return info.changes || 0;
+}
+
+function hydrateSyncEvent(row) {
+  return {
+    ...row,
+    notified: Boolean(row.notified),
+    payload: safeJson(row.payload_json, {}),
+  };
 }
 
 export function listBlacklist() {
@@ -708,11 +980,19 @@ export function getJob(id) {
 
 export function upsertJob(job) {
   const ts = now();
-  const externalId = job.external_id || `${job.company_name}::${job.job_title}::${job.salary_range || ""}`;
+  const platform = normalizePlatform(job.platform);
+  const externalId = job.external_id || `${platform}::${job.company_name}::${job.job_title}::${job.salary_range || ""}`;
   const normalizedCompany = normalizeCompanyRoot(job.company_name);
   const existing = job.id
     ? db.prepare("SELECT id FROM jobs WHERE id = ?").get(job.id)
     : db.prepare("SELECT id FROM jobs WHERE external_id = ?").get(externalId);
+
+  const externalMetaJson = typeof job.external_meta_json === "string"
+    ? job.external_meta_json
+    : JSON.stringify(job.external_meta ?? {});
+  const chatMessagesJson = typeof job.chat_messages_json === "string"
+    ? job.chat_messages_json
+    : JSON.stringify(job.chat_messages ?? []);
 
   if (existing) {
     db.prepare(`
@@ -732,6 +1012,10 @@ export function upsertJob(job) {
         customer_brand = CASE WHEN ? != '' THEN ? ELSE customer_brand END,
         commute_json = CASE WHEN ? != '{}' THEN ? ELSE commute_json END,
         custom_greeting = ?,
+        platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+        platform_stage = CASE WHEN ? != '' THEN ? ELSE platform_stage END,
+        external_meta_json = CASE WHEN ? != '{}' THEN ? ELSE external_meta_json END,
+        last_synced_at = CASE WHEN ? != '' THEN ? ELSE last_synced_at END,
         status = CASE WHEN status = 'NEW' AND ? = 'SKIP' THEN 'SKIP' ELSE status END,
         updated_at = ?
       WHERE id = ?
@@ -776,6 +1060,14 @@ export function upsertJob(job) {
       JSON.stringify(job.commute ?? {}),
       JSON.stringify(job.commute ?? {}),
       job.custom_greeting ?? "",
+      platform,
+      platform,
+      job.platform_stage ?? "",
+      job.platform_stage ?? "",
+      externalMetaJson,
+      externalMetaJson,
+      job.last_synced_at ?? "",
+      job.last_synced_at ?? "",
       job.zone ?? "GREEN",
       ts,
       existing.id
@@ -793,8 +1085,9 @@ export function upsertJob(job) {
       intel_summary, match_score, match_json, tailored_resume_json,
       matched_query, apply_advice, filter_status, filter_reason,
       work_address, area_district, longitude, latitude, customer_brand, commute_json,
-      custom_greeting, status, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      custom_greeting, status, notes, chat_messages_json, boss_unread_count, boss_stage,
+      platform, platform_stage, external_meta_json, last_synced_at, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     externalId,
     job.job_title ?? "AI测试工程师",
@@ -838,7 +1131,14 @@ export function upsertJob(job) {
     job.custom_greeting ?? "",
     initialStatus,
     job.notes ?? "",
-    ts,
+    chatMessagesJson,
+    Number(job.boss_unread_count || 0),
+    job.boss_stage ?? "",
+    platform,
+    job.platform_stage ?? "",
+    externalMetaJson,
+    job.last_synced_at ?? "",
+    job.created_at || ts,
     ts
   );
   return getJob(info.lastInsertRowid);
@@ -853,6 +1153,8 @@ export function updateJobRouting(id, patch) {
       job_title = COALESCE(NULLIF(?, ''), job_title),
       salary_range = COALESCE(NULLIF(?, ''), salary_range),
       city = COALESCE(NULLIF(?, ''), city),
+      job_url = COALESCE(NULLIF(?, ''), job_url),
+      recruiter_name = COALESCE(NULLIF(?, ''), recruiter_name),
       custom_greeting = COALESCE(?, custom_greeting),
       status = COALESCE(?, status),
       notes = COALESCE(?, notes),
@@ -866,6 +1168,9 @@ export function updateJobRouting(id, patch) {
       chat_messages_json = COALESCE(?, chat_messages_json),
       boss_unread_count = COALESCE(?, boss_unread_count),
       boss_stage = COALESCE(?, boss_stage),
+      platform_stage = COALESCE(?, platform_stage),
+      external_meta_json = COALESCE(?, external_meta_json),
+      last_synced_at = COALESCE(?, last_synced_at),
       is_favorite = COALESCE(?, is_favorite),
       updated_at = ?
     WHERE id = ?
@@ -875,6 +1180,8 @@ export function updateJobRouting(id, patch) {
     patch.job_title ?? null,
     patch.salary_range ?? null,
     patch.city ?? null,
+    patch.job_url ?? null,
+    patch.recruiter_name ?? null,
     patch.custom_greeting ?? null,
     patch.status ?? null,
     patch.notes ?? null,
@@ -888,6 +1195,9 @@ export function updateJobRouting(id, patch) {
     patch.chat_messages ? JSON.stringify(patch.chat_messages) : null,
     patch.boss_unread_count ?? null,
     patch.boss_stage ?? null,
+    patch.platform_stage ?? null,
+    patch.external_meta !== undefined ? JSON.stringify(patch.external_meta || {}) : null,
+    patch.last_synced_at ?? null,
     patch.is_favorite !== undefined && patch.is_favorite !== null ? (patch.is_favorite ? 1 : 0) : null,
     ts,
     id
@@ -911,9 +1221,13 @@ export function setJobsFavoriteBatch(jobIds = [], isFavorite = true) {
 export function getCompanyDeliveryHistory(companyName) {
   const root = normalizeCompanyRoot(companyName);
   const rows = db.prepare(`
-    SELECT * FROM delivery_logs
-    WHERE status IN ('DELIVERED', 'PREPARED')
-    ORDER BY id DESC
+    SELECT
+      d.*,
+      COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform
+    FROM delivery_logs d
+    LEFT JOIN jobs j ON j.id = d.job_id
+    WHERE d.status IN ('DELIVERED', 'PREPARED', 'DRAFT')
+    ORDER BY d.id DESC
   `).all();
   const matchedLogs = rows.filter((r) => {
     const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
@@ -922,9 +1236,10 @@ export function getCompanyDeliveryHistory(companyName) {
 
   // 兜底检查 jobs 表中已标记沟通但可能尚未写入 delivery_logs 的历史记录
   const jobRows = db.prepare(`
-    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id, status, updated_at AS created_at
+    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id,
+           COALESCE(NULLIF(platform, ''), 'boss') AS platform, status, updated_at AS created_at
     FROM jobs
-    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW')
+    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW', 'DRAFT')
   `).all();
   const seenJobIds = new Set(matchedLogs.map((r) => r.job_id));
   for (const j of jobRows) {
@@ -937,8 +1252,9 @@ export function getCompanyDeliveryHistory(companyName) {
         job_title: j.job_title,
         company_name: j.company_name,
         normalized_company: jRoot,
+        platform: j.platform || "boss",
         profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
-        status: "DELIVERED",
+        status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
         action: "JOB_STATUS",
         created_at: j.created_at,
       });
@@ -949,22 +1265,27 @@ export function getCompanyDeliveryHistory(companyName) {
 
 export function createCompanyHistoryLookup() {
   const logRows = db.prepare(`
-    SELECT id, job_id, job_title, company_name, normalized_company, profile_id, status, action, created_at
-    FROM delivery_logs
-    WHERE status IN ('DELIVERED', 'PREPARED')
-    ORDER BY id DESC
+    SELECT
+      d.id, d.job_id, d.job_title, d.company_name, d.normalized_company, d.profile_id,
+      COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform,
+      d.status, d.action, d.created_at
+    FROM delivery_logs d
+    LEFT JOIN jobs j ON j.id = d.job_id
+    WHERE d.status IN ('DELIVERED', 'PREPARED', 'DRAFT')
+    ORDER BY d.id DESC
   `).all();
   const jobRows = db.prepare(`
-    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id, status, updated_at AS created_at
+    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id,
+           COALESCE(NULLIF(platform, ''), 'boss') AS platform, status, updated_at AS created_at
     FROM jobs
-    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW')
+    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW', 'DRAFT')
   `).all();
 
   const allEntries = [];
   const seenJobIds = new Set();
   for (const r of logRows) {
     const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
-    allEntries.push({ ...r, _root: rRoot });
+    allEntries.push({ ...r, platform: r.platform || "boss", _root: rRoot });
     if (r.job_id) seenJobIds.add(r.job_id);
   }
   for (const j of jobRows) {
@@ -976,8 +1297,9 @@ export function createCompanyHistoryLookup() {
       job_title: j.job_title,
       company_name: j.company_name,
       normalized_company: jRoot,
+      platform: j.platform || "boss",
       profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
-      status: "DELIVERED",
+      status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
       action: "JOB_STATUS",
       created_at: j.created_at,
       _root: jRoot,
@@ -1016,8 +1338,10 @@ export function listDeliveryLogs(limit = 300) {
   return db.prepare(`
     SELECT
       d.*,
+      COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform,
       COALESCE(NULLIF(d.job_title, ''), j.job_title, '') AS job_title,
       COALESCE(j.status, '') AS current_job_status,
+      COALESCE(j.platform_stage, '') AS platform_stage,
       COALESCE(j.job_url, '') AS job_url,
       COALESCE(j.salary_range, '') AS salary_range,
       COALESCE(j.tailored_resume_json, '{}') AS tailored_resume_json
@@ -1030,6 +1354,8 @@ export function listDeliveryLogs(limit = 300) {
     try { tailored = JSON.parse(r.tailored_resume_json || "{}"); } catch {}
     return {
       ...r,
+      platform: r.platform || "boss",
+      proof: safeJson(r.proof_json, {}),
       text_sent: Boolean(r.text_sent),
       image_sent: Boolean(r.image_sent),
       job_image_delivery: tailored.image_delivery || "NONE",
@@ -1041,20 +1367,24 @@ export function countTodayDeliveries(profileId) {
   const todayPrefix = todayStr();
   return db.prepare(`
     SELECT COUNT(*) AS cnt FROM delivery_logs
-    WHERE profile_id = ? AND status = 'DELIVERED'
-      AND action NOT IN ('SEND_IMAGE_ONLY', 'BOSS_HISTORY_SYNC', 'MANUAL_SYNC')
+    WHERE profile_id = ? AND platform = 'boss' AND status = 'DELIVERED'
+      AND action NOT IN ('SEND_IMAGE_ONLY', 'BOSS_HISTORY_SYNC', 'MANUAL_SYNC', 'PLATFORM_IMPORT', 'PLATFORM_SYNC', 'EMAIL_DRAFT_IMPORT')
       AND created_at LIKE ?
   `).get(profileId, `${todayPrefix}%`).cnt;
 }
 
 export function addDeliveryLog(entry) {
-  const ts = now();
+  const ts = entry.created_at || now();
+  const platform = normalizePlatform(entry.platform);
+  const proofJson = typeof entry.proof_json === "string"
+    ? entry.proof_json
+    : JSON.stringify(entry.proof ?? {});
   const info = db.prepare(`
     INSERT INTO delivery_logs (
       job_id, company_name, normalized_company, job_title, track_key, profile_id,
-      action, greeting_text, text_sent, image_sent, image_status, status, detail, created_at
+      platform, action, greeting_text, text_sent, image_sent, image_status, status, detail, proof_json, created_at
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     entry.job_id,
     entry.company_name,
@@ -1062,6 +1392,7 @@ export function addDeliveryLog(entry) {
     entry.job_title ?? "",
     entry.track_key ?? "A",
     entry.profile_id,
+    platform,
     entry.action,
     entry.greeting_text ?? "",
     entry.text_sent ? 1 : 0,
@@ -1069,6 +1400,7 @@ export function addDeliveryLog(entry) {
     entry.image_status ?? "NONE",
     entry.status,
     entry.detail ?? "",
+    proofJson,
     ts
   );
   return db.prepare("SELECT * FROM delivery_logs WHERE id = ?").get(info.lastInsertRowid);
@@ -1078,9 +1410,17 @@ export function updateDeliveryLogSnapshot(id, patch = {}) {
   db.prepare(`
     UPDATE delivery_logs
     SET greeting_text = COALESCE(?, greeting_text),
-        detail = COALESCE(?, detail)
+        status = COALESCE(?, status),
+        detail = COALESCE(?, detail),
+        proof_json = COALESCE(?, proof_json)
     WHERE id = ?
-  `).run(patch.greeting_text ?? null, patch.detail ?? null, id);
+  `).run(
+    patch.greeting_text ?? null,
+    patch.status ?? null,
+    patch.detail ?? null,
+    patch.proof !== undefined ? JSON.stringify(patch.proof || {}) : null,
+    id
+  );
   return db.prepare("SELECT * FROM delivery_logs WHERE id = ?").get(id);
 }
 
@@ -1303,33 +1643,48 @@ export function getScrapeTelemetry(preloadedJobs = null) {
 
 export function getFunnelStats(preloadedJobs = null) {
   const jobs = preloadedJobs || listJobs();
-  const summarizeAll = () => {
-    const preparedOrSent = jobs.filter((j) => ["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
-    const delivered = jobs.filter((j) => ["DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
-    const replied = jobs.filter((j) => ["REPLIED", "INTERVIEW"].includes(j.status)).length;
-    const interviews = jobs.filter((j) => j.status === "INTERVIEW").length;
+  const summarizeSet = (subset) => {
+    const drafts = subset.filter((j) => j.status === "DRAFT").length;
+    const preparedOrSent = subset.filter((j) => ["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
+    const delivered = subset.filter((j) => ["DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
+    const replied = subset.filter((j) => ["REPLIED", "INTERVIEW"].includes(j.status)).length;
+    const interviews = subset.filter((j) => j.status === "INTERVIEW").length;
+    const unread = subset.filter((j) => Number(j.boss_unread_count || 0) > 0).length;
     return {
-      total: jobs.length,
+      total: subset.length,
+      drafts,
       prepared_or_sent: preparedOrSent,
       delivered,
       replied,
       interviews,
+      unread,
       reply_rate: delivered > 0 ? Math.round((replied / delivered) * 100) : 0,
       interview_rate: delivered > 0 ? Math.round((interviews / delivered) * 100) : 0,
     };
   };
   const eligibleJobs = jobs.filter((j) => (j.filter_status || "PASS") === "PASS");
-  const summary = summarizeAll();
+  const summary = summarizeSet(jobs);
+  const byPlatform = PLATFORM_DEFS.map((def) => {
+    const subset = jobs.filter((j) => (j.platform || "boss") === def.platform);
+    return {
+      platform: def.platform,
+      label: def.label,
+      short_label: def.short_label,
+      ...summarizeSet(subset),
+    };
+  });
   return {
     A: summary,
+    by_platform: byPlatform,
     eligible_jobs: eligibleJobs.length,
     filtered_out: jobs.length - eligibleJobs.length,
     direct_apply: eligibleJobs.filter((j) => j.apply_advice === "DIRECT_APPLY").length,
     revise_first: eligibleJobs.filter((j) => j.apply_advice === "REVISE_FIRST").length,
     low_fit: eligibleJobs.filter((j) => j.apply_advice === "LOW_FIT").length,
-    delivered: eligibleJobs.filter((j) => ["DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length,
-    replied: eligibleJobs.filter((j) => ["REPLIED", "INTERVIEW"].includes(j.status)).length,
-    interviews: eligibleJobs.filter((j) => j.status === "INTERVIEW").length,
+    delivered: summary.delivered,
+    replied: summary.replied,
+    interviews: summary.interviews,
+    drafts: summary.drafts,
     skipped: eligibleJobs.filter((j) => j.zone === "SKIP" || j.status === "SKIP").length,
     total_jobs: jobs.length,
   };
@@ -1338,6 +1693,9 @@ export function getFunnelStats(preloadedJobs = null) {
 function hydrateJob(row) {
   return {
     ...row,
+    platform: row.platform || "boss",
+    platform_stage: row.platform_stage || "",
+    last_synced_at: row.last_synced_at || "",
     is_favorite: Boolean(row.is_favorite),
     parsed: safeJson(row.parsed_json, {}),
     evidence: safeJson(row.evidence_json, []),
@@ -1345,6 +1703,7 @@ function hydrateJob(row) {
     tailored_resume: safeJson(row.tailored_resume_json, {}),
     commute: safeJson(row.commute_json, {}),
     chat_messages: safeJson(row.chat_messages_json, []),
+    external_meta: safeJson(row.external_meta_json, {}),
   };
 }
 

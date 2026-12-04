@@ -118,11 +118,25 @@
 
     async function load() {
       let job = null;
-      if (jobId) {
-        const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
-        if (res.ok) job = await res.json();
+      let resState = null;
+      if (window.__RESUME_PRINT_DATA__) {
+        job = window.__RESUME_PRINT_DATA__.job || null;
+        resState = { resumes: window.__RESUME_PRINT_DATA__.resume ? [window.__RESUME_PRINT_DATA__.resume] : [], settings: {} };
+      } else if (window.__TAURI__?.core?.invoke) {
+        if (jobId) {
+          const rj = await window.__TAURI__.core.invoke("api_dispatch", { method: "GET", path: `/api/jobs/${encodeURIComponent(jobId)}`, body: "" });
+          if (rj?.ok) job = rj.data?.job || rj.data;
+        }
+        const rs = await window.__TAURI__.core.invoke("api_dispatch", { method: "GET", path: "/api/state", body: "" });
+        resState = rs?.data || { resumes: [], settings: {} };
+      } else {
+        if (jobId) {
+          const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+          if (res.ok) job = await res.json();
+        }
+        resState = await fetch("/api/state").then((r) => r.json());
       }
-      const resState = await fetch("/api/state").then((r) => r.json());
+      if (job && job.job) job = job.job;
       const effectiveTrack = track || resState.settings?.primary_resume_track || "A";
       const resume = resState.resumes.find((r) => r.track_key === effectiveTrack) || resState.resumes[0];
       const tailored = job?.tailored_resume || {};

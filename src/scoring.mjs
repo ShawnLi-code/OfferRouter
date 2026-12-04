@@ -174,9 +174,10 @@ export function detectScamOrBait(job) {
   return { is_scam: false, reasons: [] };
 }
 
-export function evaluateJobRisk(job, intel = null, { blacklisted = null } = {}) {
+export function evaluateJobRisk(job, intel = null, { blacklisted = null, riskMode = "strict_bgcheck" } = {}) {
   const parsed = parseJobStructure(job);
   const scam = detectScamOrBait(job);
+  const mode = ["balanced", "big_tech", "strict_bgcheck"].includes(riskMode) ? riskMode : "strict_bgcheck";
 
   if (blacklisted) {
     return {
@@ -201,71 +202,120 @@ export function evaluateJobRisk(job, intel = null, { blacklisted = null } = {}) 
   let score = 10;
   const evidence = ["基础分：10"];
 
-  // 1. 央国企/银行/金融/大厂驻场外包：+60
-  if (parsed.is_soe_or_finance || parsed.is_outsourcing) {
-    score += 60;
-    const reasons = [...parsed.soe_finance_hits, ...parsed.outsourcing_hits].slice(0, 5);
-    evidence.push(`+60：命中央国企/银行金融/驻场外包信号（${reasons.join("、")}）`);
-  }
+  if (mode === "strict_bgcheck") {
+    // 1. 央国企/银行/金融/大厂驻场外包：+60
+    if (parsed.is_soe_or_finance || parsed.is_outsourcing) {
+      score += 60;
+      const reasons = [...parsed.soe_finance_hits, ...parsed.outsourcing_hits].slice(0, 5);
+      evidence.push(`+60：命中央国企/银行金融/驻场外包信号（${reasons.join("、")}）`);
+    }
 
-  // 2. 舆情实锤查个税或第三方背调：+50
-  if (intel?.hit_background_check) {
-    score += 50;
-    const vendorPart = intel.matched_vendors?.length ? `机构：${intel.matched_vendors.join("、")}` : "";
-    const sigPart = intel.matched_signals?.length ? `实锤信号：${intel.matched_signals.join("、")}` : "";
-    evidence.push(`+50：联网舆情实锤查个税或第三方背调（${[vendorPart, sigPart].filter(Boolean).join("；")}）`);
-  } else if (intel?.search_status === "DONE") {
-    evidence.push("+0：联网补查未发现实锤第三方背调或查个税/社保记录");
-  } else if (intel?.search_status === "PENDING" || shouldTriggerWebSearch(job).required) {
-    evidence.push("待补查：满足规模>=100人或融资>=A轮，建议执行联网背调补查");
-  }
+    // 2. 舆情实锤查个税或第三方背调：+50
+    if (intel?.hit_background_check) {
+      score += 50;
+      const vendorPart = intel.matched_vendors?.length ? `机构：${intel.matched_vendors.join("、")}` : "";
+      const sigPart = intel.matched_signals?.length ? `实锤信号：${intel.matched_signals.join("、")}` : "";
+      evidence.push(`+50：联网舆情实锤查个税或第三方背调（${[vendorPart, sigPart].filter(Boolean).join("；")}）`);
+    } else if (intel?.search_status === "DONE") {
+      evidence.push("+0：联网补查未发现实锤第三方背调或查个税/社保记录");
+    } else if (intel?.search_status === "PENDING" || shouldTriggerWebSearch(job).required) {
+      evidence.push("待补查：满足规模>=100人或融资>=A轮，建议执行联网背调补查");
+    }
 
-  // 3. 上市/融资/规模（互斥取最高档）
-  if (parsed.is_ipo) {
-    score += 35;
-    evidence.push(`+35：已上市/IPO（${parsed.financing}）`);
-  } else if (parsed.is_b_plus || parsed.scale.min >= 500) {
-    score += 25;
-    evidence.push(`+25：B轮及以上或500人以上（规模：${job.scale || "未知"}，融资：${parsed.financing}）`);
-  } else if (parsed.scale.min >= 100 && parsed.scale.min <= 499) {
-    score += 10;
-    evidence.push(`+10：100-499人规模（${job.scale}）`);
-  }
+    // 3. 上市/融资/规模（互斥取最高档）
+    if (parsed.is_ipo) {
+      score += 35;
+      evidence.push(`+35：已上市/IPO（${parsed.financing}）`);
+    } else if (parsed.is_b_plus || parsed.scale.min >= 500) {
+      score += 25;
+      evidence.push(`+25：B轮及以上或500人以上（规模：${job.scale || "未知"}，融资：${parsed.financing}）`);
+    } else if (parsed.scale.min >= 100 && parsed.scale.min <= 499) {
+      score += 10;
+      evidence.push(`+10：100-499人规模（${job.scale}）`);
+    }
 
-  // 4. 招聘人角色
-  if (parsed.is_hrbp_or_headhunter && !parsed.is_tech_direct_hire) {
-    score += 15;
-    evidence.push(`+15：招聘人为 HRBP/猎头（${job.recruiter_title}）`);
-  } else if (parsed.is_tech_direct_hire) {
-    score -= 15;
-    evidence.push(`-15：招聘人为技术直招/老板（${job.recruiter_title}）`);
-  }
+    // 4. 招聘人角色
+    if (parsed.is_hrbp_or_headhunter && !parsed.is_tech_direct_hire) {
+      score += 15;
+      evidence.push(`+15：招聘人为 HRBP/猎头（${job.recruiter_title}）`);
+    } else if (parsed.is_tech_direct_hire) {
+      score -= 15;
+      evidence.push(`-15：招聘人为技术直招/老板（${job.recruiter_title}）`);
+    }
 
-  // 5. JD 关键词
-  if (parsed.strict_jd_hits.length > 0) {
-    score += 15;
-    evidence.push(`+15：JD含严格背调/大厂背景要求（${parsed.strict_jd_hits.join("、")}）`);
-  }
-  if (parsed.urgent_jd_hits.length > 0) {
-    score -= 10;
-    evidence.push(`-10：JD含急招/独立负责测试/0到1信号（${parsed.urgent_jd_hits.join("、")}）`);
+    // 5. JD 关键词
+    if (parsed.strict_jd_hits.length > 0) {
+      score += 15;
+      evidence.push(`+15：JD含严格背调/大厂背景要求（${parsed.strict_jd_hits.join("、")}）`);
+    }
+    if (parsed.urgent_jd_hits.length > 0) {
+      score -= 10;
+      evidence.push(`-10：JD含急招/独立负责测试/0到1信号（${parsed.urgent_jd_hits.join("、")}）`);
+    }
+  } else {
+    // 大众平衡模式 / 大厂稳健优先模式：仅针对外包、画饼、负面舆情与参保异常计风险分
+    if (parsed.is_outsourcing) {
+      score += 45;
+      evidence.push(`+45：命中驻场外包/人力外派信号（${parsed.outsourcing_hits.slice(0, 5).join("、")}）`);
+    }
+    if (parsed.hype_cake_risk) {
+      score += 25;
+      evidence.push(`+25：JD 含画饼/三不限等风险特征（${[...parsed.fluff_hits, "三不限/多叹号"].slice(0, 3).join("、")}）`);
+    }
+    if (intel?.reputation?.negative_tags?.length) {
+      score += 25;
+      evidence.push(`+25：职场负面舆情预警（${intel.reputation.negative_tags.join("、")}）`);
+    }
+    const lowInsured = intel?.credit?.insured_count != null && Number(intel.credit.insured_count) <= 3;
+    if (intel?.credit?.warnings?.length || lowInsured) {
+      const wList = [...(intel?.credit?.warnings || []), ...(lowInsured ? [`参保仅${intel.credit.insured_count}人`] : [])];
+      score += 15;
+      evidence.push(`+15：企业参保/实缴异常预警（${wList.slice(0, 3).join("、")}）`);
+    }
+
+    if (mode === "big_tech") {
+      if (parsed.is_ipo || parsed.is_b_plus || parsed.scale.min >= 500) {
+        score -= 15;
+        evidence.push(`-15：大厂/已上市或中大规模稳健企业加分（${parsed.financing || job.scale || "规范企业"}）`);
+      } else if (parsed.scale.max > 0 && parsed.scale.max <= 20 && !parsed.is_b_plus && !parsed.is_ipo && !parsed.is_outsourcing) {
+        score += 15;
+        evidence.push("+15：小微无融资团队（≤20人），建议面试核实稳定性");
+      }
+    } else {
+      const attrs = [];
+      if (parsed.is_ipo) attrs.push(`已上市(${parsed.financing})`);
+      else if (parsed.is_b_plus) attrs.push(parsed.financing);
+      if (parsed.scale.min >= 500) attrs.push(`${job.scale}中大厂`);
+      if (parsed.is_soe_or_finance) attrs.push("国企/金融属性");
+      if (attrs.length > 0) {
+        evidence.push(`ℹ️ 企业属性：${attrs.join(" / ")}（平衡模式不计风控）`);
+      }
+    }
+
+    if (intel?.hit_background_check) {
+      evidence.push("ℹ️ 背调提醒：舆情提及第三方背调或查个税（当前模式仅提示不扣分）");
+    }
   }
 
   const risk_score = Math.max(0, Math.min(100, score));
   let zone = "GREEN";
-  let recommended_track = "常规直投";
+  let recommended_track = mode === "strict_bgcheck"
+    ? "常规直投"
+    : mode === "big_tech"
+      ? "大厂稳健_优先投递"
+      : "企业稳健_常规直投";
   if (risk_score >= 60) {
     zone = "RED";
-    recommended_track = "高背调或外包_谨慎核对";
+    recommended_track = mode === "strict_bgcheck" ? "高背调或外包_谨慎核对" : "风险预警_谨慎核实";
   } else if (risk_score >= 30) {
     zone = "YELLOW";
-    recommended_track = "建议探底确认";
+    recommended_track = mode === "strict_bgcheck" ? "建议探底确认" : "建议了解核实";
   }
 
   if (intel?.registered_name && intel.registered_name !== job.company_name) {
     evidence.push(`🏢 工商全称核验：${intel.registered_name}`);
   }
-  if (parsed.hype_cake_risk) {
+  if (parsed.hype_cake_risk && mode === "strict_bgcheck") {
     evidence.push(`🍰 画饼/草台班子预警：JD含空洞画饼营销特征（${[...parsed.fluff_hits, "三不限/多叹号"].slice(0, 3).join("、")}），建议查验参保人数与实缴资本`);
   }
   if (intel?.credit?.established_year || intel?.credit?.paid_capital || intel?.credit?.insured_count != null || intel?.credit?.warnings?.length) {
@@ -278,7 +328,7 @@ export function evaluateJobRisk(job, intel = null, { blacklisted = null } = {}) 
     ].filter(Boolean);
     if (parts.length) evidence.push(`🏛️ 企业资质：${parts.join(" · ")}`);
   }
-  if (intel?.reputation?.negative_tags?.length) {
+  if (intel?.reputation?.negative_tags?.length && mode === "strict_bgcheck") {
     evidence.push(`⚠️ 职场风评预警：命中 ${intel.reputation.negative_tags.join("、")}`);
   }
   if (intel?.summary) {

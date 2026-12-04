@@ -1,14 +1,4 @@
-const DEFAULT_ROLES = [
-  "AI应用测试",
-  "AI测试",
-  "软件测试",
-  "测试工程师",
-  "AI评测",
-  "大模型测试工程师",
-  "模型评测工程师",
-  "AI训练师",
-  "提示词工程师",
-];
+const DEFAULT_ROLES = [];
 
 const state = {
   data: null,
@@ -26,6 +16,7 @@ const state = {
   watchlist: [...DEFAULT_ROLES],
   selectedWatchlist: new Set(DEFAULT_ROLES),
   editingResumeCtx: null,
+  deliveryPlatform: "ALL",
   deliveryFilter: "ALL",
   deliveryMaterial: "ALL",
   deliveryProfile: null,
@@ -90,11 +81,20 @@ const els = {
   btnCalcCommute: document.getElementById("btn-calc-commute"),
   cntAll: document.getElementById("cnt-all"),
   cntFavorites: document.getElementById("cnt-favorites"),
-  cntVoiceAi: document.getElementById("cnt-voice-ai"),
+  smartViewTabs: document.getElementById("smart-view-tabs"),
+  btnFilterSalaryIdeal: document.getElementById("btn-filter-salary-ideal"),
+  lblSalaryIdeal: document.getElementById("lbl-salary-ideal"),
   cntSalaryIdeal: document.getElementById("cnt-salary-ideal"),
   cntContacted: document.getElementById("cnt-contacted"),
   cntFiltered: document.getElementById("cnt-filtered"),
   cntDeliveryLogs: document.getElementById("cnt-delivery-logs"),
+  btnOpenPreflight: document.getElementById("btn-open-preflight"),
+  btnOpenOnboarding: document.getElementById("btn-open-onboarding"),
+  preflightModal: document.getElementById("preflight-modal"),
+  preflightCards: document.getElementById("preflight-cards"),
+  btnRerunPreflight: document.getElementById("btn-rerun-preflight"),
+  btnPreflightToOnboarding: document.getElementById("btn-preflight-to-onboarding"),
+  onboardingModal: document.getElementById("onboarding-modal"),
   btnPurgeFiltered: document.getElementById("btn-purge-filtered"),
   jobSearchInput: document.getElementById("job-search-input"),
   jobCityFilter: document.getElementById("job-city-filter"),
@@ -105,6 +105,7 @@ const els = {
   liveLogLatest: document.getElementById("live-log-latest"),
   resumesContainer: document.getElementById("resumes-container"),
   funnelCards: document.getElementById("funnel-cards"),
+  platformFunnelStrip: document.getElementById("platform-funnel-strip"),
   patrolKpiStrip: document.getElementById("patrol-kpi-strip"),
   patrolRunsTableBody: document.querySelector("#patrol-runs-table tbody"),
   dailyBreakdownTableBody: document.querySelector("#daily-breakdown-table tbody"),
@@ -115,14 +116,17 @@ const els = {
   blacklistInput: document.getElementById("blacklist-input"),
   blacklistItems: document.getElementById("blacklist-items"),
   deliveryLogsList: document.getElementById("delivery-logs-list"),
+  platformHealthStrip: document.getElementById("platform-health-strip"),
   deliveryKpiStrip: document.getElementById("delivery-kpi-strip"),
   deliveriesList: document.getElementById("deliveries-list"),
   deliveryMaterialFilter: document.getElementById("delivery-material-filter"),
   deliveryProfileFilter: document.getElementById("delivery-profile-filter"),
   deliverySearchInput: document.getElementById("delivery-search-input"),
+  btnSyncAllPlatforms: document.getElementById("btn-sync-all-platforms"),
   btnSyncBossChats: document.getElementById("btn-sync-boss-chats"),
   followupModal: document.getElementById("followup-modal"),
   followupModalSub: document.getElementById("followup-modal-sub"),
+  followupOpenExtLink: document.getElementById("followup-open-ext-link"),
   followupSyncBtn: document.getElementById("followup-sync-btn"),
   followupImgUnlockPill: document.getElementById("followup-img-unlock-pill"),
   followupChatThread: document.getElementById("followup-chat-thread"),
@@ -133,6 +137,7 @@ const els = {
   followupTemplatesList: document.getElementById("followup-templates-list"),
   followupReplyLen: document.getElementById("followup-reply-len"),
   followupReplyTextarea: document.getElementById("followup-reply-textarea"),
+  followupSendImgWrap: document.getElementById("followup-send-img-wrap"),
   followupSendImgChk: document.getElementById("followup-send-img-chk"),
   followupPreviewImgBtn: document.getElementById("followup-preview-img-btn"),
   followupCopyBtn: document.getElementById("followup-copy-btn"),
@@ -161,6 +166,7 @@ const els = {
 
 const STATUS_LABELS = {
   NEW: "待沟通",
+  DRAFT: "草稿待发",
   SKIP: "已拦截",
   PREPARED: "已打开聊天",
   DELIVERED: "已打招呼",
@@ -168,6 +174,28 @@ const STATUS_LABELS = {
   INTERVIEW: "已约面试",
   REJECTED: "不合适/结束",
 };
+
+const PLATFORM_META = {
+  boss: { label: "Boss直聘", short: "Boss", cls: "plat-boss" },
+  zhaopin: { label: "智联招聘", short: "智联", cls: "plat-zhaopin" },
+  job51: { label: "前程无忧 51job", short: "51job", cls: "plat-job51" },
+  nowcoder: { label: "牛客网", short: "牛客", cls: "plat-nowcoder" },
+  email163: { label: "163邮箱 / ATS", short: "163邮箱", cls: "plat-email163" },
+};
+
+function platformShortLabel(platform = "boss") {
+  return PLATFORM_META[platform || "boss"]?.short || platform || "Boss";
+}
+
+function platformFullLabel(platform = "boss") {
+  return PLATFORM_META[platform || "boss"]?.label || platform || "Boss直聘";
+}
+
+function platformBadgeHtml(platform = "boss") {
+  const key = PLATFORM_META[platform] ? platform : "boss";
+  const m = PLATFORM_META[key];
+  return `<span class="plat-badge ${m.cls}">${esc(m.short)}</span>`;
+}
 
 const CONTACTED_STATUSES = new Set(["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW"]);
 
@@ -194,7 +222,18 @@ function fmtTime(iso) {
   }
 }
 
+const isTauriRuntime = () => Boolean(window.__TAURI__?.core?.invoke);
+
 async function api(url, options = {}) {
+  const invoke = window.__TAURI__?.core?.invoke;
+  if (invoke) {
+    const method = String(options.method || "GET").toUpperCase();
+    const body = options.body !== undefined && options.body !== null ? String(options.body) : "";
+    const res = await invoke("api_dispatch", { method, path: url, body });
+    const data = res?.data ?? {};
+    if (!res?.ok) throw new Error(data.error || `请求失败 (${res?.status ?? 500})`);
+    return data;
+  }
   const res = await fetch(url, {
     headers: { "Content-Type": "application/json" },
     ...options,
@@ -222,14 +261,48 @@ function showVerifyBanner(payload) {
   els.verifyBanner.hidden = false;
 }
 
+let _resumeImgCache = { updatedAt: "", dataUrl: "" };
+
+async function loadResumeImageSrc(meta) {
+  if (!meta?.exists) return "";
+  if (!isTauriRuntime()) return meta.url || "/api/resume-image";
+  const stamp = `${meta.updated_at || ""}:${meta.bytes || 0}`;
+  if (_resumeImgCache.updatedAt === stamp && _resumeImgCache.dataUrl) {
+    return _resumeImgCache.dataUrl;
+  }
+  const res = await api("/api/resume-image-data");
+  if (res?.dataUrl) {
+    _resumeImgCache = { updatedAt: stamp, dataUrl: res.dataUrl };
+    return res.dataUrl;
+  }
+  return "";
+}
+
+function dataUrlToBlob(dataUrl) {
+  const commaIdx = dataUrl.indexOf(",");
+  const header = commaIdx >= 0 ? dataUrl.slice(0, commaIdx) : "";
+  const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+  const mimeMatch = header.match(/data:([^;]+);/i);
+  const mime = mimeMatch ? mimeMatch[1] : "image/png";
+  const binStr = atob(b64);
+  const bytes = new Uint8Array(binStr.length);
+  for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
 async function copyResumeImageToClipboard() {
   const meta = state.data?.resume_image;
   if (!meta?.exists) {
     throw new Error("当前还没有生成图片简历，请先在「我的简历」右侧上传 PDF 或生成图片简历");
   }
-  const resp = await fetch(meta.url);
-  if (!resp.ok) throw new Error("读取图片简历失败");
-  const blob = await resp.blob();
+  const srcUrl = await loadResumeImageSrc(meta);
+  if (!srcUrl) throw new Error("读取图片简历失败");
+  const blob = srcUrl.startsWith("data:")
+    ? dataUrlToBlob(srcUrl)
+    : await fetch(srcUrl).then((r) => {
+        if (!r.ok) throw new Error("读取图片简历失败");
+        return r.blob();
+      });
   let pngBlob = blob;
   if (blob.type !== "image/png") {
     const bmp = await createImageBitmap(blob);
@@ -320,19 +393,24 @@ els.btnToggleWatchlist.addEventListener("click", () => {
   els.watchlistDrawer.hidden = !els.watchlistDrawer.hidden;
 });
 
-document.querySelectorAll(".seg-btn[data-filter]").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    document.querySelectorAll(".seg-btn[data-filter]").forEach((b) => b.classList.remove("active"));
-    btn.classList.add("active");
-    state.activeFilter = btn.dataset.filter;
-    els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || Number(els.cntFiltered.textContent || 0) === 0;
-    const retryBtn = document.getElementById("btn-retry-failed");
-    if (retryBtn) retryBtn.hidden = state.activeFilter !== "DELIVERY_LOGS" || getRetryableFailedJobIds().length === 0;
-    renderCityFilterOptions();
-    renderJobList();
-    renderInspector(false);
+function bindFilterSegButtons() {
+  document.querySelectorAll(".seg-btn[data-filter]").forEach((btn) => {
+    if (btn.dataset.boundSeg === "1") return;
+    btn.dataset.boundSeg = "1";
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".seg-btn[data-filter]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.activeFilter = btn.dataset.filter;
+      els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || Number(els.cntFiltered.textContent || 0) === 0;
+      const retryBtn = document.getElementById("btn-retry-failed");
+      if (retryBtn) retryBtn.hidden = state.activeFilter !== "DELIVERY_LOGS" || getRetryableFailedJobIds().length === 0;
+      renderCityFilterOptions();
+      renderJobList();
+      renderInspector(false);
+    });
   });
-});
+}
+bindFilterSegButtons();
 
 els.jobSearchInput.addEventListener("input", () => {
   state.searchText = els.jobSearchInput.value.trim().toLowerCase();
@@ -360,12 +438,15 @@ els.jobSortSelect.addEventListener("change", () => {
 function syncWatchlistFromSettings(settings = {}) {
   try {
     const arr = JSON.parse(settings.watchlist_keywords || "[]");
-    if (Array.isArray(arr) && arr.length > 0) {
+    if (Array.isArray(arr)) {
       const cleaned = [...new Set(arr.map((s) => String(s).trim()).filter(Boolean))];
       state.watchlist = cleaned;
       state.selectedWatchlist = new Set(cleaned);
     }
-  } catch {}
+  } catch {
+    state.watchlist = [];
+    state.selectedWatchlist = new Set();
+  }
 }
 
 async function refreshState() {
@@ -484,6 +565,37 @@ function renderCityFilterOptions() {
     + orderedCities.map(([c, cnt]) => `<option value="${esc(c)}" ${prevCity === c ? "selected" : ""}>${esc(c)} (${cnt})</option>`).join("");
 }
 
+function renderCitySelectControl() {
+  if (!els.scrapeCity || !state.data) return;
+  const opts = state.data.city_options || [{ code: "100010000", name: "全国" }];
+  const curVal = els.scrapeCity.dataset.initialized === "1"
+    ? els.scrapeCity.value
+    : (state.data.settings?.search_city || "100010000");
+  els.scrapeCity.innerHTML = opts
+    .map((c) => `<option value="${esc(c.code)}" ${c.code === curVal ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+  els.scrapeCity.dataset.initialized = "1";
+}
+
+function renderSmartViewTabs(eligible = []) {
+  if (!els.smartViewTabs || !state.data) return;
+  const tags = Array.isArray(state.data.smart_tags) ? state.data.smart_tags : [];
+  if (state.activeFilter.startsWith("SMART:")) {
+    const tid = state.activeFilter.slice("SMART:".length);
+    if (!tags.some((t) => t.id === tid)) {
+      state.activeFilter = "ALL";
+      document.querySelector('.seg-btn[data-filter="ALL"]')?.classList.add("active");
+    }
+  }
+  els.smartViewTabs.innerHTML = tags.map((t) => {
+    const filterKey = `SMART:${t.id}`;
+    const cnt = eligible.filter((j) => Array.isArray(j.smart_tag_ids) && j.smart_tag_ids.includes(t.id)).length;
+    const isAct = state.activeFilter === filterKey;
+    return `<button type="button" class="seg-btn ${isAct ? "active" : ""}" data-filter="${esc(filterKey)}">${esc(t.label)} <span>${cnt}</span></button>`;
+  }).join("");
+  bindFilterSegButtons();
+}
+
 function renderSidebarSummary() {
   const { jobs, tracks, settings, logs = [] } = state.data;
   const eligible = jobs.filter((j) => (j.filter_status || "PASS") === "PASS");
@@ -494,16 +606,38 @@ function renderSidebarSummary() {
   if (els.navDeliveriesCount) {
     const deliveredJobsCount = Math.max(
       contacted.length,
-      new Set(logs.filter((l) => l.status === "DELIVERED").map((l) => l.job_id)).size
+      new Set(logs.filter((l) => l.status === "DELIVERED" || l.status === "DRAFT").map((l) => l.job_id)).size
     );
     els.navDeliveriesCount.textContent = deliveredJobsCount;
   }
   els.cntAll.textContent = eligible.length;
   if (els.cntFavorites) els.cntFavorites.textContent = jobs.filter((j) => j.is_favorite && j.filter_status !== "CHAT_ONLY").length;
-  if (els.cntVoiceAi) els.cntVoiceAi.textContent = eligible.filter((j) => isVoiceOutboundJob(j)).length;
+  renderSmartViewTabs(eligible);
+  renderCitySelectControl();
+
+  const salMin = Number(settings?.target_salary_min_k || 0);
+  const salMax = Number(settings?.target_salary_max_k || 0);
+  if (els.btnFilterSalaryIdeal) {
+    const hasIdealBand = salMin > 0 && salMax >= salMin;
+    els.btnFilterSalaryIdeal.hidden = !hasIdealBand;
+    if (hasIdealBand && els.lblSalaryIdeal) {
+      els.lblSalaryIdeal.textContent = `${salMin}-${salMax}K优先`;
+    } else if (!hasIdealBand && state.activeFilter === "SALARY_IDEAL") {
+      state.activeFilter = "ALL";
+      document.querySelector('.seg-btn[data-filter="ALL"]')?.classList.add("active");
+    }
+  }
   els.cntSalaryIdeal.textContent = eligible.filter((j) => j.match?.salary_fit?.highlighted).length;
   els.cntContacted.textContent = contacted.length;
   els.cntFiltered.textContent = filtered.length;
+  if (els.jobCommuteFilter) {
+    const hasCommute = Boolean(String(settings?.home_address || "").trim()) || jobs.some((j) => j.commute?.status === "DONE");
+    els.jobCommuteFilter.hidden = !hasCommute;
+    if (!hasCommute) state.commuteMaxMin = "all";
+  }
+  if (els.scrapeQuery && !els.scrapeQuery.value.trim() && state.watchlist.length > 0) {
+    els.scrapeQuery.placeholder = `输入岗位词快采（默认：${state.watchlist[0]}）`;
+  }
   renderCityFilterOptions();
   if (els.cntDeliveryLogs) els.cntDeliveryLogs.textContent = getDeliveryAttemptLogs().length;
   const retryFailedIds = getRetryableFailedJobIds();
@@ -656,7 +790,10 @@ function getJobsInActiveTab() {
       return CONTACTED_STATUSES.has(j.status);
     }
     if ((j.filter_status || "PASS") !== "PASS") return false;
-    if (state.activeFilter === "VOICE_AI") return isVoiceOutboundJob(j);
+    if (state.activeFilter.startsWith("SMART:")) {
+      const tagId = state.activeFilter.slice("SMART:".length);
+      return Array.isArray(j.smart_tag_ids) && j.smart_tag_ids.includes(tagId);
+    }
     if (state.activeFilter === "SALARY_IDEAL") return Boolean(j.match?.salary_fit?.highlighted);
     return true;
   });
@@ -845,12 +982,24 @@ function renderJobList() {
       const cityPrefix = String(j.city || "").replace(/市$/, "").trim();
       const areaOnly = j.area_district || (j.work_address ? j.work_address.slice(0, 14) : "");
       const locSub = cityPrefix && areaOnly && !areaOnly.startsWith(cityPrefix) ? `${cityPrefix}·${areaOnly}` : (areaOnly || cityPrefix);
-      const voiceBadge = isVoiceOutboundJob(j) ? `<span class="meta-pill" style="background:rgba(15,118,110,0.12);color:var(--accent-teal);">🎙️ 语音/外呼</span>` : "";
+      const smartTagMap = new Map((state.data?.smart_tags || []).map((t) => [t.id, t.label]));
+      const smartBadges = (j.smart_tag_ids || [])
+        .map((id) => smartTagMap.get(id))
+        .filter(Boolean)
+        .slice(0, 2)
+        .map((lbl) => `<span class="meta-pill" style="background:rgba(15,118,110,0.12);color:var(--accent-teal);">${esc(lbl)}</span>`)
+        .join("");
+      const platTag = (j.platform && j.platform !== "boss") ? platformBadgeHtml(j.platform) : "";
+      const crossHits = (j.company_history || []).filter((h) => h.status !== "DRAFT" && (h.platform || "boss") !== (j.platform || "boss"));
+      const crossPill = crossHits.length > 0
+        ? `<span class="meta-pill" style="background:var(--yellow-bg);color:var(--yellow-fg);">已投${esc([...new Set(crossHits.map((h) => platformShortLabel(h.platform)))].join("/"))}</span>`
+        : "";
       const rowBtn = `
         <div class="job-row ${salaryIdeal ? "job-row-salary-ideal" : ""}" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
           <div class="job-row-top">
             <div class="job-row-title-wrap">
               <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}">${isFav ? "★" : "☆"}</button>
+              ${platTag}
               <span class="job-row-title">${esc(j.job_title)}</span>
             </div>
             <span class="job-row-salary ${salaryIdeal ? "is-ideal" : ""}">${esc(j.salary_range || "面议")}</span>
@@ -858,7 +1007,8 @@ function renderJobList() {
           <div class="job-row-sub">${esc(j.company_name)}${locSub ? ` · ${esc(locSub)}` : ""} · ${esc(j.experience_req || "经验不限")} · ${esc(j.recruiter_active || j.recruiter_title || "HR")}</div>
           <div class="job-row-meta">
             ${j.filter_status === "FILTERED" ? `<span class="meta-pill">${esc(j.filter_reason || "已过滤")}</span>` : adviceTagHtml(adv, j.match_score || 0)}
-            ${voiceBadge}
+            ${smartBadges}
+            ${crossPill}
             ${commuteTagHtml(j)}
             ${zoneTagHtml(j.zone, j.risk_score)}
             <span style="margin-left:auto;">${deliveryBadgeHtml(j)}</span>
@@ -979,12 +1129,18 @@ async function renderInspector(fetchFresh = false) {
   const rep = intel.reputation || {};
   const commute = job.commute || {};
   const lookupEntity = regName || job.company_name;
-  const sameAccountHistory = (job.company_history || []).find((h) => !h.profile_id || h.profile_id === preferredProfile);
+  const currentPlat = job.platform || "boss";
+  const allHist = job.company_history || [];
+  const activeHist = allHist.filter((h) => h.status !== "DRAFT");
+  const draftHist = allHist.filter((h) => h.status === "DRAFT");
+  const sameAccountHistory = activeHist.find((h) => (h.platform || "boss") === currentPlat && (!h.profile_id || h.profile_id === preferredProfile));
+  const crossPlatformHistory = activeHist.filter((h) => (h.platform || "boss") !== currentPlat);
 
   const defaultAutoSend = settings.deliver_auto_send !== "false";
   const defaultSendImg = settings.deliver_send_image !== "false" && resumeImg.exists;
   const imgDeliveryState = job.tailored_resume?.image_delivery || "NONE";
   const alreadyContacted = CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory);
+  const crossPlatNames = [...new Set(crossPlatformHistory.map((h) => platformFullLabel(h.platform || "boss")))];
 
   els.jobInspectorPane.innerHTML = `
     <div class="inspector-head">
@@ -1010,6 +1166,8 @@ async function renderInspector(fetchFresh = false) {
     ${job.filter_status === "FILTERED" ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>已过滤原因：</strong>${esc(job.filter_reason || "非目标岗位")}</span></div>` : ""}
     ${job.blacklisted ? `<div class="conflict-alert">黑名单公司拦截：${esc(job.blacklisted.company_name)}（${esc(job.blacklisted.reason)}）</div>` : ""}
     ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>🛡️ 防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认，若仅需发送图片简历请点「🖼️ 补发图片简历」。</span></div>` : ""}
+    ${crossPlatformHistory.length > 0 ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>🌐 跨平台防重复提示：</strong>该公司此前已在 <strong>${esc(crossPlatNames.join("、"))}</strong> 投递过（最近：${esc((crossPlatformHistory[0]?.created_at || "").slice(0, 10))}）；点击打招呼将先弹窗拦截确认，确认后方可跨平台强投。</span></div>` : ""}
+    ${draftHist.length > 0 && !alreadyContacted && crossPlatformHistory.length === 0 ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>✉️ 邮件草稿提示：</strong>163 邮箱中存有该公司的冷邮件草稿（尚未发送，不拦截 Boss 投递）。</span></div>` : ""}
 
     <div class="inspector-tabs" role="tablist" aria-label="岗位详情切换">
       <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">一键打招呼与岗位详情</button>
@@ -1271,7 +1429,8 @@ async function renderInspector(fetchFresh = false) {
   document.getElementById("insp-copy-img-btn")?.addEventListener("click", async () => {
     try {
       await copyResumeImageToClipboard();
-      els.liveLogLatest.textContent = "✅ 已将高清图片简历复制进剪贴板，在聊天框按 Ctrl+V 即可直接粘贴发送！";
+      const pasteShortcut = /mac/i.test(navigator.platform) ? "Cmd+V" : "Ctrl+V";
+      els.liveLogLatest.textContent = `✅ 已将高清图片简历复制进剪贴板，在聊天框按 ${pasteShortcut} 即可直接粘贴发送！`;
     } catch (err) {
       alert(err.message);
     }
@@ -1375,8 +1534,12 @@ async function renderInspector(fetchFresh = false) {
 
   const executeDelivery = async ({ onlySendImage = false } = {}) => {
     const profileId = document.getElementById("insp-profile-select").value;
-    const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || (job.company_history || []).some((h) => !h.profile_id || h.profile_id === profileId));
+    const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
+    const crossRepeat = !onlySendImage && !sameRepeat && crossPlatformHistory.length > 0;
     if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？\n\n（如果只是补发简历图片，请点取消并直接点击左侧「🖼️ 补发图片简历」）`)) {
+      return;
+    }
+    if (crossRepeat && !confirm(`跨平台防重复提醒：该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要在 Boss 跨平台补投吗？`)) {
       return;
     }
     const autoSend = onlySendImage ? true : autoSendChk.checked;
@@ -1393,7 +1556,7 @@ async function renderInspector(fetchFresh = false) {
           autoSend,
           sendImageResume,
           onlySendImage,
-          forceRepeat: Boolean(sameRepeat),
+          forceRepeat: Boolean(sameRepeat || crossRepeat),
         }),
       });
       if (res.status === "VERIFICATION_REQUIRED") {
@@ -1596,7 +1759,7 @@ function renderResumes() {
         ${resumeImg.exists
           ? `
             <div class="boss-img-preview-box" id="sider-img-zoom" title="点击放大查看高清图片简历">
-              <img src="${esc(resumeImg.url)}" alt="当前图片简历预览">
+              <img id="sider-img-thumb" src="" alt="当前图片简历预览">
               <span class="boss-img-preview-hint">点击放大 (${esc(kbTxt)})</span>
             </div>
           `
@@ -1644,8 +1807,17 @@ function renderResumes() {
   document.getElementById("btn-rescore-from-resume").addEventListener("click", reEvaluateAll);
 
   // Image zoom & upload & copy
-  document.getElementById("sider-img-zoom")?.addEventListener("click", () => {
-    els.imagePreviewFull.src = resumeImg.url;
+  if (resumeImg.exists) {
+    const thumbEl = document.getElementById("sider-img-thumb");
+    loadResumeImageSrc(resumeImg).then((src) => {
+      if (thumbEl && src) thumbEl.src = src;
+    }).catch(() => {});
+  }
+
+  document.getElementById("sider-img-zoom")?.addEventListener("click", async () => {
+    const src = await loadResumeImageSrc(resumeImg).catch(() => "");
+    if (!src) return;
+    els.imagePreviewFull.src = src;
     els.imagePreviewModal.showModal();
   });
 
@@ -1871,11 +2043,31 @@ function renderFunnel() {
       <div class="muted">良好可聊：${esc(f.revise_first ?? 0)} 条</div>
     </div>
     <div class="funnel-card">
-      <strong>沟通跟进</strong>
-      <div class="muted">已打招呼 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%)</div>
-      <div class="muted">约面 ${esc(f.interviews ?? 0)} (${ivRate}%)</div>
+      <strong>全平台投递转化</strong>
+      <div class="muted">已投 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%)${f.drafts ? ` · 草稿 ${esc(f.drafts)}` : ""}</div>
+      <div class="muted">约面/笔试 ${esc(f.interviews ?? 0)} (${ivRate}%)</div>
     </div>
   `;
+
+  if (els.platformFunnelStrip) {
+    const byPlat = Array.isArray(f.by_platform) ? f.by_platform : [];
+    if (byPlat.length === 0) {
+      els.platformFunnelStrip.innerHTML = "";
+    } else {
+      els.platformFunnelStrip.innerHTML = byPlat
+        .map((p) => `
+          <div class="funnel-card plat-funnel-card">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+              ${platformBadgeHtml(p.platform)}
+              <span class="muted" style="font-size:11.5px;">回复率 ${esc(p.reply_rate ?? 0)}%</span>
+            </div>
+            <div style="font-size:13px;font-weight:600;margin-top:4px;">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
+            <div class="muted" style="font-size:11.5px;">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
+          </div>
+        `)
+        .join("");
+    }
+  }
 
   renderScrapeTelemetry();
 }
@@ -2053,36 +2245,96 @@ function renderSettings() {
   });
 
   const form = els.settingsForm;
+  const presets = state.data?.profile_presets || [];
+  const riskModes = state.data?.risk_modes || [];
+  const expModes = state.data?.exp_modes || [];
+  const llmPresets = state.data?.llm_presets || [];
+
+  if (form.job_profile_preset && presets.length) {
+    form.job_profile_preset.innerHTML = presets
+      .map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`)
+      .join("");
+  }
+  if (form.company_risk_mode && riskModes.length) {
+    form.company_risk_mode.innerHTML = riskModes
+      .map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`)
+      .join("");
+  }
+  if (form.filter_exp_mode && expModes.length) {
+    form.filter_exp_mode.innerHTML = expModes
+      .map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`)
+      .join("");
+  }
+  const llmPresetSel = document.getElementById("llm-provider-preset");
+  if (llmPresetSel && llmPresets.length) {
+    llmPresetSel.innerHTML = `<option value="">快速切换模型预设...</option>`
+      + llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
+    if (llmPresetSel.dataset.bound !== "1") {
+      llmPresetSel.dataset.bound = "1";
+      llmPresetSel.addEventListener("change", () => {
+        const picked = (state.data?.llm_presets || []).find((x) => x.key === llmPresetSel.value);
+        if (!picked) return;
+        if (picked.base_url) {
+          form.llm_base_url.value = picked.base_url;
+          form.llm_base_url.dataset.dirty = "1";
+        }
+        if (picked.model) {
+          form.llm_model.value = picked.model;
+          form.llm_model.dataset.dirty = "1";
+        }
+      });
+    }
+  }
+
+  if (form.job_profile_preset) form.job_profile_preset.value = settings.job_profile_preset || "general";
+  if (form.company_risk_mode) form.company_risk_mode.value = settings.company_risk_mode || "balanced";
   form.watchlist_text.value = state.watchlist.join("、");
+  if (form.expected_cities_text) {
+    try {
+      const cArr = JSON.parse(settings.expected_cities || "[]");
+      form.expected_cities_text.value = Array.isArray(cArr) ? cArr.join("、") : "";
+    } catch {
+      form.expected_cities_text.value = String(settings.expected_cities || "");
+    }
+  }
   form.home_address.value = settings.home_address || "";
-  form.home_city.value = settings.home_city || "广州";
+  form.home_city.value = settings.home_city || "";
+  if (form.custom_include_keywords) form.custom_include_keywords.value = settings.custom_include_keywords || "";
+  if (form.custom_exclude_keywords) form.custom_exclude_keywords.value = settings.custom_exclude_keywords || "";
+  if (form.custom_smart_tags_text) {
+    const tags = Array.isArray(state.data?.smart_tags) ? state.data.smart_tags : [];
+    form.custom_smart_tags_text.value = tags.map((t) => `${t.label}: ${(t.keywords || []).join(", ")}`).join("\n");
+  }
   if (form.deliver_auto_send) form.deliver_auto_send.value = settings.deliver_auto_send ?? "true";
   if (form.deliver_send_image) form.deliver_send_image.value = settings.deliver_send_image ?? "true";
   if (form.scrape_max_jobs) form.scrape_max_jobs.value = settings.scrape_max_jobs || "10";
   form.daily_check_enabled.value = settings.daily_check_enabled || "true";
   form.daily_check_time.value = settings.daily_check_time || "09:30";
   form.scan_mode.value = "single";
-  form.filter_exp_mode.value = settings.filter_exp_mode || "prefer_1_3_allow_3_5";
+  form.filter_exp_mode.value = settings.filter_exp_mode || "all";
   form.filter_exclude_intern.value = settings.filter_exclude_intern || "true";
-  form.filter_exclude_non_qa.value = settings.filter_exclude_non_qa || "true";
-  if (form.filter_min_salary_k) form.filter_min_salary_k.value = settings.filter_min_salary_k ?? "7";
-  if (form.target_salary_min_k) form.target_salary_min_k.value = settings.target_salary_min_k ?? "9";
-  if (form.target_salary_max_k) form.target_salary_max_k.value = settings.target_salary_max_k ?? "12";
-  if (form.filter_exclude_remote) form.filter_exclude_remote.value = settings.filter_exclude_remote || "true";
+  if (form.filter_exclude_off_domain) {
+    form.filter_exclude_off_domain.value = settings.filter_exclude_off_domain ?? (settings.filter_exclude_non_qa === "false" ? "false" : "true");
+  }
+  if (form.filter_min_salary_k) form.filter_min_salary_k.value = settings.filter_min_salary_k ?? "0";
+  if (form.target_salary_min_k) form.target_salary_min_k.value = settings.target_salary_min_k ?? "0";
+  if (form.target_salary_max_k) form.target_salary_max_k.value = settings.target_salary_max_k ?? "0";
+  if (form.filter_exclude_remote) form.filter_exclude_remote.value = settings.filter_exclude_remote || "false";
   if (form.boss_native_filter) form.boss_native_filter.value = settings.boss_native_filter || "true";
   if (form.boss_salary_filter) form.boss_salary_filter.value = settings.boss_salary_filter || "";
   form.delay_min_ms.value = settings.delay_min_ms || "4500";
   form.delay_max_ms.value = settings.delay_max_ms || "8500";
   form.auto_web_search.value = settings.auto_web_search || "true";
   form.auto_check_update.value = settings.auto_check_update || "true";
+  if (form.ego_browser_path) form.ego_browser_path.value = settings.ego_browser_path || "";
   form.github_repo.value = settings.github_repo || "ShawnLi-code/boss-ai-router";
   const setFieldIfClean = (el, val) => {
     if (!el) return;
     if (document.activeElement === el || el.dataset.dirty === "1") return;
     el.value = val;
   };
-  setFieldIfClean(form.llm_base_url, settings.llm_base_url || "https://api.commandcode.ai/provider/v1");
-  setFieldIfClean(form.llm_model, settings.llm_model || "deepseek/deepseek-v4.1-flash-fast");
+  setFieldIfClean(form.llm_base_url, settings.llm_base_url || "https://api.deepseek.com/v1");
+  setFieldIfClean(form.llm_model, settings.llm_model || "deepseek-chat");
   setFieldIfClean(form.llm_api_key, settings.llm_api_key || "");
   setFieldIfClean(form.followup_reply_prompt, settings.followup_reply_prompt || state.data?.defaultFollowupPrompt || "");
   const badge = document.getElementById("llm-config-badge");
@@ -2098,32 +2350,64 @@ const BOSS_STAGE_LABELS = {
   NEW_GREET: "新招呼",
   CHATTING: "仅沟通",
   EXCHANGED: "有交换",
-  INTERVIEW: "有面试",
-  NOT_INTERESTED: "不感兴趣",
+  INTERVIEW: "面试/通知",
+  DRAFT: "草稿待发",
+  NOT_INTERESTED: "不合适",
 };
 
 function buildConversationLedger() {
-  const logs = (state.data?.logs || []).filter((l) => l.status === "DELIVERED");
-  const jobsMap = new Map((state.data?.jobs || []).map((j) => [j.id, j]));
+  const logs = (state.data?.logs || []).filter((l) => l.status === "DELIVERED" || l.status === "DRAFT");
+  const jobsList = state.data?.jobs || [];
+  const jobsMap = new Map(jobsList.map((j) => [j.id, j]));
   const groups = new Map();
 
   for (const l of logs) {
-    const key = l.job_id ? `job:${l.job_id}` : `comp:${l.normalized_company || l.company_name}`;
+    const key = l.job_id ? `job:${l.job_id}` : `comp:${l.platform || "boss"}:${l.normalized_company || l.company_name}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(l);
+  }
+
+  // 兜底纳入仅有 jobs 记录但尚无 log 的多平台已投/草稿岗位
+  for (const j of jobsList) {
+    const plat = j.platform || "boss";
+    if (plat === "boss") continue;
+    if (!["DRAFT", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)) continue;
+    const key = `job:${j.id}`;
+    if (!groups.has(key)) {
+      groups.set(key, [{
+        job_id: j.id,
+        company_name: j.company_name,
+        normalized_company: j.normalized_company || j.company_name,
+        job_title: j.job_title,
+        salary_range: j.salary_range || "",
+        platform: plat,
+        platform_stage: j.platform_stage || "",
+        job_url: j.job_url || "",
+        profile_id: j.assigned_profile_id || j.source_profile_id || getPrimaryProfileId(),
+        action: j.status === "DRAFT" ? "EMAIL_DRAFT_IMPORT" : "PLATFORM_IMPORT",
+        greeting_text: j.custom_greeting || "",
+        text_sent: j.status !== "DRAFT",
+        image_sent: false,
+        status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
+        detail: j.notes || "",
+        created_at: j.updated_at || j.created_at,
+      }]);
+    }
   }
 
   const items = [];
   for (const [, rows] of groups) {
     const latest = rows[0];
     const job = latest.job_id ? jobsMap.get(latest.job_id) : null;
+    const platform = latest.platform || job?.platform || "boss";
+    const isDraft = job?.status === "DRAFT" || (!job && latest.status === "DRAFT");
     const msgs = Array.isArray(job?.chat_messages) ? job.chat_messages.filter((m) => m && m.text) : [];
     const hasMeInThread = msgs.some((m) => m.sender === "ME");
     const hasHrInThread = msgs.some((m) => m.sender === "HR");
-    const sentByMeViaApp = rows.some((r) => ["AUTO_SEND", "PREFILL_HANDOFF", "FOLLOWUP_REPLY", "BOSS_ALREADY_CONTACTED", "MANUAL_SYNC"].includes(r.action));
-    const sentByMe = hasMeInThread || sentByMeViaApp || (!hasHrInThread && rows.some((r) => r.text_sent));
-    const hasHrMsg = hasHrInThread || rows.some((r) => String(r.detail || "").includes("HR已回复")) || job?.status === "REPLIED";
-    const hrInitiated = !sentByMe && hasHrMsg;
+    const sentByMeViaApp = rows.some((r) => ["AUTO_SEND", "PREFILL_HANDOFF", "FOLLOWUP_REPLY", "BOSS_ALREADY_CONTACTED", "MANUAL_SYNC", "PLATFORM_IMPORT", "PLATFORM_SYNC"].includes(r.action));
+    const sentByMe = !isDraft && (hasMeInThread || sentByMeViaApp || (!hasHrInThread && rows.some((r) => r.text_sent)));
+    const hasHrMsg = hasHrInThread || rows.some((r) => String(r.detail || "").includes("HR已回复")) || job?.status === "REPLIED" || job?.status === "INTERVIEW";
+    const hrInitiated = !isDraft && !sentByMe && hasHrMsg;
     const mutualReplied = sentByMe && hasHrMsg;
 
     const hasImg = rows.some((r) => r.image_sent || r.image_status === "SENT") || job?.tailored_resume?.image_delivery === "SENT";
@@ -2136,11 +2420,11 @@ function buildConversationLedger() {
       lastSender = lastMsg.sender === "HR" ? "HR" : "ME";
       lastText = lastMsg.text;
     } else {
-      lastSender = latest.action === "FOLLOWUP_REPLY" || latest.action === "AUTO_SEND" ? "ME" : (hasHrMsg ? "HR" : "ME");
-      lastText = latest.greeting_text || "";
+      lastSender = latest.action === "FOLLOWUP_REPLY" || latest.action === "AUTO_SEND" || isDraft ? "ME" : (hasHrMsg ? "HR" : "ME");
+      lastText = latest.greeting_text || job?.custom_greeting || "";
     }
 
-    let bossStage = job?.boss_stage || "";
+    let bossStage = isDraft ? "DRAFT" : (job?.boss_stage || "");
     if (!bossStage) {
       if (job?.status === "INTERVIEW") bossStage = "INTERVIEW";
       else if (job?.status === "REJECTED") bossStage = "NOT_INTERESTED";
@@ -2151,11 +2435,15 @@ function buildConversationLedger() {
 
     items.push({
       job_id: latest.job_id,
+      platform,
+      platform_stage: job?.platform_stage || latest.platform_stage || "",
+      job_url: job?.job_url || latest.job_url || "",
+      isDraft,
       company_name: latest.company_name,
       normalized_company: latest.normalized_company || latest.company_name,
       job_title: latest.job_title || job?.job_title || "",
       salary_range: latest.salary_range || job?.salary_range || "",
-      profile_id: latest.profile_id,
+      profile_id: latest.profile_id || getPrimaryProfileId(),
       created_at: latest.created_at,
       detail: latest.detail || "",
       msgCount: msgs.length || rows.length,
@@ -2175,57 +2463,118 @@ function buildConversationLedger() {
 }
 
 function deliveryConvBadgesHtml(c) {
+  const platBadge = platformBadgeHtml(c.platform || "boss");
   const unreadHtml = c.unreadCount > 0 ? `<span class="zone-tag zone-RED">未读 ${esc(c.unreadCount)}</span>` : "";
   const stageColor = c.bossStage === "INTERVIEW" || c.bossStage === "EXCHANGED"
     ? "zone-GREEN"
-    : c.bossStage === "NEW_GREET"
+    : c.bossStage === "NEW_GREET" || c.bossStage === "DRAFT"
       ? "zone-YELLOW"
       : c.bossStage === "NOT_INTERESTED"
         ? "zone-RED"
         : "zone-GREEN";
-  const stageBadge = `<span class="zone-tag ${stageColor}">${esc(BOSS_STAGE_LABELS[c.bossStage] || "仅沟通")}</span>`;
-  const materialBadge = c.hasImg
-    ? `<span class="zone-tag zone-GREEN">🖼️ 已发送文字+图片</span>`
-    : c.hasText
-      ? `<span class="meta-pill">📝 已发送文字</span>`
-      : `<span class="meta-pill">HR主动发来</span>`;
+  const stageText = c.platform !== "boss" && c.platform_stage
+    ? c.platform_stage
+    : (BOSS_STAGE_LABELS[c.bossStage] || "跟进中");
+  const stageBadge = `<span class="zone-tag ${stageColor}">${esc(stageText)}</span>`;
+  let materialBadge = "";
+  if (c.isDraft) {
+    materialBadge = `<span class="meta-pill">✉️ 草稿待发</span>`;
+  } else if ((c.platform || "boss") === "boss") {
+    materialBadge = c.hasImg
+      ? `<span class="zone-tag zone-GREEN">🖼️ 已发送文字+图片</span>`
+      : c.hasText
+        ? `<span class="meta-pill">📝 已发送文字</span>`
+        : `<span class="meta-pill">HR主动发来</span>`;
+  }
 
-  return `${unreadHtml} ${stageBadge} ${materialBadge}`.trim();
+  return `${platBadge} ${unreadHtml} ${stageBadge} ${materialBadge}`.trim();
+}
+
+function renderPlatformHealthStrip() {
+  if (!els.platformHealthStrip) return;
+  const list = Array.isArray(state.data?.platforms_status) ? state.data.platforms_status : [];
+  if (list.length === 0) {
+    els.platformHealthStrip.hidden = true;
+    return;
+  }
+  els.platformHealthStrip.hidden = false;
+  const unnotified = Array.isArray(state.data?.unnotified_events) ? state.data.unnotified_events : [];
+  els.platformHealthStrip.innerHTML = list
+    .map((ps) => {
+      const broken = Boolean(ps.breaker_active);
+      const dotCls = broken || ps.status === "ERROR" || ps.status === "AUTH_EXPIRED" || ps.status === "VERIFICATION_REQUIRED"
+        ? "dot-red"
+        : ps.status === "OK"
+          ? "dot-green"
+          : "dot-gray";
+      const statusText = broken
+        ? `熔断：${(ps.breaker_reason || ps.status).slice(0, 18)}`
+        : ps.status === "OK"
+          ? `正常 ${ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : ""}`
+          : ps.status === "ERROR"
+            ? "上次异常"
+            : "待同步";
+      return `
+        <div class="plat-health-pill ${broken ? "is-broken" : ""}" title="${esc(ps.breaker_reason || ps.label)}">
+          <span class="plat-dot ${dotCls}" aria-hidden="true"></span>
+          <strong>${esc(platformShortLabel(ps.platform))}</strong>
+          <span class="muted">${esc(statusText)}</span>
+          ${broken ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;font-size:11px;" data-clear-plat-breaker="${esc(ps.platform)}">解熔断</button>` : ""}
+        </div>
+      `;
+    })
+    .join("")
+    + (unnotified.length > 0 ? `<span class="zone-tag zone-YELLOW" style="margin-left:auto;">🔔 ${esc(unnotified.length)} 条未确认新动态</span>` : "");
+
+  els.platformHealthStrip.querySelectorAll("[data-clear-plat-breaker]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      try {
+        await api(`/api/platforms/${encodeURIComponent(btn.dataset.clearPlatBreaker)}/clear-breaker`, { method: "POST", body: "{}" });
+        await refreshState();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  });
 }
 
 function renderDeliveries() {
   if (!els.deliveriesList || !els.deliveryKpiStrip) return;
+  renderPlatformHealthStrip();
   const convs = buildConversationLedger();
-  const uniqueCompanies = new Set(convs.map((c) => c.normalized_company || c.company_name)).size;
-  const textOnlyCount = convs.filter((c) => c.hasText && !c.hasImg).length;
-  const textAndImgCount = convs.filter((c) => c.hasText && c.hasImg).length;
-  const unreadTotal = convs.filter((c) => c.unreadCount > 0).length;
-  const newGreetCount = convs.filter((c) => c.bossStage === "NEW_GREET").length;
-  const chattingCount = convs.filter((c) => c.bossStage === "CHATTING").length;
-  const exchangedCount = convs.filter((c) => c.bossStage === "EXCHANGED").length;
-  const interviewCount = convs.filter((c) => c.bossStage === "INTERVIEW").length;
-  const notIntCount = convs.filter((c) => c.bossStage === "NOT_INTERESTED").length;
+  const profFilter = state.deliveryProfile || getPrimaryProfileId();
+  const profConvs = convs.filter((c) => profFilter === "ALL" || c.profile_id === profFilter);
+  const uniqueCompanies = new Set(profConvs.map((c) => c.normalized_company || c.company_name)).size;
+  const textOnlyCount = profConvs.filter((c) => (c.platform || "boss") === "boss" && c.hasText && !c.hasImg).length;
+  const textAndImgCount = profConvs.filter((c) => (c.platform || "boss") === "boss" && c.hasText && c.hasImg).length;
+  const nonBossCount = profConvs.filter((c) => (c.platform || "boss") !== "boss" && !c.isDraft).length;
+  const draftCount = profConvs.filter((c) => c.isDraft).length;
+  const unreadTotal = profConvs.filter((c) => c.unreadCount > 0).length;
+  const newGreetCount = profConvs.filter((c) => c.bossStage === "NEW_GREET").length;
+  const exchangedCount = profConvs.filter((c) => c.bossStage === "EXCHANGED").length;
+  const interviewCount = profConvs.filter((c) => c.bossStage === "INTERVIEW").length;
+  const notIntCount = profConvs.filter((c) => c.bossStage === "NOT_INTERESTED").length;
 
   els.deliveryKpiStrip.innerHTML = `
     <div class="funnel-card">
-      <strong>全部对话</strong>
-      <div style="font-size:16px;font-weight:700;">${esc(convs.length)} 个会话 <span class="muted" style="font-size:12px;">(${esc(uniqueCompanies)} 家企业)</span></div>
-      <div class="muted">按 Boss 标签分类管理</div>
+      <strong>全平台会话与投递</strong>
+      <div style="font-size:16px;font-weight:700;">${esc(profConvs.length)} 条 <span class="muted" style="font-size:12px;">(${esc(uniqueCompanies)} 家去重企业)</span></div>
+      <div class="muted">非Boss已投 ${esc(nonBossCount)} · 邮件草稿 ${esc(draftCount)}</div>
     </div>
     <div class="funnel-card">
       <strong>未读 / 新招呼</strong>
       <div style="font-size:16px;font-weight:700;color:var(--yellow-fg);">未读 ${esc(unreadTotal)} · 新招呼 ${esc(newGreetCount)}</div>
-      <div class="muted">点「同步」更新 Boss 未读</div>
+      <div class="muted">支持一键只读同步 5 平台</div>
     </div>
     <div class="funnel-card">
-      <strong>文字 / 图片发送</strong>
+      <strong>Boss 文字 / 图片</strong>
       <div style="font-size:16px;font-weight:700;color:var(--accent-teal);">仅文字 ${esc(textOnlyCount)} · 文字+图片 ${esc(textAndImgCount)}</div>
-      <div class="muted">支持右侧按发送内容筛选</div>
+      <div class="muted">跨平台企业自动标黄去重</div>
     </div>
     <div class="funnel-card">
       <strong>进展节点</strong>
-      <div style="font-size:16px;font-weight:700;color:var(--green-fg);">有交换 ${esc(exchangedCount)} · 有面试 ${esc(interviewCount)}</div>
-      <div class="muted">不感兴趣 ${esc(notIntCount)} 个</div>
+      <div style="font-size:16px;font-weight:700;color:var(--green-fg);">有交换 ${esc(exchangedCount)} · 面试/通知 ${esc(interviewCount)}</div>
+      <div class="muted">不合适 ${esc(notIntCount)} 个</div>
     </div>
   `;
 
@@ -2236,30 +2585,38 @@ function renderDeliveries() {
       + profiles.map((pid) => `<option value="${esc(pid)}" ${prev === pid ? "selected" : ""}>${esc(profileDisplayName(pid))}</option>`).join("");
   }
 
+  const setCount = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = String(n); };
+  setCount("pcnt-all", profConvs.length);
+  setCount("pcnt-boss", profConvs.filter((c) => (c.platform || "boss") === "boss").length);
+  setCount("pcnt-zhaopin", profConvs.filter((c) => c.platform === "zhaopin").length);
+  setCount("pcnt-job51", profConvs.filter((c) => c.platform === "job51").length);
+  setCount("pcnt-nowcoder", profConvs.filter((c) => c.platform === "nowcoder").length);
+  setCount("pcnt-email163", profConvs.filter((c) => c.platform === "email163").length);
+
   const q = state.deliverySearch.trim().toLowerCase();
-  const profFilter = state.deliveryProfile || getPrimaryProfileId();
-  const baseFiltered = convs.filter((c) => {
-    if (profFilter !== "ALL" && c.profile_id !== profFilter) return false;
+  const baseFiltered = profConvs.filter((c) => {
+    if (state.deliveryPlatform !== "ALL" && (c.platform || "boss") !== state.deliveryPlatform) return false;
     if (state.deliveryMaterial === "TEXT_ONLY" && !(c.hasText && !c.hasImg)) return false;
     if (state.deliveryMaterial === "WITH_IMAGE" && !(c.hasText && c.hasImg)) return false;
     if (q) {
-      const hay = `${c.company_name} ${c.job_title} ${profileDisplayName(c.profile_id)} ${c.lastText} ${c.detail}`.toLowerCase();
+      const hay = `${c.company_name} ${c.job_title} ${platformFullLabel(c.platform)} ${c.platform_stage} ${profileDisplayName(c.profile_id)} ${c.lastText} ${c.detail}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
-  const setCount = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = String(n); };
   setCount("dcnt-all", baseFiltered.length);
   setCount("dcnt-unread", baseFiltered.filter((c) => c.unreadCount > 0).length);
   setCount("dcnt-new-greet", baseFiltered.filter((c) => c.bossStage === "NEW_GREET").length);
   setCount("dcnt-chatting", baseFiltered.filter((c) => c.bossStage === "CHATTING").length);
   setCount("dcnt-exchanged", baseFiltered.filter((c) => c.bossStage === "EXCHANGED").length);
   setCount("dcnt-interview", baseFiltered.filter((c) => c.bossStage === "INTERVIEW").length);
+  setCount("dcnt-draft", baseFiltered.filter((c) => c.bossStage === "DRAFT" || c.isDraft).length);
   setCount("dcnt-not-interested", baseFiltered.filter((c) => c.bossStage === "NOT_INTERESTED").length);
 
   const stageMatches = (c) => {
     if (state.deliveryFilter === "UNREAD") return c.unreadCount > 0;
+    if (state.deliveryFilter === "DRAFT") return c.isDraft || c.bossStage === "DRAFT";
     if (["NEW_GREET", "CHATTING", "EXCHANGED", "INTERVIEW", "NOT_INTERESTED"].includes(state.deliveryFilter)) {
       return c.bossStage === state.deliveryFilter;
     }
@@ -2275,19 +2632,22 @@ function renderDeliveries() {
   }
 
   if (filtered.length === 0) {
-    els.deliveriesList.innerHTML = `<p class="muted">当前标签下暂无会话。</p>`;
+    els.deliveriesList.innerHTML = `<p class="muted">当前平台/标签下暂无记录。</p>`;
     return;
   }
 
   const hasResumeImg = Boolean(state.data?.resume_image?.exists);
   els.deliveriesList.innerHTML = filtered
     .map((c) => {
-      const canSendImg = Boolean(c.job_id && hasResumeImg && !c.hasImg);
-      const quoteLabel = c.lastSender === "ME"
-        ? "📤 我方最近发出："
-        : c.hrInitiated
-          ? "📩 HR主动发来："
-          : "📩 对方最新回复：";
+      const isBoss = (c.platform || "boss") === "boss";
+      const canSendImg = Boolean(isBoss && c.job_id && hasResumeImg && !c.hasImg);
+      const quoteLabel = c.isDraft
+        ? "✉️ 邮件草稿主题："
+        : c.lastSender === "ME"
+          ? "📤 我方最近发出："
+          : c.hrInitiated
+            ? "📩 HR主动发来："
+            : "📩 对方最新动态：";
       return `
         <article class="delivery-card">
           <div class="delivery-card-head">
@@ -2299,7 +2659,7 @@ function renderDeliveries() {
             <div class="delivery-card-badges">
               ${deliveryConvBadgesHtml(c)}
               ${c.job_id ? `
-                <select class="input-compact" style="padding:2px 6px;font-size:11.5px;" data-conv-stage="${c.job_id}" aria-label="切换 Boss 对话标签">
+                <select class="input-compact" style="padding:2px 6px;font-size:11.5px;" data-conv-stage="${c.job_id}" aria-label="切换对话阶段">
                   ${Object.entries(BOSS_STAGE_LABELS).map(([k, v]) => `<option value="${k}" ${c.bossStage === k ? "selected" : ""}>${v}</option>`).join("")}
                 </select>
               ` : ""}
@@ -2309,10 +2669,11 @@ function renderDeliveries() {
           <div class="delivery-card-actions">
             <span class="muted" style="font-size:12px;">${esc(c.detail || "")}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">💬 连续沟通/回复模板</button>` : ""}
-              ${c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">查看岗位详情</button>` : ""}
+              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? "💬 连续沟通/回复模板" : "📖 查看动态/生成回复"}</button>` : ""}
+              ${isBoss && c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">查看岗位详情</button>` : ""}
               ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">🖼️ 发送图片简历</button>` : ""}
-              ${c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">在 Ego 打开</button>` : ""}
+              ${isBoss && c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">在 Ego 打开</button>` : ""}
+              ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">↗ 原平台打开</a>` : ""}
             </div>
           </div>
         </article>
@@ -2396,6 +2757,15 @@ function renderDeliveryLogs() {
     .join("");
 }
 
+document.querySelectorAll(".plat-pill[data-delivery-platform]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".plat-pill[data-delivery-platform]").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.deliveryPlatform = btn.dataset.deliveryPlatform || "ALL";
+    renderDeliveries();
+  });
+});
+
 document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((b) => b.classList.remove("active"));
@@ -2403,6 +2773,32 @@ document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((btn) => {
     state.deliveryFilter = btn.dataset.deliveryFilter;
     renderDeliveries();
   });
+});
+
+els.btnSyncAllPlatforms?.addEventListener("click", async () => {
+  setWorkerBusy(true, "正在只读同步 5 平台（Boss/智联/51job/牛客/163邮箱）...");
+  try {
+    const res = await api("/api/deliveries/sync-platforms", {
+      method: "POST",
+      body: JSON.stringify({ mode: "interactive" }),
+    });
+    const newCnt = (res.new_events || []).length;
+    const brokenList = Object.entries(res.platform_results || {})
+      .filter(([, r]) => r.status === "VERIFICATION_REQUIRED" || r.status === "AUTH_EXPIRED")
+      .map(([p, r]) => `${platformShortLabel(p)}(${r.status === "AUTH_EXPIRED" ? "需重登" : "需验证"})`);
+    const summaryParts = [];
+    if (newCnt > 0) summaryParts.push(`发现 ${newCnt} 条新动态/回复`);
+    else summaryParts.push("各平台均已是最新状态");
+    if (brokenList.length > 0) summaryParts.push(`单平台熔断：${brokenList.join("、")}`);
+    const msg = `🌐 全平台只读同步完成：${summaryParts.join("；")}`;
+    els.liveLogLatest.textContent = msg;
+    alert(msg);
+    await refreshState();
+  } catch (err) {
+    alert(err.message.includes("Not found") ? "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。" : err.message);
+  } finally {
+    setWorkerBusy(false);
+  }
 });
 
 els.deliveryMaterialFilter?.addEventListener("change", () => {
@@ -2449,33 +2845,48 @@ els.btnSyncBossChats?.addEventListener("click", async () => {
 function renderFollowupModalBody() {
   const job = (state.data?.jobs || []).find((j) => j.id === state.followupJobId);
   if (!job) return;
+  const isBoss = (job.platform || "boss") === "boss";
   const msgs = state.followupMessages || [];
   const hasImgAsset = Boolean(state.data?.resume_image?.exists);
 
-  els.followupModalSub.textContent = `${job.company_name} · ${job.job_title} · 账号 ${profileDisplayName(state.followupProfileId)} · 当前状态：${STATUS_LABELS[job.status] || job.status}`;
-  els.followupImgUnlockPill.textContent = !hasImgAsset
-    ? "未配置图片简历"
-    : state.followupCanSendImg
-      ? "🖼️ Boss已解锁发图"
-      : msgs.some((m) => m.sender === "HR")
-        ? "🖼️ HR已回，可尝试发图"
-        : "⏳ 对方回复前 Boss 暂锁首图";
+  els.followupModalSub.textContent = `[${platformFullLabel(job.platform)}] ${job.company_name} · ${job.job_title} · 当前状态：${job.platform_stage || STATUS_LABELS[job.status] || job.status}`;
+  if (els.followupSyncBtn) els.followupSyncBtn.hidden = !isBoss;
+  if (els.followupSendBtn) els.followupSendBtn.hidden = !isBoss;
+  if (els.followupSendImgWrap) els.followupSendImgWrap.hidden = !isBoss;
+  if (els.followupOpenExtLink) {
+    const hasUrl = !isBoss && Boolean(job.job_url && /^https?:\/\//i.test(job.job_url));
+    els.followupOpenExtLink.hidden = !hasUrl;
+    if (hasUrl) els.followupOpenExtLink.href = job.job_url;
+  }
+  els.followupImgUnlockPill.textContent = !isBoss
+    ? `🔒 ${platformShortLabel(job.platform)} 只读监控模式（复制后去原平台回复）`
+    : !hasImgAsset
+      ? "未配置图片简历"
+      : state.followupCanSendImg
+        ? "🖼️ Boss已解锁发图"
+        : msgs.some((m) => m.sender === "HR")
+          ? "🖼️ HR已回，可尝试发图"
+          : "⏳ 对方回复前 Boss 暂锁首图";
 
   if (msgs.length === 0) {
-    els.followupChatThread.innerHTML = `<div class="muted" style="text-align:center;margin:auto;">暂无本地缓存对话，点击右上角「🔄 拉取最新 Boss 对话」或在下方手动贴入 HR 回复。</div>`;
+    els.followupChatThread.innerHTML = isBoss
+      ? `<div class="muted" style="text-align:center;margin:auto;">暂无本地缓存对话，点击右上角「🔄 拉取最新 Boss 对话」或在下方手动贴入 HR 回复。</div>`
+      : `<div class="muted" style="text-align:center;margin:auto;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成 3 套参考话术。</div>`;
   } else {
     els.followupChatThread.innerHTML = msgs
       .map((m) => {
         const cleanBody = String(m.text || "").trim();
         const isImgPlaceholder = /^\[图片(?:消息|简历)?\]$/.test(cleanBody);
         const isImg = Boolean(m.imageUrl || m.kind === "image" || isImgPlaceholder);
-        const resumeUrl = hasImgAsset ? state.data.resume_image.url : "";
-        const primaryImgSrc = m.imageUrl || (m.sender === "ME" ? resumeUrl : "");
+        const resumeUrl = hasImgAsset ? (_resumeImgCache.dataUrl || (!isTauriRuntime() ? state.data.resume_image.url : "")) : "";
+        const needsLocalImg = isImg && (m.imageUrl === "/api/resume-image" || (!m.imageUrl && m.sender === "ME"));
+        const primaryImgSrc = needsLocalImg ? resumeUrl : (m.imageUrl || (m.sender === "ME" ? resumeUrl : ""));
         const fallbackAttr = (m.sender === "ME" && resumeUrl && primaryImgSrc !== resumeUrl)
           ? ` data-fallback="${esc(resumeUrl)}"`
           : "";
-        const imgHtml = isImg && primaryImgSrc
-          ? `<div class="chat-bubble-img-wrap"><img class="chat-bubble-img" src="${esc(primaryImgSrc)}" referrerpolicy="no-referrer" alt="聊天图片"${fallbackAttr} data-preview-chat-img></div>`
+        const localAttr = needsLocalImg ? ` data-local-resume-img="1"` : "";
+        const imgHtml = isImg && (primaryImgSrc || needsLocalImg)
+          ? `<div class="chat-bubble-img-wrap"><img class="chat-bubble-img" src="${esc(primaryImgSrc)}" referrerpolicy="no-referrer" alt="聊天图片"${fallbackAttr}${localAttr} data-preview-chat-img></div>`
           : isImg
             ? `<div class="muted" style="font-size:12px;">🖼️ [聊天图片未加载，点击右上角「🔄 拉取最新 Boss 对话」查看原图]</div>`
             : "";
@@ -2488,6 +2899,11 @@ function renderFollowupModalBody() {
         `;
       })
       .join("");
+    if (hasImgAsset) {
+      els.followupChatThread.querySelectorAll("[data-local-resume-img]").forEach((img) => {
+        loadResumeImageSrc(state.data.resume_image).then((s) => { if (s) img.src = s; }).catch(() => {});
+      });
+    }
     els.followupChatThread.querySelectorAll("[data-preview-chat-img]").forEach((img) => {
       img.addEventListener("load", () => {
         els.followupChatThread.scrollTop = els.followupChatThread.scrollHeight;
@@ -2566,8 +2982,8 @@ async function openFollowupModal(jobId, profileId) {
   renderFollowupModalBody();
   if (!els.followupModal.open) els.followupModal.showModal();
 
-  // 若本地只有 0~1 条记录（例如尚未拉取完整多轮对话），自动同步一次真实 Boss 对话记录
-  if (state.followupMessages.length < 2) {
+  // 若为 Boss 且本地只有 0~1 条记录，自动同步一次真实 Boss 对话记录；非 Boss 保持纯只读
+  if ((job.platform || "boss") === "boss" && state.followupMessages.length < 2) {
     await syncFollowupFromBoss({ silentNotFound: true });
     return;
   }
@@ -2664,9 +3080,11 @@ els.followupCopyBtn?.addEventListener("click", async () => {
   setTimeout(() => { els.followupCopyBtn.textContent = "📋 复制回复"; }, 1400);
 });
 
-els.followupPreviewImgBtn?.addEventListener("click", () => {
+els.followupPreviewImgBtn?.addEventListener("click", async () => {
   if (!state.data?.resume_image?.exists || !els.imagePreviewModal || !els.imagePreviewFull) return;
-  els.imagePreviewFull.src = state.data.resume_image.url;
+  const src = await loadResumeImageSrc(state.data.resume_image).catch(() => "");
+  if (!src) return;
+  els.imagePreviewFull.src = src;
   els.imagePreviewModal.showModal();
 });
 
@@ -3010,16 +3428,22 @@ els.btnPatrol.addEventListener("click", async () => {
 });
 
 els.btnScrape.addEventListener("click", async () => {
+  const query = els.scrapeQuery.value.trim() || state.watchlist[0] || "";
+  if (!query) {
+    alert("请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）");
+    els.scrapeQuery.focus();
+    return;
+  }
   const modeVal = els.scrapeMode.value || "";
   const profileId = modeVal.startsWith("single:")
     ? modeVal.slice("single:".length)
     : getPrimaryProfileId();
-  setWorkerBusy(true, "正在采集单关键词岗位...");
+  setWorkerBusy(true, `正在采集「${query}」...`);
   try {
     const res = await api("/api/jobs/scrape", {
       method: "POST",
       body: JSON.stringify({
-        query: els.scrapeQuery.value.trim() || "AI测试",
+        query,
         city: els.scrapeCity.value,
         minHrActive: els.scrapeHrActive.value,
         maxJobs: Number(els.scrapeMax.value) || 10,
@@ -3095,7 +3519,30 @@ els.settingsForm.addEventListener("submit", async (e) => {
     .map((s) => s.trim())
     .filter(Boolean);
   delete rawObj.watchlist_text;
-  if (kwList.length > 0) rawObj.watchlist_keywords = JSON.stringify([...new Set(kwList)]);
+  rawObj.watchlist_keywords = JSON.stringify([...new Set(kwList)]);
+
+  const cityList = String(rawObj.expected_cities_text || "")
+    .split(/[\r\n,，、\s]+/)
+    .map((s) => s.replace(/市$/, "").trim())
+    .filter(Boolean);
+  delete rawObj.expected_cities_text;
+  rawObj.expected_cities = JSON.stringify([...new Set(cityList)]);
+
+  const tagLines = String(rawObj.custom_smart_tags_text || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  delete rawObj.custom_smart_tags_text;
+  const parsedTags = [];
+  tagLines.forEach((line, idx) => {
+    const pos = line.search(/[:：]/);
+    if (pos <= 0) return;
+    const label = line.slice(0, pos).trim();
+    const keywords = line.slice(pos + 1).split(/[,，、;；]+/).map((s) => s.trim()).filter(Boolean);
+    if (label && keywords.length > 0) {
+      parsedTags.push({ id: `tag_${idx + 1}`, label, keywords });
+    }
+  });
+  rawObj.custom_smart_tags = JSON.stringify(parsedTags);
+
+  rawObj.filter_exclude_non_qa = rawObj.job_profile_preset === "qa_ai" && rawObj.filter_exclude_off_domain !== "false" ? "true" : "false";
   if (Number(rawObj.delay_min_ms) < 3000) rawObj.delay_min_ms = "3000";
   await api("/api/settings", { method: "POST", body: JSON.stringify(rawObj) });
   ["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt"].forEach((name) => {
@@ -3207,26 +3654,313 @@ els.verifyDoneBtn.addEventListener("click", async () => {
 
 els.verifyDismissBtn.addEventListener("click", () => { els.verifyBanner.hidden = true; });
 
-const evt = new EventSource("/api/events");
-evt.addEventListener("log", (e) => { els.liveLogLatest.textContent = JSON.parse(e.data).message; });
-evt.addEventListener("patrol-progress", (e) => {
-  const p = JSON.parse(e.data);
-  if (p.done) {
-    refreshState();
-    return;
+function handleServerEvent(kind, p) {
+  if (kind === "log" && p?.message) {
+    els.liveLogLatest.textContent = p.message;
+  } else if (kind === "patrol-progress" && p) {
+    if (p.done) {
+      refreshState();
+      return;
+    }
+    setWorkerBusy(true, `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}`);
+    els.liveLogLatest.textContent = `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}（已累计 ${p.savedCount ?? 0} 条）`;
+  } else if (kind === "verification" && p) {
+    showVerifyBanner(p);
+  } else if (kind === "update-progress" && p) {
+    els.updateProgress.value = p.percent || 0;
+    els.updateProgressLabel.textContent = `已下载 ${p.percent || 0}%`;
   }
-  setWorkerBusy(true, `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}`);
-  els.liveLogLatest.textContent = `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}（已累计 ${p.savedCount} 条）`;
+}
+
+if (window.__TAURI__?.event?.listen) {
+  window.__TAURI__.event.listen("offerrouter-event", (event) => {
+    const msg = event?.payload;
+    if (msg?.kind) handleServerEvent(msg.kind, msg.payload);
+  });
+} else if (typeof EventSource !== "undefined") {
+  const evt = new EventSource("/api/events");
+  evt.addEventListener("log", (e) => handleServerEvent("log", JSON.parse(e.data)));
+  evt.addEventListener("patrol-progress", (e) => handleServerEvent("patrol-progress", JSON.parse(e.data)));
+  evt.addEventListener("verification", (e) => handleServerEvent("verification", JSON.parse(e.data)));
+  evt.addEventListener("update-progress", (e) => handleServerEvent("update-progress", JSON.parse(e.data)));
+}
+
+document.addEventListener("click", async (e) => {
+  const exportBtn = e.target.closest("[data-export-json]");
+  if (!exportBtn) return;
+  e.preventDefault();
+  try {
+    const data = await api("/api/export");
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `offerrouter-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    els.liveLogLatest.textContent = "✅ 已导出本地备份 JSON";
+  } catch (err) {
+    alert(`导出失败：${err.message}`);
+  }
 });
-evt.addEventListener("verification", (e) => showVerifyBanner(JSON.parse(e.data)));
-evt.addEventListener("update-progress", (e) => {
-  const p = JSON.parse(e.data);
-  els.updateProgress.value = p.percent || 0;
-  els.updateProgressLabel.textContent = `已下载 ${p.percent || 0}%`;
+
+// Preflight Environment Check & 3-Step Onboarding Wizard
+function renderPreflightCards(info, targetEl) {
+  if (!targetEl) return;
+  const osLabel = info.os?.platform === "darwin" ? "macOS" : info.os?.platform === "linux" ? "Linux" : "Windows";
+  const egoStatusCls = info.ego?.ok ? "status-ok" : (info.ego?.installed ? "status-warn" : "status-fail");
+  const profilesTxt = info.ego?.profiles?.length
+    ? info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")
+    : (info.ego?.installed ? "暂未读取到配置（可点下方按钮刷新或先启动 Ego 客户端）" : (info.ego?.install_hint || ""));
+  targetEl.innerHTML = `
+    <div class="preflight-item status-ok">
+      <div class="preflight-main">
+        <strong>1. 系统与本地服务内核</strong>
+        <span class="muted">当前系统：${esc(osLabel)} (${esc(info.os?.arch || "")}) · 内核：Rust Native · 本机 Chrome ${info.chrome_detected ? "已检测到" : "未检测到（可选）"}</span>
+      </div>
+      <span class="zone-tag zone-GREEN">正常</span>
+    </div>
+    <div class="preflight-item ${egoStatusCls}">
+      <div class="preflight-main">
+        <strong>2. Ego 浏览器核心引擎（抓岗 & 沟通必选）</strong>
+        <span class="muted">${esc(info.ego?.message || "")}</span>
+        <span class="muted" style="font-size:11.5px;">${esc(profilesTxt)}</span>
+      </div>
+      <span class="zone-tag ${info.ego?.ok ? "zone-GREEN" : info.ego?.installed ? "zone-YELLOW" : "zone-RED"}">${info.ego?.ok ? "就绪" : info.ego?.installed ? "待就绪" : "未安装"}</span>
+    </div>
+    <div class="preflight-item ${info.llm?.configured ? "status-ok" : "status-warn"}">
+      <div class="preflight-main">
+        <strong>3. 大模型 AI 助聊（可选增强）</strong>
+        <span class="muted">${info.llm?.configured ? `已配置模型：${esc(info.llm.model)}` : "未配置 Key：可先使用免费本地规则匹配与回复模板，随时在设置中填入"}</span>
+      </div>
+      <span class="zone-tag ${info.llm?.configured ? "zone-GREEN" : "zone-YELLOW"}">${info.llm?.configured ? "已启用" : "可选"}</span>
+    </div>
+  `;
+}
+
+async function runPreflightCheck({ probeProfiles = false, targetEl = els.preflightCards } = {}) {
+  if (targetEl) targetEl.innerHTML = `<div class="log-item muted">正在检测本机环境与 Ego 配置...</div>`;
+  try {
+    const info = await api(`/api/preflight${probeProfiles ? "?probeProfiles=1" : ""}`);
+    if (info.ego?.profiles?.length) {
+      state.egoProfiles = info.ego.profiles;
+      renderProfileSelectors();
+    }
+    renderPreflightCards(info, targetEl);
+    return info;
+  } catch (err) {
+    if (targetEl) targetEl.innerHTML = `<div class="conflict-alert">环境检测出错：${esc(err.message)}</div>`;
+    return null;
+  }
+}
+
+async function openPreflightModal(probeProfiles = true) {
+  if (!els.preflightModal) return;
+  if (!els.preflightModal.open) els.preflightModal.showModal();
+  await runPreflightCheck({ probeProfiles, targetEl: els.preflightCards });
+}
+
+els.btnOpenPreflight?.addEventListener("click", () => openPreflightModal(true));
+els.workerPill?.addEventListener("click", () => openPreflightModal(true));
+els.workerPill?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    openPreflightModal(true);
+  }
+});
+els.btnRerunPreflight?.addEventListener("click", () => runPreflightCheck({ probeProfiles: true, targetEl: els.preflightCards }));
+els.btnPreflightToOnboarding?.addEventListener("click", () => {
+  els.preflightModal?.close();
+  openOnboardingModal(2);
+});
+
+const obState = { step: 1, presetKey: "general" };
+
+function setOnboardingStep(step) {
+  obState.step = Math.max(1, Math.min(3, step));
+  [1, 2, 3].forEach((n) => {
+    const panel = document.getElementById(`ob-panel-${n}`);
+    if (panel) panel.hidden = n !== obState.step;
+    const ind = document.querySelector(`[data-ob-step-ind="${n}"]`);
+    if (ind) {
+      ind.classList.toggle("active", n === obState.step);
+      ind.classList.toggle("done", n < obState.step);
+    }
+  });
+  const btnPrev = document.getElementById("btn-ob-prev");
+  const btnNext = document.getElementById("btn-ob-next");
+  const btnFinish = document.getElementById("btn-ob-finish");
+  if (btnPrev) btnPrev.hidden = obState.step === 1;
+  if (btnNext) btnNext.hidden = obState.step === 3;
+  if (btnFinish) btnFinish.hidden = obState.step !== 3;
+}
+
+function selectOnboardingPreset(key) {
+  const presets = state.data?.profile_presets || [];
+  const p = presets.find((x) => x.key === key) || presets[0];
+  if (!p) return;
+  obState.presetKey = p.key;
+  document.querySelectorAll(".ob-preset-card[data-ob-preset]").forEach((card) => {
+    card.classList.toggle("active", card.dataset.obPreset === p.key);
+  });
+  const wl = document.getElementById("ob-watchlist");
+  if (wl) wl.value = (p.defaultWatchlist || []).join("、");
+}
+
+function populateOnboardingControls() {
+  const settings = state.data?.settings || {};
+  const presets = state.data?.profile_presets || [];
+  const riskModes = state.data?.risk_modes || [];
+  const expModes = state.data?.exp_modes || [];
+  const llmPresets = state.data?.llm_presets || [];
+
+  obState.presetKey = settings.job_profile_preset || "general";
+  const grid = document.getElementById("ob-preset-grid");
+  if (grid && presets.length) {
+    grid.innerHTML = presets.map((p) => `
+      <button type="button" class="ob-preset-card ${p.key === obState.presetKey ? "active" : ""}" data-ob-preset="${esc(p.key)}">
+        <span class="ob-preset-title">${esc(p.label)}</span>
+        <span class="ob-preset-desc">${esc(p.desc)}</span>
+      </button>
+    `).join("");
+    grid.querySelectorAll("[data-ob-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => selectOnboardingPreset(btn.dataset.obPreset));
+    });
+  }
+
+  const wl = document.getElementById("ob-watchlist");
+  if (wl) {
+    if (state.watchlist.length) wl.value = state.watchlist.join("、");
+    else selectOnboardingPreset(obState.presetKey);
+  }
+  const citiesEl = document.getElementById("ob-cities");
+  if (citiesEl) {
+    try {
+      const arr = JSON.parse(settings.expected_cities || "[]");
+      citiesEl.value = Array.isArray(arr) ? arr.join("、") : "";
+    } catch { citiesEl.value = ""; }
+  }
+  const expSel = document.getElementById("ob-exp-mode");
+  if (expSel && expModes.length) {
+    expSel.innerHTML = expModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`).join("");
+    expSel.value = settings.filter_exp_mode || "all";
+  }
+  const riskSel = document.getElementById("ob-risk-mode");
+  if (riskSel && riskModes.length) {
+    riskSel.innerHTML = riskModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)} — ${esc(m.desc)}</option>`).join("");
+    riskSel.value = settings.company_risk_mode || "balanced";
+  }
+  const minSal = document.getElementById("ob-min-salary");
+  if (minSal) minSal.value = settings.filter_min_salary_k ?? "0";
+  const tMin = document.getElementById("ob-target-min");
+  if (tMin) tMin.value = settings.target_salary_min_k ?? "0";
+  const tMax = document.getElementById("ob-target-max");
+  if (tMax) tMax.value = settings.target_salary_max_k ?? "0";
+  const homeAddr = document.getElementById("ob-home-addr");
+  if (homeAddr) homeAddr.value = settings.home_address || "";
+  const skillsEl = document.getElementById("ob-skills");
+  const curResume = (state.data?.resumes || [])[0] || {};
+  if (skillsEl) skillsEl.value = (curResume.skills || []).join(", ");
+  const sumEl = document.getElementById("ob-resume-summary");
+  if (sumEl && curResume.source !== "template") sumEl.value = curResume.summary || "";
+
+  const profSel = document.getElementById("ob-profile-select");
+  if (profSel) {
+    const tracks = state.data?.tracks || [];
+    const pool = state.egoProfiles.length ? state.egoProfiles : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
+    const curPid = tracks[0]?.profile_id || "Profile 1";
+    profSel.innerHTML = (pool.length ? pool : [{ id: curPid, name: curPid }])
+      .map((p) => `<option value="${esc(p.id)}" ${p.id === curPid ? "selected" : ""}>${esc(p.name || p.id)} (${esc(p.id)})</option>`)
+      .join("");
+  }
+  const limitEl = document.getElementById("ob-daily-limit");
+  if (limitEl) limitEl.value = String((state.data?.tracks || [])[0]?.daily_limit || 180);
+
+  const llmSel = document.getElementById("ob-llm-preset");
+  const llmBase = document.getElementById("ob-llm-base");
+  const llmModel = document.getElementById("ob-llm-model");
+  if (llmSel && llmPresets.length) {
+    llmSel.innerHTML = llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
+    const matched = llmPresets.find((p) => p.base_url && p.base_url === settings.llm_base_url) || llmPresets[0];
+    llmSel.value = matched.key;
+    if (llmBase) llmBase.value = settings.llm_base_url || matched.base_url;
+    if (llmModel) llmModel.value = settings.llm_model || matched.model;
+    if (llmSel.dataset.bound !== "1") {
+      llmSel.dataset.bound = "1";
+      llmSel.addEventListener("change", () => {
+        const picked = (state.data?.llm_presets || []).find((x) => x.key === llmSel.value);
+        if (picked && llmBase) llmBase.value = picked.base_url;
+        if (picked && llmModel) llmModel.value = picked.model;
+      });
+    }
+  }
+}
+
+async function openOnboardingModal(startStep = 1) {
+  if (!els.onboardingModal) return;
+  populateOnboardingControls();
+  setOnboardingStep(startStep);
+  if (!els.onboardingModal.open) els.onboardingModal.showModal();
+  if (startStep === 1) {
+    await runPreflightCheck({ probeProfiles: true, targetEl: document.getElementById("ob-preflight-summary") });
+    populateOnboardingControls();
+  }
+}
+
+els.btnOpenOnboarding?.addEventListener("click", () => openOnboardingModal(1));
+document.getElementById("btn-ob-probe-ego")?.addEventListener("click", async () => {
+  await runPreflightCheck({ probeProfiles: true, targetEl: document.getElementById("ob-preflight-summary") });
+  populateOnboardingControls();
+});
+document.getElementById("btn-ob-prev")?.addEventListener("click", () => setOnboardingStep(obState.step - 1));
+document.getElementById("btn-ob-next")?.addEventListener("click", () => setOnboardingStep(obState.step + 1));
+document.getElementById("btn-ob-skip")?.addEventListener("click", async () => {
+  await api("/api/settings", { method: "POST", body: JSON.stringify({ onboarding_completed: "true" }) }).catch(() => {});
+  els.onboardingModal?.close();
+  await refreshState();
+});
+document.getElementById("btn-ob-finish")?.addEventListener("click", async () => {
+  const finishBtn = document.getElementById("btn-ob-finish");
+  if (finishBtn) finishBtn.disabled = true;
+  try {
+    const payload = {
+      job_profile_preset: obState.presetKey,
+      company_risk_mode: document.getElementById("ob-risk-mode")?.value || "balanced",
+      watchlist_keywords: document.getElementById("ob-watchlist")?.value || "",
+      expected_cities: document.getElementById("ob-cities")?.value || "",
+      filter_exp_mode: document.getElementById("ob-exp-mode")?.value || "all",
+      filter_min_salary_k: Number(document.getElementById("ob-min-salary")?.value || 0),
+      target_salary_min_k: Number(document.getElementById("ob-target-min")?.value || 0),
+      target_salary_max_k: Number(document.getElementById("ob-target-max")?.value || 0),
+      home_address: document.getElementById("ob-home-addr")?.value || "",
+      profile_id: document.getElementById("ob-profile-select")?.value || "Profile 1",
+      daily_limit: Number(document.getElementById("ob-daily-limit")?.value || 180),
+      resume_skills: document.getElementById("ob-skills")?.value || "",
+      resume_summary: document.getElementById("ob-resume-summary")?.value || "",
+      llm_base_url: document.getElementById("ob-llm-base")?.value || "",
+      llm_model: document.getElementById("ob-llm-model")?.value || "",
+      llm_api_key: document.getElementById("ob-llm-key")?.value || "",
+      recalculate: true,
+    };
+    const res = await api("/api/profile/apply-preset", { method: "POST", body: JSON.stringify(payload) });
+    if (res.state) state.data = res.state;
+    els.onboardingModal?.close();
+    await refreshState();
+    els.liveLogLatest.textContent = "✅ 个性化求职画像已就绪！点击左上角「一键每日巡检」即可开始抓取岗位。";
+  } catch (err) {
+    alert(`保存引导配置失败：${err.message}`);
+  } finally {
+    if (finishBtn) finishBtn.disabled = false;
+  }
 });
 
 await refreshState();
 loadEgoProfiles();
+if (state.data?.settings?.onboarding_completed === "false") {
+  openOnboardingModal(1);
+}
 if (state.data?.settings?.auto_check_update !== "false") {
   checkUpdates({ silent: true });
 }

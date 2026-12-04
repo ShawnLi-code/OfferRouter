@@ -1,7 +1,7 @@
 [package]
 name = "boss-ai-router"
-version = "0.7.2"
-description = "Boss AI Test Risk Assessment & Dual-Account Router Desktop App"
+version = "1.0.0"
+description = "OfferRouter - Pure Rust Native Single-Binary Job Discovery & Outreach Desktop App"
 authors = ["ShawnLi-code"]
 edition = "2021"
 
@@ -14,3 +14,16 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+regex = "1"
+chrono = { version = "0.4", features = ["clock"] }
+base64 = "0.22"
+sha1 = "0.10"
+url = "2"
+rand = "0.8"
+dirs = "6"
+futures-util = "0.3"

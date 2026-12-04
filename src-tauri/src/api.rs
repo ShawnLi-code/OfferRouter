@@ -1,0 +1,2520 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use regex::Regex;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::db::{
+    now_iso, today_date_str, Database, JobFilter, DEFAULT_DAILY_LIMIT,
+    DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
+};
+use crate::ego::{
+    baidu_city_code, build_boss_search_url, build_commute_payload_and_calc, check_ego_environment,
+    extract_boss_encrypt_job_id, make_search_intel_placeholder, normalize_parsed_resume,
+    parse_marked_json, run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager,
+    DELIVER_BOSS_JS, ENRICH_COMMUTE_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS,
+    OPEN_BOSS_JOB_JS, RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML,
+    SCRAPE_BOSS_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
+};
+use crate::llm::{is_llm_configured, refine_match_with_llm, test_llm_connection};
+use crate::matcher::{
+    is_voice_outbound_job, match_resume_to_job, pick_greeting_by_template_style,
+};
+use crate::platform_sync::{platform_label, reconcile_platform_items, sync_platforms};
+use crate::profiles::{
+    company_risk_modes, experience_mode_options, find_boss_city_by_code, find_boss_city_by_name,
+    get_job_profile_preset, llm_provider_presets, parse_keyword_list, parse_smart_tags,
+    matches_smart_tag, serialize_profile_presets, BOSS_CITY_OPTIONS,
+};
+use crate::reply_advisor::generate_contextual_replies;
+use crate::scoring::{evaluate_job_risk, should_trigger_web_search};
+use crate::updater::{
+    check_github_update, download_and_prepare_update, get_current_version, launch_update_installer,
+    DEFAULT_GITHUB_REPO,
+};
+
+pub trait EventSink: Send + Sync {
+    fn emit(&self, event_name: &str, payload: Value);
+}
+
+pub struct NoopEventSink;
+impl EventSink for NoopEventSink {
+    fn emit(&self, _event_name: &str, _payload: Value) {}
+}
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub slots: Arc<SlotManager>,
+    pub recent_logs: Mutex<Vec<Value>>,
+    pub patrol_running: AtomicBool,
+    pub event_sink: Arc<dyn EventSink>,
+}
+
+impl AppState {
+    pub fn new(db: Arc<Database>, event_sink: Arc<dyn EventSink>) -> Self {
+        Self {
+            db,
+            slots: Arc::new(SlotManager::new()),
+            recent_logs: Mutex::new(Vec::new()),
+            patrol_running: AtomicBool::new(false),
+            event_sink,
+        }
+    }
+
+    pub fn log_event(&self, message: &str, level: &str) {
+        let entry = json!({
+            "time": now_iso(),
+            "level": level,
+            "message": message,
+        });
+        {
+            let mut logs = self.recent_logs.lock().unwrap();
+            logs.push(entry.clone());
+            if logs.len() > 200 {
+                let drain_n = logs.len() - 200;
+                logs.drain(0..drain_n);
+            }
+        }
+        self.event_sink.emit("log", entry);
+    }
+
+    pub fn emit_event(&self, kind: &str, payload: Value) {
+        self.event_sink.emit(kind, payload);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiResponse {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl ApiResponse {
+    pub fn ok(body: Value) -> Self {
+        Self { status: 200, body }
+    }
+    pub fn accepted(body: Value) -> Self {
+        Self { status: 202, body }
+    }
+    pub fn err(status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: json!({ "error": msg.into() }),
+        }
+    }
+    pub fn err_payload(status: u16, body: Value) -> Self {
+        Self { status, body }
+    }
+}
+
+fn get_active_profile_id(db: &Database) -> String {
+    let tracks = db.get_tracks();
+    tracks
+        .first()
+        .and_then(|t| t.get("profile_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| db.get_setting("active_profile_id"))
+        .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string())
+}
+
+fn parse_watchlist_keywords(settings: &HashMap<String, String>) -> Vec<String> {
+    if let Some(raw) = settings.get("watchlist_keywords") {
+        let list = parse_keyword_list(raw);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Some(raw) = settings.get("patrol_keywords") {
+        let list = parse_keyword_list(raw);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Some(q) = settings.get("search_query").or_else(|| settings.get("search_keywords")) {
+        let list = parse_keyword_list(q);
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+fn resolve_boss_filter_params(settings: &HashMap<String, String>) -> (String, String, String) {
+    let job_type = if settings.get("boss_fulltime_only").map(|s| s.as_str()) == Some("false") {
+        String::new()
+    } else {
+        "1901".to_string()
+    };
+    let exp_mode = settings
+        .get("filter_exp_mode")
+        .or_else(|| settings.get("experience_mode"))
+        .map(|s| s.as_str())
+        .unwrap_or("all");
+    let experience = match exp_mode {
+        "fresh_1_3" => "108,102,103,104".to_string(),
+        "3_5" => "105".to_string(),
+        _ => String::new(),
+    };
+    let min_k = settings
+        .get("filter_min_salary_k")
+        .or_else(|| settings.get("expected_salary_min_k"))
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let salary = if min_k >= 20 {
+        "406".to_string()
+    } else if min_k >= 10 {
+        "405".to_string()
+    } else if min_k >= 5 {
+        "404".to_string()
+    } else {
+        String::new()
+    };
+    (job_type, experience, salary)
+}
+
+fn pick_match_payload(m: &Value) -> Value {
+    json!({
+        "matched_keywords": m.get("matched_keywords").cloned().unwrap_or(json!([])),
+        "missing_keywords": m.get("missing_keywords").cloned().unwrap_or(json!([])),
+        "missing_must_haves": m.get("missing_must_haves").cloned().unwrap_or(json!([])),
+        "matched_clusters": m.get("matched_clusters").cloned().unwrap_or(json!([])),
+        "dimensions": m.get("dimensions").cloned().unwrap_or(json!({})),
+        "eligibility": m.get("eligibility").cloned().unwrap_or(json!({})),
+        "salary_fit": m.get("salary_fit").cloned().unwrap_or(Value::Null),
+        "apply_advice": m.get("apply_advice").cloned().unwrap_or(json!("REVISE_FIRST")),
+        "advice_label": m.get("advice_label").cloned().unwrap_or(json!("")),
+        "advice_summary": m.get("advice_summary").cloned().unwrap_or(json!("")),
+        "revise_suggestions": m.get("revise_suggestions").cloned().unwrap_or(json!([])),
+        "greeting_templates": m.get("greeting_templates").cloned().unwrap_or(json!([])),
+        "used_llm": m.get("llm_refined").and_then(|v| v.as_bool()).or_else(|| m.get("used_llm").and_then(|v| v.as_bool())).unwrap_or(false),
+        "llm_refined": m.get("llm_refined").cloned().unwrap_or(json!(false)),
+    })
+}
+
+async fn score_and_store_job(
+    state: &AppState,
+    raw_job: &Value,
+    run_web_search: bool,
+    use_llm: bool,
+) -> Result<Value, String> {
+    let settings = state.db.get_settings();
+    let resume = state.db.get_primary_resume();
+    let company_name = raw_job
+        .get("company_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let blacklisted = state.db.check_blacklisted(company_name);
+
+    let mut intel = state.db.get_company_intel(company_name);
+    if run_web_search && intel.is_none() && !company_name.is_empty() && blacklisted.is_none() {
+        let elig = crate::matcher::evaluate_job_eligibility(raw_job, &settings, Some(&resume));
+        if elig.get("eligible").and_then(|v| v.as_bool()).unwrap_or(false) {
+            let (needed, _) = should_trigger_web_search(raw_job);
+            if needed {
+                let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+                let pid = get_active_profile_id(&state.db);
+                let map = search_companies_intel_via_ego(
+                    &state.slots,
+                    custom_bin,
+                    &[company_name.to_string()],
+                    &pid,
+                    |m| state.log_event(m, "info"),
+                )
+                .await;
+                if let Some(found) = map.get(company_name) {
+                    let _ = state.db.upsert_company_intel(found);
+                    intel = Some(found.clone());
+                }
+            }
+        }
+    }
+
+    let risk_mode = settings
+        .get("company_risk_mode")
+        .map(|s| s.as_str())
+        .unwrap_or("balanced");
+    let risk = evaluate_job_risk(raw_job, intel.as_ref(), blacklisted.as_ref(), risk_mode);
+
+    let mut merged = raw_job.clone();
+    if let (Some(m_obj), Some(r_obj)) = (merged.as_object_mut(), risk.as_object()) {
+        for (k, v) in r_obj {
+            m_obj.insert(k.clone(), v.clone());
+        }
+    }
+
+    let mut match_res = match_resume_to_job(&merged, &resume, &settings);
+    if use_llm && is_llm_configured(&settings) {
+        let elig_ok = match_res
+            .pointer("/eligibility/eligible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if elig_ok {
+            let llm_res = refine_match_with_llm(&merged, &resume, &match_res, &settings).await;
+            if llm_res.get("used_llm").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(sc) = llm_res.get("score").and_then(|v| v.as_i64()) {
+                    match_res["match_score"] = json!(sc);
+                }
+                if let Some(gr) = llm_res.get("greeting").and_then(|v| v.as_str()) {
+                    if !gr.trim().is_empty() {
+                        match_res["custom_greeting"] = json!(gr.trim());
+                    }
+                }
+                match_res["llm_refined"] = json!(true);
+            }
+        }
+    }
+
+    let manual_restored = raw_job.get("filter_reason").and_then(|v| v.as_str()) == Some("人工放行");
+    let filter_status = if manual_restored {
+        "PASS".to_string()
+    } else {
+        match_res
+            .pointer("/eligibility/filter_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("PASS")
+            .to_string()
+    };
+    let filter_reason = if manual_restored {
+        "人工放行".to_string()
+    } else {
+        match_res
+            .pointer("/eligibility/filter_reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let apply_advice_raw = match_res
+        .get("apply_advice")
+        .and_then(|v| v.as_str())
+        .unwrap_or("REVISE_FIRST");
+    let apply_advice = if manual_restored && apply_advice_raw == "LOW_FIT" {
+        "REVISE_FIRST"
+    } else {
+        apply_advice_raw
+    };
+
+    let mut to_save = merged;
+    to_save["match_score"] = match_res.get("match_score").cloned().unwrap_or(json!(0));
+    to_save["apply_advice"] = json!(apply_advice);
+    to_save["filter_status"] = json!(filter_status);
+    to_save["filter_reason"] = json!(filter_reason);
+    to_save["match"] = pick_match_payload(&match_res);
+    to_save["tailored_resume"] = match_res.get("tailored_resume").cloned().unwrap_or(json!({}));
+    to_save["custom_greeting"] = match_res.get("custom_greeting").cloned().unwrap_or(json!(""));
+    if let Some(sum) = intel.as_ref().and_then(|i| i.get("summary")).and_then(|v| v.as_str()) {
+        to_save["intel_summary"] = json!(sum);
+    }
+
+    let (id, _) = state.db.upsert_job(&to_save)?;
+    Ok(state.db.get_job_by_id(id).unwrap_or(to_save))
+}
+
+pub fn build_state_payload(state: &AppState) -> Value {
+    let settings = state.db.get_settings();
+    let tracks: Vec<Value> = state
+        .db
+        .get_tracks()
+        .into_iter()
+        .map(|mut t| {
+            let pid = t.get("profile_id").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROFILE_ID);
+            let td = state.db.count_today_deliveries(pid);
+            t["today_delivered"] = json!(td);
+            t
+        })
+        .collect();
+
+    let mut masked_settings = Map::new();
+    for (k, v) in &settings {
+        if k == "llm_api_key" {
+            masked_settings.insert(
+                k.clone(),
+                json!(if v.is_empty() { "" } else { "******" }),
+            );
+        } else {
+            masked_settings.insert(k.clone(), json!(v));
+        }
+    }
+    let has_llm_key = settings
+        .get("llm_api_key")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    masked_settings.insert("has_llm_key".to_string(), json!(has_llm_key));
+
+    let all_jobs = state.db.get_jobs(&JobFilter::default());
+    let smart_tags_raw = settings
+        .get("custom_smart_tags")
+        .or_else(|| settings.get("smart_tags_json"))
+        .map(|s| s.as_str())
+        .unwrap_or("");
+    let smart_tags = parse_smart_tags(smart_tags_raw);
+    let history_map = state.db.get_company_history_map();
+    let blacklist_map = state.db.get_blacklist_map();
+
+    let slim_jobs: Vec<Value> = all_jobs
+        .iter()
+        .map(|j| {
+            let cname = j.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
+            let ncomp = j.get("normalized_company").and_then(|v| v.as_str()).unwrap_or("");
+            let jtitle = j.get("job_title").and_then(|v| v.as_str()).unwrap_or("");
+            let jd_text = j.get("jd_text").and_then(|v| v.as_str()).unwrap_or("");
+            let mquery = j.get("matched_query").and_then(|v| v.as_str()).unwrap_or("");
+            let comm = j.get("commute").cloned().unwrap_or(json!({}));
+
+            let tag_ids: Vec<String> = smart_tags
+                .iter()
+                .filter(|t| matches_smart_tag(jtitle, jd_text, mquery, t))
+                .map(|t| t.id.clone())
+                .collect();
+
+            let hist_key = if !ncomp.is_empty() { ncomp } else { cname };
+            let comp_hist = history_map.get(hist_key).cloned().unwrap_or_default();
+            let is_bl = (!ncomp.is_empty() && blacklist_map.contains_key(ncomp))
+                || blacklist_map.values().any(|b| b.get("company_name").and_then(|v| v.as_str()) == Some(cname));
+
+            let matched_kws: Vec<Value> = j
+                .pointer("/match/matched_keywords")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().take(8).cloned().collect())
+                .unwrap_or_default();
+
+            json!({
+                "id": j.get("id").cloned().unwrap_or(json!(0)),
+                "external_id": j.get("external_id").cloned().unwrap_or(Value::Null),
+                "job_title": jtitle,
+                "company_name": cname,
+                "normalized_company": ncomp,
+                "scale": j.get("scale").cloned().unwrap_or(json!("")),
+                "financing": j.get("financing").cloned().unwrap_or(json!("")),
+                "industry": j.get("industry").cloned().unwrap_or(json!("")),
+                "city": j.get("city").cloned().unwrap_or(json!("")),
+                "area_district": j.get("area_district").cloned().unwrap_or(json!("")),
+                "work_address": j.get("work_address").cloned().unwrap_or(json!("")),
+                "recruiter_title": j.get("recruiter_title").cloned().unwrap_or(json!("")),
+                "recruiter_name": j.get("recruiter_name").cloned().unwrap_or(json!("")),
+                "recruiter_active": j.get("recruiter_active").cloned().unwrap_or(json!("")),
+                "salary_range": j.get("salary_range").cloned().unwrap_or(json!("")),
+                "experience_req": j.get("experience_req").cloned().unwrap_or(json!("")),
+                "education_req": j.get("education_req").cloned().unwrap_or(json!("")),
+                "job_url": j.get("job_url").cloned().unwrap_or(json!("")),
+                "source_profile_id": j.get("source_profile_id").cloned().unwrap_or(json!("")),
+                "assigned_profile_id": j.get("assigned_profile_id").cloned().unwrap_or(Value::Null),
+                "risk_score": j.get("risk_score").cloned().unwrap_or(json!(10)),
+                "zone": j.get("zone").cloned().unwrap_or(json!("GREEN")),
+                "recommended_track": j.get("recommended_track").cloned().unwrap_or(json!("常规直投")),
+                "manual_track": j.get("manual_track").cloned().unwrap_or(Value::Null),
+                "match_score": j.get("match_score").cloned().unwrap_or(json!(0)),
+                "matched_query": mquery,
+                "apply_advice": j.get("apply_advice").cloned().unwrap_or(json!("REVISE_FIRST")),
+                "filter_status": j.get("filter_status").cloned().unwrap_or(json!("PASS")),
+                "filter_reason": j.get("filter_reason").cloned().unwrap_or(json!("")),
+                "status": j.get("status").cloned().unwrap_or(json!("NEW")),
+                "notes": j.get("notes").cloned().unwrap_or(json!("")),
+                "platform": j.get("platform").cloned().unwrap_or(json!("boss")),
+                "platform_stage": j.get("platform_stage").cloned().unwrap_or(json!("")),
+                "last_synced_at": j.get("last_synced_at").cloned().unwrap_or(json!("")),
+                "external_meta": j.get("external_meta").cloned().unwrap_or(json!({})),
+                "boss_unread_count": j.get("boss_unread_count").cloned().unwrap_or(json!(0)),
+                "boss_stage": j.get("boss_stage").cloned().unwrap_or(json!("")),
+                "is_favorite": j.get("is_favorite").cloned().unwrap_or(json!(false)),
+                "is_voice_outbound": is_voice_outbound_job(j),
+                "smart_tag_ids": tag_ids,
+                "jd_snippet": jd_text.chars().take(260).collect::<String>(),
+                "created_at": j.get("created_at").cloned().unwrap_or(json!("")),
+                "updated_at": j.get("updated_at").cloned().unwrap_or(json!("")),
+                "commute": if comm.get("status").is_some() { comm } else { json!({}) },
+                "match": {
+                    "apply_advice": j.pointer("/match/apply_advice").cloned().unwrap_or_else(|| j.get("apply_advice").cloned().unwrap_or(json!("REVISE_FIRST"))),
+                    "advice_label": j.pointer("/match/advice_label").cloned().unwrap_or(json!("")),
+                    "salary_fit": j.pointer("/match/salary_fit").cloned().unwrap_or(Value::Null),
+                    "matched_keywords": matched_kws,
+                },
+                "tailored_resume": {
+                    "image_delivery": j.pointer("/tailored_resume/image_delivery").cloned().unwrap_or(json!("NONE")),
+                },
+                "chat_messages": j.get("chat_messages").cloned().unwrap_or(json!([])),
+                "company_history": comp_hist,
+                "blacklisted": is_bl,
+            })
+        })
+        .collect();
+
+    let smart_tags_json: Vec<Value> = smart_tags
+        .iter()
+        .map(|t| json!({ "id": t.id, "label": t.label, "keywords": t.keywords }))
+        .collect();
+
+    let recent_events = state.recent_logs.lock().unwrap().clone();
+
+    json!({
+        "version": get_current_version(),
+        "settings": Value::Object(masked_settings),
+        "llmConfigured": is_llm_configured(&settings),
+        "defaultFollowupPrompt": DEFAULT_FOLLOWUP_PROMPT,
+        "tracks": tracks,
+        "resumes": state.db.get_all_resumes(),
+        "resume_image": state.db.get_resume_image_meta(),
+        "jobs": slim_jobs,
+        "blacklist": state.db.list_blacklist(),
+        "funnel": state.db.get_funnel_stats(None),
+        "patrol_runs": state.db.list_patrol_runs(25),
+        "scrape_telemetry": state.db.get_scrape_telemetry(),
+        "logs": state.db.list_delivery_logs(400),
+        "platform_defs": PLATFORM_DEFS.iter().map(|d| json!({ "platform": d.platform, "label": d.label, "short_label": d.short_label })).collect::<Vec<_>>(),
+        "platforms_status": state.db.get_platform_sync_states(),
+        "unnotified_events": state.db.list_sync_events_filtered(true, None, 50),
+        "recentEvents": recent_events,
+        "activeLock": state.slots.get_active_summary(),
+        "patrolRunning": state.patrol_running.load(Ordering::Relaxed),
+        "defaultWatchlist": parse_watchlist_keywords(&settings),
+        "profile_presets": serialize_profile_presets(),
+        "city_options": BOSS_CITY_OPTIONS.iter().map(|c| json!({ "code": c.code, "name": c.name })).collect::<Vec<_>>(),
+        "llm_presets": llm_provider_presets(),
+        "risk_modes": company_risk_modes(),
+        "exp_modes": experience_mode_options(),
+        "smart_tags": smart_tags_json,
+        "os_info": { "platform": std::env::consts::OS, "arch": std::env::consts::ARCH },
+    })
+}
+
+pub fn find_chrome_executable() -> Option<String> {
+    let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
+        let pf = std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".into());
+        let pf86 = std::env::var("PROGRAMFILES(X86)").unwrap_or_else(|_| "C:\\Program Files (x86)".into());
+        let local = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("C:\\Users\\Default\\AppData\\Local"));
+        vec![
+            PathBuf::from(&pf).join("Google\\Chrome\\Application\\chrome.exe"),
+            PathBuf::from(&pf86).join("Google\\Chrome\\Application\\chrome.exe"),
+            local.join("Google\\Chrome\\Application\\chrome.exe"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+    } else {
+        vec![
+            PathBuf::from("/usr/bin/google-chrome"),
+            PathBuf::from("/usr/bin/google-chrome-stable"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/usr/bin/chromium-browser"),
+        ]
+    };
+
+    for c in candidates {
+        if c.exists() {
+            return Some(c.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+pub fn open_url_in_google_chrome(target_url: &str) -> Result<Value, String> {
+    if let Some(chrome_bin) = find_chrome_executable() {
+        Command::new(&chrome_bin)
+            .arg(target_url)
+            .spawn()
+            .map_err(|e| format!("启动 Chrome 失败: {e}"))?;
+        return Ok(json!({ "browser": "Google Chrome", "url": target_url }));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", target_url])
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(target_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = Command::new("xdg-open").arg(target_url).spawn();
+    }
+
+    Ok(json!({ "browser": "系统默认浏览器", "url": target_url }))
+}
+
+pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Value, String> {
+    if state.patrol_running.swap(true, Ordering::SeqCst) {
+        return Err("已有巡检任务正在执行中，请稍候".to_string());
+    }
+    let res = run_daily_patrol_inner(state, opts).await;
+    state.patrol_running.store(false, Ordering::SeqCst);
+    res
+}
+
+async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<Value, String> {
+    let settings = state.db.get_settings();
+    let tracks = state.db.get_tracks();
+    let profile_id = opts
+        .get("profileId")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| get_active_profile_id(&state.db));
+
+    let breaker_active = tracks
+        .iter()
+        .find(|t| t.get("profile_id").and_then(|v| v.as_str()) == Some(&profile_id))
+        .and_then(|t| t.get("breaker_active"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if breaker_active {
+        return Err(format!(
+            "账号 {profile_id} 今日曾触发安全验证，已熔断暂停巡检"
+        ));
+    }
+
+    let keywords: Vec<String> = if let Some(arr) = opts.get("keywords").and_then(|v| v.as_array()) {
+        arr.iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        parse_watchlist_keywords(&settings)
+    };
+    if keywords.is_empty() {
+        return Err("请先设置巡检关键词或先完成初始配置向导".to_string());
+    }
+
+    let city = opts
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .or_else(|| settings.get("search_city").cloned())
+        .unwrap_or_else(|| "100010000".to_string());
+    let city_obj = find_boss_city_by_code(&city);
+    let target_city_name = city_obj
+        .map(|c| c.name.to_string())
+        .or_else(|| settings.get("search_city_name").cloned())
+        .unwrap_or_default();
+
+    let max_per_kw = opts
+        .get("maxPerKeyword")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(8)
+        .clamp(1, 25);
+    let min_hr_active = opts
+        .get("minHrActive")
+        .and_then(|v| v.as_str())
+        .or_else(|| settings.get("min_hr_active").map(|s| s.as_str()))
+        .unwrap_or("week");
+
+    let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+    let (job_type, experience, salary) = resolve_boss_filter_params(&settings);
+    let preset = settings.get("job_profile_preset").map(|s| s.as_str()).unwrap_or("general");
+    let exclude_non_qa = preset == "qa_ai" && settings.get("filter_exclude_non_qa").map(|s| s.as_str()) != Some("false");
+    let custom_exclude = parse_keyword_list(
+        settings
+            .get("custom_exclude_keywords")
+            .or_else(|| settings.get("exclude_keywords"))
+            .map(|s| s.as_str())
+            .unwrap_or(""),
+    );
+    let filter_min_k = settings
+        .get("filter_min_salary_k")
+        .or_else(|| settings.get("expected_salary_min_k"))
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let exclude_intern = settings.get("filter_exclude_intern").map(|s| s.as_str()) != Some("false");
+
+    let known_ids = state.db.list_known_external_ids();
+    let started_at = now_iso();
+    let mut total_scanned = 0usize;
+    let mut total_new = 0usize;
+    let mut total_kept = 0usize;
+    let mut total_filtered = 0usize;
+    let mut details: Vec<Value> = Vec::new();
+    let mut verification_hit: Option<Value> = None;
+
+    for (idx, kw) in keywords.iter().enumerate() {
+        state.emit_event(
+            "patrol-progress",
+            json!({ "step": idx + 1, "total": keywords.len(), "keyword": kw, "profileId": profile_id, "savedCount": total_scanned }),
+        );
+        let search_url = build_boss_search_url(kw, &city, &job_type, &experience, &salary);
+        let args = json!({
+            "profileId": profile_id,
+            "searchUrl": search_url,
+            "existingIds": known_ids,
+            "skipExisting": true,
+            "filterMinSalaryK": filter_min_k,
+            "excludeIntern": exclude_intern,
+            "excludeNonQa": exclude_non_qa,
+            "jobProfilePreset": preset,
+            "customExcludeKeywords": custom_exclude,
+            "targetCityName": target_city_name.trim_end_matches('市'),
+            "safeMax": max_per_kw,
+            "safeMinDelay": 4500,
+            "safeMaxDelay": 8500,
+            "maxClickBudget": (max_per_kw + 5).min(45),
+            "minHrActive": min_hr_active,
+        });
+
+        let timeout_secs = ((max_per_kw as u64) + 5) * 28 + 120;
+        let label = format!("巡检采集「{kw}」({profile_id})");
+        let run_res = run_ego_script_in_slot(
+            &state.slots,
+            &profile_id,
+            &label,
+            "PATROL",
+            custom_bin,
+            SCRAPE_BOSS_JS,
+            args,
+            timeout_secs,
+            |line| state.log_event(line, "info"),
+        )
+        .await;
+
+        let Ok((combined, _, aborted)) = run_res else {
+            let err_msg = run_res.unwrap_err();
+            state.log_event(&format!("巡检关键词「{kw}」失败: {err_msg}"), "warn");
+            continue;
+        };
+
+        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "jobs": [] }));
+        let st = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
+        let jobs = parsed
+            .get("jobs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut kw_kept = 0usize;
+        for mut item in jobs {
+            item["matched_query"] = json!(kw);
+            item["source_profile_id"] = json!(profile_id);
+            if let Ok(saved) = score_and_store_job(state, &item, false, false).await {
+                total_scanned += 1;
+                total_new += 1;
+                if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
+                    total_kept += 1;
+                    kw_kept += 1;
+                } else {
+                    total_filtered += 1;
+                }
+            }
+        }
+        details.push(json!({ "keyword": kw, "kept": kw_kept }));
+
+        if st == "VERIFICATION_REQUIRED" {
+            state.db.set_track_breaker(&profile_id, "巡检采集过程中触发安全验证");
+            verification_hit = Some(parsed.clone());
+            state.emit_event("verification", parsed);
+            break;
+        }
+        if aborted {
+            break;
+        }
+    }
+
+    let status_str = if verification_hit.is_some() { "VERIFICATION_REQUIRED" } else { "OK" };
+    let summary_text = format!("巡检 {} 词 · 扫描 {} · 精选 {} · 过滤 {}", keywords.len(), total_scanned, total_kept, total_filtered);
+    let _ = state.db.insert_patrol_run(&json!({
+        "run_date": today_date_str(),
+        "mode": "PATROL",
+        "profiles": [profile_id],
+        "keywords": keywords,
+        "planned_quota": max_per_kw * (keywords.len() as i64),
+        "scanned_count": total_scanned,
+        "new_count": total_new,
+        "kept_count": total_kept,
+        "filtered_count": total_filtered,
+        "status": status_str,
+        "summary": summary_text,
+        "details": details,
+        "started_at": started_at,
+        "finished_at": now_iso(),
+    }));
+    state.emit_event("patrol-progress", json!({ "done": true }));
+
+    if let Some(vh) = verification_hit {
+        return Ok(json!({
+            "status": "VERIFICATION_REQUIRED",
+            "taskSpaceId": vh.get("taskSpaceId").cloned().unwrap_or(Value::Null),
+            "url": vh.get("url").cloned().unwrap_or(json!("")),
+            "scanned": total_scanned,
+            "savedCount": total_scanned,
+            "kept": total_kept,
+            "summary": summary_text,
+        }));
+    }
+
+    Ok(json!({
+        "status": "OK",
+        "scanned": total_scanned,
+        "savedCount": total_scanned,
+        "kept": total_kept,
+        "filtered": total_filtered,
+        "summary": summary_text,
+    }))
+}
+
+pub async fn dispatch(
+    state: Arc<AppState>,
+    method: &str,
+    raw_path: &str,
+    body_str: &str,
+) -> ApiResponse {
+    let m = method.to_uppercase();
+    let (pathname, query_str) = match raw_path.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (raw_path.to_string(), String::new()),
+    };
+
+    let query_params: HashMap<String, String> = url::form_urlencoded::parse(query_str.as_bytes())
+        .into_owned()
+        .collect();
+
+    let body: Value = if body_str.trim().is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(body_str).unwrap_or_else(|_| json!({}))
+    };
+
+    // GET /api/health
+    if m == "GET" && pathname == "/api/health" {
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "version": get_current_version(),
+            "runtime": "rust-tauri-native",
+            "db_path": state.db.db_path.to_string_lossy().to_string(),
+        }));
+    }
+
+    // GET /api/state
+    if m == "GET" && pathname == "/api/state" {
+        return ApiResponse::ok(build_state_payload(&state));
+    }
+
+    // GET /api/preflight
+    if m == "GET" && pathname == "/api/preflight" {
+        let settings = state.db.get_settings();
+        let probe = query_params.get("probeProfiles").map(|s| s == "1").unwrap_or(false);
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let ego = check_ego_environment(&state.slots, custom_bin, probe).await;
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "os": { "platform": std::env::consts::OS, "arch": std::env::consts::ARCH },
+            "runtime": { "engine": "rust-native", "ok": true },
+            "chrome_detected": find_chrome_executable().is_some(),
+            "ego": ego,
+            "llm": {
+                "configured": is_llm_configured(&settings),
+                "base_url": settings.get("llm_base_url").cloned().unwrap_or_default(),
+                "model": settings.get("llm_model").cloned().unwrap_or_default(),
+            },
+            "profile": {
+                "onboarding_completed": settings.get("onboarding_completed").map(|s| s == "true").unwrap_or(false),
+                "preset": settings.get("job_profile_preset").cloned().unwrap_or_else(|| "general".to_string()),
+                "risk_mode": settings.get("company_risk_mode").cloned().unwrap_or_else(|| "balanced".to_string()),
+            }
+        }));
+    }
+
+    // GET /api/ego/profiles
+    if m == "GET" && pathname == "/api/ego/profiles" {
+        let settings = state.db.get_settings();
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let ego = check_ego_environment(&state.slots, custom_bin, true).await;
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "profiles": ego.get("profiles").cloned().unwrap_or(json!([])),
+        }));
+    }
+
+    // GET /api/export
+    if m == "GET" && pathname == "/api/export" {
+        return ApiResponse::ok(json!({
+            "exported_at": now_iso(),
+            "version": get_current_version(),
+            "jobs": state.db.get_jobs(&JobFilter::default()),
+            "blacklist": state.db.list_blacklist(),
+            "logs": state.db.list_delivery_logs(500),
+            "patrol_runs": state.db.list_patrol_runs(100),
+        }));
+    }
+
+    // GET /api/update/check
+    if m == "GET" && pathname == "/api/update/check" {
+        let settings = state.db.get_settings();
+        let repo = settings
+            .get("github_repo")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(DEFAULT_GITHUB_REPO);
+        match check_github_update(Some(repo)).await {
+            Ok(info) => return ApiResponse::ok(info),
+            Err(e) => return ApiResponse::err(500, e),
+        }
+    }
+
+    // POST /api/update/apply
+    if m == "POST" && pathname == "/api/update/apply" {
+        let direct_url = body.get("download_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let direct_name = body.get("file_name").and_then(|v| v.as_str()).unwrap_or("OfferRouter-update").trim().to_string();
+        let (dl_url, fname) = if !direct_url.is_empty() {
+            (direct_url, direct_name)
+        } else {
+            let settings = state.db.get_settings();
+            let repo = settings
+                .get("github_repo")
+                .map(|s| s.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(DEFAULT_GITHUB_REPO);
+            let info = match check_github_update(Some(repo)).await {
+                Ok(v) => v,
+                Err(e) => return ApiResponse::err(500, e),
+            };
+            let Some(asset) = info.get("asset").filter(|v| v.is_object()) else {
+                return ApiResponse::err(404, "未找到适配当前操作系统的安装包");
+            };
+            (
+                asset.get("download_url").or_else(|| asset.get("browser_download_url")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                asset.get("name").and_then(|v| v.as_str()).unwrap_or("OfferRouter-update").to_string(),
+            )
+        };
+        if dl_url.is_empty() {
+            return ApiResponse::err(400, "安装包下载地址为空");
+        }
+        let state_ev = state.clone();
+        match download_and_prepare_update(&dl_url, &fname, &state.db.data_dir, |dl, total| {
+            let pct = if total > 0 { ((dl as f64 / total as f64) * 100.0).round() as u64 } else { 0 };
+            state_ev.emit_event(
+                "update-progress",
+                json!({ "downloaded": dl, "total": total, "percent": pct }),
+            );
+        })
+        .await
+        {
+            Ok(path) => match launch_update_installer(&path) {
+                Ok(res) => return ApiResponse::ok(res),
+                Err(e) => return ApiResponse::err(500, e),
+            },
+            Err(e) => return ApiResponse::err(500, e),
+        }
+    }
+
+    // POST /api/profile/apply-preset
+    if m == "POST" && pathname == "/api/profile/apply-preset" {
+        let preset_key = body
+            .get("job_profile_preset")
+            .and_then(|v| v.as_str())
+            .unwrap_or("general")
+            .trim();
+        let preset = get_job_profile_preset(preset_key);
+        let risk_mode = match body.get("company_risk_mode").and_then(|v| v.as_str()) {
+            Some(r @ ("balanced" | "big_tech" | "strict_bgcheck")) => r,
+            _ => "balanced",
+        };
+        let watch_arr: Vec<String> = match body.get("watchlist_keywords") {
+            Some(Value::String(s)) => parse_keyword_list(s),
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            _ => preset.default_watchlist.iter().map(|s| s.to_string()).collect(),
+        };
+        let expected_arr: Vec<String> = match body.get("expected_cities") {
+            Some(Value::String(s)) => parse_keyword_list(s),
+            Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+            _ => Vec::new(),
+        };
+        let first_city_obj = expected_arr.first().and_then(|c| find_boss_city_by_name(c));
+        let explicit_city_obj = body
+            .get("search_city")
+            .and_then(|v| v.as_str())
+            .and_then(find_boss_city_by_code);
+        let target_city_code = explicit_city_obj
+            .or(first_city_obj)
+            .map(|c| c.code)
+            .unwrap_or("100010000");
+        let target_city_name = explicit_city_obj
+            .or(first_city_obj)
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| expected_arr.first().cloned().unwrap_or_else(|| "全国".to_string()));
+
+        let smart_tags_val = match body.get("custom_smart_tags") {
+            Some(v) if !v.is_null() => {
+                let raw = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                serde_json::to_string(&parse_smart_tags(&raw)).unwrap_or_else(|_| "[]".to_string())
+            }
+            _ => {
+                let list: Vec<Value> = preset
+                    .default_smart_tags
+                    .iter()
+                    .map(|t| json!({ "id": t.id, "label": t.label, "keywords": t.keywords }))
+                    .collect();
+                serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string())
+            }
+        };
+
+        let mut patch = Map::new();
+        patch.insert("job_profile_preset".into(), json!(preset.key));
+        patch.insert("job_profile_key".into(), json!(preset.key));
+        patch.insert("company_risk_mode".into(), json!(risk_mode));
+        patch.insert("onboarding_completed".into(), json!("true"));
+        patch.insert("watchlist_keywords".into(), json!(serde_json::to_string(&watch_arr).unwrap_or_else(|_| "[]".into())));
+        patch.insert("search_query".into(), json!(watch_arr.first().cloned().unwrap_or_default()));
+        patch.insert("search_city".into(), json!(target_city_code));
+        patch.insert("search_city_name".into(), json!(target_city_name));
+        patch.insert("expected_cities".into(), json!(serde_json::to_string(&expected_arr).unwrap_or_else(|_| "[]".into())));
+        let ex_intern = body.get("filter_exclude_intern").and_then(|v| v.as_bool()).unwrap_or(true);
+        let ex_off = body.get("filter_exclude_off_domain").and_then(|v| v.as_bool()).unwrap_or(true);
+        patch.insert("filter_exclude_intern".into(), json!(if ex_intern { "true" } else { "false" }));
+        patch.insert("filter_exclude_non_qa".into(), json!(if preset.key == "qa_ai" && ex_off { "true" } else { "false" }));
+        patch.insert("filter_exclude_off_domain".into(), json!(if ex_off { "true" } else { "false" }));
+        let ex_remote = !expected_arr.is_empty() && !expected_arr.iter().any(|c| c == "全国");
+        patch.insert("filter_exclude_remote".into(), json!(if ex_remote { "true" } else { "false" }));
+        patch.insert("filter_min_salary_k".into(), json!(body.get("filter_min_salary_k").and_then(|v| v.as_i64()).unwrap_or(0).max(0).to_string()));
+        patch.insert("target_salary_min_k".into(), json!(body.get("target_salary_min_k").and_then(|v| v.as_i64()).unwrap_or(0).max(0).to_string()));
+        patch.insert("target_salary_max_k".into(), json!(body.get("target_salary_max_k").and_then(|v| v.as_i64()).unwrap_or(0).max(0).to_string()));
+        patch.insert("filter_exp_mode".into(), json!(body.get("filter_exp_mode").and_then(|v| v.as_str()).unwrap_or("all")));
+        patch.insert("home_address".into(), json!(body.get("home_address").and_then(|v| v.as_str()).unwrap_or("").trim()));
+        let home_city = body
+            .get("home_city")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if target_city_name == "全国" { String::new() } else { target_city_name.clone() });
+        patch.insert("home_city".into(), json!(home_city));
+        patch.insert("custom_include_keywords".into(), json!(body.get("custom_include_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
+        patch.insert("custom_exclude_keywords".into(), json!(body.get("custom_exclude_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
+        patch.insert("custom_smart_tags".into(), json!(smart_tags_val));
+
+        if let Some(u) = body.get("llm_base_url").and_then(|v| v.as_str()) {
+            patch.insert("llm_base_url".into(), json!(u.trim()));
+        }
+        if let Some(m_name) = body.get("llm_model").and_then(|v| v.as_str()) {
+            patch.insert("llm_model".into(), json!(m_name.trim()));
+        }
+        if let Some(k) = body.get("llm_api_key").and_then(|v| v.as_str()) {
+            if !k.trim().is_empty() && k.trim() != "******" {
+                patch.insert("llm_api_key".into(), json!(k.trim()));
+            }
+        }
+        let _ = state.db.set_settings_map(&patch);
+
+        if body.get("profile_id").is_some() || body.get("profile_name").is_some() || body.get("daily_limit").is_some() {
+            let mut tr = state.db.get_tracks().into_iter().next().unwrap_or_else(|| json!({ "track_key": "A" }));
+            if let Some(pid) = body.get("profile_id").and_then(|v| v.as_str()) {
+                tr["profile_id"] = json!(pid.trim());
+            }
+            if let Some(pname) = body.get("profile_name").and_then(|v| v.as_str()) {
+                tr["profile_name"] = json!(pname.trim());
+            }
+            if let Some(dl) = body.get("daily_limit").and_then(|v| v.as_i64()) {
+                tr["daily_limit"] = json!(dl.clamp(1, DEFAULT_DAILY_LIMIT));
+            }
+            let _ = state.db.upsert_track(&tr);
+        }
+
+        if body.get("resume_summary").is_some() || body.get("resume_skills").is_some() || body.get("resume_years_label").is_some() {
+            let mut cur = state.db.get_primary_resume();
+            if let Some(s) = body.get("resume_summary").and_then(|v| v.as_str()) {
+                cur["summary"] = json!(s.trim());
+            }
+            if let Some(y) = body.get("resume_years_label").and_then(|v| v.as_str()) {
+                cur["years_label"] = json!(y.trim());
+            }
+            if let Some(sk) = body.get("resume_skills") {
+                let raw = match sk {
+                    Value::String(s) => parse_keyword_list(s),
+                    Value::Array(a) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+                    _ => Vec::new(),
+                };
+                cur["skills"] = json!(raw);
+            }
+            if cur.get("source").and_then(|v| v.as_str()) == Some("template") {
+                cur["source"] = json!("manual");
+            }
+            let tkey = cur.get("track_key").and_then(|v| v.as_str()).unwrap_or("A").to_string();
+            let _ = state.db.upsert_resume(&tkey, &cur);
+        }
+
+        if body.get("recalculate").and_then(|v| v.as_bool()).unwrap_or(true) {
+            let jobs = state.db.get_jobs(&JobFilter::default());
+            for j in jobs {
+                let _ = score_and_store_job(&state, &j, false, false).await;
+            }
+        }
+
+        state.log_event(&format!("已应用岗位配置模板「{}」（风控模式：{}）", preset.label, risk_mode), "info");
+        return ApiResponse::ok(json!({ "ok": true, "preset": preset.key, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/settings
+    if m == "POST" && pathname == "/api/settings" {
+        if let Some(obj) = body.as_object() {
+            let mut patch = obj.clone();
+            if let Some(Value::String(k)) = patch.get("llm_api_key") {
+                if k == "******" {
+                    patch.remove("llm_api_key");
+                }
+            }
+            let _ = state.db.set_settings_map(&patch);
+        }
+        state.log_event("已保存设置", "info");
+        return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/settings/test-llm
+    if m == "POST" && pathname == "/api/settings/test-llm" {
+        let mut settings = state.db.get_settings();
+        if let Some(u) = body.get("llm_base_url").and_then(|v| v.as_str()) {
+            if !u.trim().is_empty() { settings.insert("llm_base_url".into(), u.trim().into()); }
+        }
+        if let Some(md) = body.get("llm_model").and_then(|v| v.as_str()) {
+            if !md.trim().is_empty() { settings.insert("llm_model".into(), md.trim().into()); }
+        }
+        if let Some(k) = body.get("llm_api_key").and_then(|v| v.as_str()) {
+            if !k.trim().is_empty() && k.trim() != "******" {
+                settings.insert("llm_api_key".into(), k.trim().into());
+            }
+        }
+        match test_llm_connection(&settings).await {
+            Ok(r) => return ApiResponse::ok(r),
+            Err(e) => return ApiResponse::err(400, e),
+        }
+    }
+
+    // Blacklist routes
+    if m == "GET" && pathname == "/api/blacklist" {
+        return ApiResponse::ok(json!({ "blacklist": state.db.list_blacklist() }));
+    }
+    if m == "POST" && pathname == "/api/blacklist" {
+        let text = body
+            .get("company_name")
+            .or_else(|| body.get("text"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let reason = body.get("reason").and_then(|v| v.as_str()).unwrap_or("手动拉黑");
+        let names = parse_keyword_list(text);
+        if names.is_empty() {
+            return ApiResponse::err(400, "请输入要拉黑的公司名称");
+        }
+        for name in &names {
+            let _ = state.db.add_blacklist(name, reason);
+        }
+        state.log_event(&format!("🚫 已拉黑企业：{}", names.join("、")), "info");
+        return ApiResponse::ok(json!({ "ok": true, "added": names.len(), "state": build_state_payload(&state) }));
+    }
+    if m == "DELETE" {
+        if let Some(caps) = Regex::new(r"^/api/blacklist/(\d+)$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let _ = state.db.remove_blacklist(id);
+            return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+        }
+    }
+
+    // Track routes
+    if m == "POST" && pathname == "/api/tracks/swap" {
+        return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+    }
+    if m == "POST" {
+        if let Some(caps) = Regex::new(r"^/api/tracks/([^/]+)/clear-breaker$").unwrap().captures(&pathname) {
+            let tkey = &caps[1];
+            let pid = state
+                .db
+                .get_tracks()
+                .into_iter()
+                .find(|t| t.get("track_key").and_then(|v| v.as_str()) == Some(tkey))
+                .and_then(|t| t.get("profile_id").and_then(|v| v.as_str()).map(String::from));
+            state.db.clear_track_breaker(pid.as_deref());
+            state.log_event("已手动解除主力账号今日防封熔断", "info");
+            return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+        }
+        if let Some(caps) = Regex::new(r"^/api/tracks/([^/]+)$").unwrap().captures(&pathname) {
+            let tkey = &caps[1];
+            if tkey == "sync-phones" {
+                let tracks = state.db.get_tracks();
+                let settings = state.db.get_settings();
+                let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+                let mut updated = Vec::new();
+                for mut tr in tracks {
+                    let pid = tr.get("profile_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if pid.is_empty() { continue; }
+                    if let Ok((combined, _, _)) = run_ego_script_in_slot(
+                        &state.slots,
+                        &pid,
+                        &format!("识别 Boss 绑定手机号 ({pid})"),
+                        "INTERACTIVE",
+                        custom_bin,
+                        FETCH_PHONE_JS,
+                        json!({ "profileId": pid }),
+                        45,
+                        |l| state.log_event(l, "info"),
+                    ).await {
+                        if let Ok(p) = parse_marked_json(&combined) {
+                            if let Some(phone) = p.get("phone").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                tr["profile_name"] = json!(phone);
+                                let _ = state.db.upsert_track(&tr);
+                                updated.push(json!({ "track_key": tr["track_key"], "phone": phone }));
+                            }
+                        }
+                    }
+                }
+                return ApiResponse::ok(json!({ "ok": true, "updated": updated, "state": build_state_payload(&state) }));
+            }
+
+            let mut existing = state
+                .db
+                .get_tracks()
+                .into_iter()
+                .find(|t| t.get("track_key").and_then(|v| v.as_str()) == Some(tkey))
+                .unwrap_or_else(|| json!({ "track_key": tkey }));
+            if let Some(obj) = body.as_object() {
+                for (k, v) in obj {
+                    existing[k] = v.clone();
+                }
+            }
+            if let Some(dl) = existing.get("daily_limit").and_then(|v| v.as_i64()) {
+                existing["daily_limit"] = json!(dl.clamp(1, DEFAULT_DAILY_LIMIT));
+            }
+            let _ = state.db.upsert_track(&existing);
+            return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+        }
+    }
+
+    // Resume routes
+    if m == "POST" {
+        if let Some(caps) = Regex::new(r"^/api/resumes/([^/]+)/sync$").unwrap().captures(&pathname) {
+            let tkey = &caps[1];
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = body
+                .get("profileId")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| get_active_profile_id(&state.db));
+
+            match run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("同步 Boss 在线简历 ({pid})"),
+                "INTERACTIVE",
+                custom_bin,
+                SYNC_RESUME_JS,
+                json!({ "profileId": pid, "trackKey": tkey }),
+                60,
+                |l| state.log_event(l, "info"),
+            )
+            .await
+            {
+                Ok((combined, _, _)) => {
+                    let parsed = match parse_marked_json(&combined) {
+                        Ok(v) => v,
+                        Err(e) => return ApiResponse::err(500, e),
+                    };
+                    if parsed.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+                        state.db.set_track_breaker(&pid, "同步简历时触发安全验证");
+                        state.emit_event("verification", parsed.clone());
+                        return ApiResponse::accepted(json!({
+                            "status": "VERIFICATION_REQUIRED",
+                            "taskSpaceId": parsed.get("taskSpaceId").cloned().unwrap_or(Value::Null),
+                            "url": parsed.get("url").cloned().unwrap_or(json!("")),
+                            "message": parsed.get("message").cloned().unwrap_or(json!("需要登录验证")),
+                            "state": build_state_payload(&state),
+                        }));
+                    }
+                    let preset = settings.get("job_profile_preset").map(|s| s.as_str()).unwrap_or("general");
+                    let cand_years = settings.get("candidate_years").map(|s| s.as_str()).unwrap_or("");
+                    let norm_resume = normalize_parsed_resume(
+                        parsed.get("parsed").unwrap_or(&json!({})),
+                        tkey,
+                        preset,
+                        cand_years,
+                    );
+                    let _ = state.db.upsert_resume(tkey, &norm_resume);
+                    state.log_event("✅ 已从 Boss 在线简历同步并结构化入库", "info");
+                    return ApiResponse::ok(json!({
+                        "ok": true,
+                        "resume": state.db.get_resume(tkey).unwrap_or(norm_resume),
+                        "state": build_state_payload(&state),
+                    }));
+                }
+                Err(e) => return ApiResponse::err(500, e),
+            }
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/resumes/([^/]+)$").unwrap().captures(&pathname) {
+            let tkey = &caps[1];
+            let mut merged = state.db.get_resume(tkey).unwrap_or_else(|| json!({ "track_key": tkey }));
+            if let Some(obj) = body.as_object() {
+                for (k, v) in obj {
+                    merged[k] = v.clone();
+                }
+            }
+            merged["source"] = json!("manual_edit");
+            let _ = state.db.upsert_resume(tkey, &merged);
+            state.log_event("已更新简历内容", "info");
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "resume": state.db.get_resume(tkey).unwrap_or(merged),
+                "state": build_state_payload(&state),
+            }));
+        }
+    }
+
+    // Resume image base64 data (pure IPC replacement for /api/resume-image)
+    if m == "GET" && (pathname == "/api/resume-image-data" || pathname == "/api/resume-image") {
+        let meta = state.db.get_resume_image_meta();
+        if !meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return ApiResponse::err(404, "尚未配置图片简历");
+        }
+        let fp = meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("");
+        match fs::read(fp) {
+            Ok(bytes) => {
+                let lower = fp.to_lowercase();
+                let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                    "image/jpeg"
+                } else if lower.ends_with(".webp") {
+                    "image/webp"
+                } else {
+                    "image/png"
+                };
+                let b64 = BASE64.encode(&bytes);
+                return ApiResponse::ok(json!({
+                    "ok": true,
+                    "mime": mime,
+                    "dataUrl": format!("data:{mime};base64,{b64}"),
+                    "bytes": bytes.len(),
+                }));
+            }
+            Err(e) => return ApiResponse::err(404, format!("读取图片简历失败: {e}")),
+        }
+    }
+
+    // POST /api/resume-assets/upload
+    if m == "POST" && pathname == "/api/resume-assets/upload" {
+        let raw_name = body.get("filename").and_then(|v| v.as_str()).unwrap_or("resume.pdf").trim();
+        let raw_b64 = body.get("dataBase64").and_then(|v| v.as_str()).unwrap_or("");
+        let clean_b64 = if let Some((_, rest)) = raw_b64.split_once("base64,") { rest } else { raw_b64 };
+        if clean_b64.trim().is_empty() {
+            return ApiResponse::err(400, "未收到文件内容");
+        }
+        let Ok(bytes) = BASE64.decode(clean_b64.trim()) else {
+            return ApiResponse::err(400, "Base64 内容解码失败");
+        };
+        let lower = raw_name.to_lowercase();
+        if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp") {
+            let target_name = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+                "resume-image.jpg"
+            } else {
+                "resume-image.png"
+            };
+            let out_img = state.db.resume_assets_dir.join(target_name);
+            if let Err(e) = fs::write(&out_img, &bytes) {
+                return ApiResponse::err(500, format!("保存图片失败: {e}"));
+            }
+            let meta = state.db.save_resume_image_meta(raw_name, target_name, bytes.len() as u64, 0, 0);
+            state.log_event(&format!("已上传图片简历：{raw_name}"), "info");
+            return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
+        }
+        if lower.ends_with(".pdf") {
+            let src_pdf = state.db.resume_assets_dir.join("resume-source.pdf");
+            let out_png = state.db.resume_assets_dir.join("resume-image.png");
+            if let Err(e) = fs::write(&src_pdf, &bytes) {
+                return ApiResponse::err(500, format!("保存 PDF 失败: {e}"));
+            }
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = get_active_profile_id(&state.db);
+            let resume = state.db.get_primary_resume();
+            match run_ego_script_in_slot(
+                &state.slots,
+                "RENDER",
+                "生成高清图片简历",
+                "INTERACTIVE",
+                custom_bin,
+                RENDER_RESUME_IMAGE_JS,
+                json!({
+                    "profileId": pid,
+                    "outputPath": out_png.to_string_lossy().to_string(),
+                    "sourcePdfPath": src_pdf.to_string_lossy().to_string(),
+                    "resumePrintHtml": RESUME_PRINT_HTML,
+                    "printData": { "job": Value::Null, "resume": resume },
+                }),
+                60,
+                |l| state.log_event(l, "info"),
+            ).await {
+                Ok((combined, _, _)) => {
+                    let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({}));
+                    let b = parsed.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let w = parsed.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let h = parsed.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let meta = state.db.save_resume_image_meta(raw_name, "resume-image.png", b, w, h);
+                    return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
+                }
+                Err(e) => return ApiResponse::err(500, e),
+            }
+        }
+        return ApiResponse::err(400, "仅支持 PDF、PNG、JPG 格式文件");
+    }
+
+    // POST /api/resume-assets/generate-from-online
+    if m == "POST" && pathname == "/api/resume-assets/generate-from-online" {
+        let out_png = state.db.resume_assets_dir.join("resume-image.png");
+        let src_pdf = state.db.resume_assets_dir.join("resume-source.pdf");
+        let settings = state.db.get_settings();
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let pid = get_active_profile_id(&state.db);
+        let resume = state.db.get_primary_resume();
+        let has_pdf = src_pdf.exists();
+        match run_ego_script_in_slot(
+            &state.slots,
+            "RENDER",
+            "生成高清图片简历",
+            "INTERACTIVE",
+            custom_bin,
+            RENDER_RESUME_IMAGE_JS,
+            json!({
+                "profileId": pid,
+                "outputPath": out_png.to_string_lossy().to_string(),
+                "sourcePdfPath": if has_pdf { src_pdf.to_string_lossy().to_string() } else { String::new() },
+                "resumePrintHtml": RESUME_PRINT_HTML,
+                "printData": { "job": Value::Null, "resume": resume },
+            }),
+            60,
+            |l| state.log_event(l, "info"),
+        ).await {
+            Ok((combined, _, _)) => {
+                let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({}));
+                let b = parsed.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
+                let w = parsed.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
+                let h = parsed.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
+                let src_label = if has_pdf { "简历附件转高清长图.png" } else { "在线简历生成长图.png" };
+                let meta = state.db.save_resume_image_meta(src_label, "resume-image.png", b, w, h);
+                return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
+            }
+            Err(e) => return ApiResponse::err(500, e),
+        }
+    }
+
+    // POST /api/jobs/import
+    if m == "POST" && pathname == "/api/jobs/import" {
+        let list: Vec<Value> = if let Some(arr) = body.as_array() {
+            arr.clone()
+        } else if let Some(arr) = body.get("jobs").and_then(|v| v.as_array()) {
+            arr.clone()
+        } else {
+            vec![body.clone()]
+        };
+        let run_ws = body.get("runWebSearch").and_then(|v| v.as_bool()).unwrap_or(true);
+        let use_llm = body.get("useLlm").and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut stored = Vec::new();
+        for item in &list {
+            if item.get("company_name").and_then(|v| v.as_str()).unwrap_or("").trim().is_empty() {
+                continue;
+            }
+            if let Ok(saved) = score_and_store_job(&state, item, run_ws, use_llm).await {
+                stored.push(saved);
+            }
+        }
+        state.log_event(&format!("已评估并入库 {} 条岗位", stored.len()), "info");
+        return ApiResponse::ok(json!({ "ok": true, "jobs": stored, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/jobs/scrape
+    if m == "POST" && pathname == "/api/jobs/scrape" {
+        let settings = state.db.get_settings();
+        let tracks = state.db.get_tracks();
+        let pid = body
+            .get("profileId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| get_active_profile_id(&state.db));
+
+        let breaker_active = tracks
+            .iter()
+            .find(|t| t.get("profile_id").and_then(|v| v.as_str()) == Some(&pid))
+            .and_then(|t| t.get("breaker_active"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if breaker_active && !body.get("overrideBreaker").and_then(|v| v.as_bool()).unwrap_or(false) {
+            return ApiResponse::err(429, format!("🛡️ 当日防封熔断生效中：账号 {pid} 今日曾触发验证，请先手动解除熔断。"));
+        }
+
+        let single_kw = body
+            .get("query")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| parse_watchlist_keywords(&settings).into_iter().next())
+            .unwrap_or_default();
+        if single_kw.is_empty() {
+            return ApiResponse::err(400, "请输入要采集的岗位关键词");
+        }
+
+        let single_max = body
+            .get("maxJobs")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(10)
+            .clamp(1, 50);
+        let city = body
+            .get("city")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| settings.get("search_city").cloned())
+            .unwrap_or_else(|| "100010000".to_string());
+        let target_city_name = find_boss_city_by_code(&city)
+            .map(|c| c.name.to_string())
+            .or_else(|| settings.get("search_city_name").cloned())
+            .unwrap_or_default();
+        let (job_type, experience, salary) = resolve_boss_filter_params(&settings);
+        let search_url = build_boss_search_url(&single_kw, &city, &job_type, &experience, &salary);
+        let preset = settings.get("job_profile_preset").map(|s| s.as_str()).unwrap_or("general");
+        let exclude_non_qa = preset == "qa_ai" && settings.get("filter_exclude_non_qa").map(|s| s.as_str()) != Some("false");
+        let custom_exclude = parse_keyword_list(settings.get("custom_exclude_keywords").map(|s| s.as_str()).unwrap_or(""));
+        let known_ids = if body.get("skipExisting").and_then(|v| v.as_bool()) == Some(false) {
+            Vec::new()
+        } else {
+            state.db.list_known_external_ids()
+        };
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let filter_min_k = settings.get("filter_min_salary_k").and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+
+        let args = json!({
+            "profileId": pid,
+            "searchUrl": search_url,
+            "existingIds": known_ids,
+            "skipExisting": body.get("skipExisting").and_then(|v| v.as_bool()).unwrap_or(true),
+            "filterMinSalaryK": filter_min_k,
+            "excludeIntern": settings.get("filter_exclude_intern").map(|s| s.as_str()) != Some("false"),
+            "excludeNonQa": exclude_non_qa,
+            "jobProfilePreset": preset,
+            "customExcludeKeywords": custom_exclude,
+            "targetCityName": target_city_name.trim_end_matches('市'),
+            "safeMax": single_max,
+            "safeMinDelay": body.get("minDelayMs").and_then(|v| v.as_i64()).unwrap_or(4500),
+            "safeMaxDelay": body.get("maxDelayMs").and_then(|v| v.as_i64()).unwrap_or(8500),
+            "maxClickBudget": (single_max + 5).min(55),
+            "minHrActive": body.get("minHrActive").and_then(|v| v.as_str()).unwrap_or("week"),
+        });
+
+        let started_single = now_iso();
+        let click_budget = (single_max + 5).min(55) as u64;
+        let run_res = run_ego_script_in_slot(
+            &state.slots,
+            &pid,
+            &format!("抓取 Boss 岗位「{single_kw}」({pid})"),
+            "PATROL",
+            custom_bin,
+            SCRAPE_BOSS_JS,
+            args,
+            (480u64).max(click_budget * 28),
+            |l| state.log_event(l, "info"),
+        ).await;
+
+        let Ok((combined, _, _)) = run_res else {
+            return ApiResponse::err(500, run_res.unwrap_err());
+        };
+        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "jobs": [] }));
+        let scrape_status = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
+        let jobs = parsed.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+
+        let mut kept_cnt = 0usize;
+        for item in &jobs {
+            let mut item_mut = item.clone();
+            item_mut["matched_query"] = json!(single_kw);
+            item_mut["source_profile_id"] = json!(pid);
+            if let Ok(saved) = score_and_store_job(&state, &item_mut, false, false).await {
+                if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
+                    kept_cnt += 1;
+                }
+            }
+        }
+
+        let _ = state.db.insert_patrol_run(&json!({
+            "run_date": today_date_str(),
+            "mode": "SINGLE",
+            "profiles": [pid],
+            "keywords": [single_kw],
+            "planned_quota": single_max,
+            "scanned_count": jobs.len(),
+            "new_count": jobs.len(),
+            "kept_count": kept_cnt,
+            "filtered_count": jobs.len().saturating_sub(kept_cnt),
+            "status": scrape_status,
+            "summary": format!("单词采集「{single_kw}」({pid}) 扫描 {} 条 · 留下 {} 条", jobs.len(), kept_cnt),
+            "started_at": started_single,
+            "finished_at": now_iso(),
+        }));
+
+        if scrape_status == "VERIFICATION_REQUIRED" {
+            state.db.set_track_breaker(&pid, "采集岗位过程中触发安全验证");
+            state.emit_event("verification", parsed.clone());
+            return ApiResponse::accepted(json!({
+                "status": "VERIFICATION_REQUIRED",
+                "taskSpaceId": parsed.get("taskSpaceId").cloned().unwrap_or(Value::Null),
+                "url": parsed.get("url").cloned().unwrap_or(json!("")),
+                "savedCount": jobs.len(),
+                "state": build_state_payload(&state),
+            }));
+        }
+
+        return ApiResponse::ok(json!({ "ok": true, "savedCount": jobs.len(), "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/jobs/patrol
+    if m == "POST" && pathname == "/api/jobs/patrol" {
+        match run_daily_patrol(&state, &body).await {
+            Ok(res_patrol) => {
+                let st = res_patrol.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
+                if st == "VERIFICATION_REQUIRED" {
+                    let mut out = res_patrol;
+                    out["state"] = build_state_payload(&state);
+                    return ApiResponse::accepted(out);
+                }
+                let mut out = res_patrol;
+                out["ok"] = json!(true);
+                out["state"] = build_state_payload(&state);
+                return ApiResponse::ok(out);
+            }
+            Err(e) => return ApiResponse::err(400, e),
+        }
+    }
+
+    // POST /api/jobs/re-evaluate-all
+    if m == "POST" && pathname == "/api/jobs/re-evaluate-all" {
+        let jobs = state.db.get_jobs(&JobFilter::default());
+        let total = jobs.len();
+        let mut pass_count = 0usize;
+        for j in jobs {
+            if let Ok(updated) = score_and_store_job(&state, &j, false, false).await {
+                if updated.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS" {
+                    pass_count += 1;
+                }
+            }
+        }
+        state.log_event(
+            &format!("已按精筛规则与当前主简历重算全部 {} 条岗位（保留精选 {} 条，过滤杂岗 {} 条）", total, pass_count, total.saturating_sub(pass_count)),
+            "info",
+        );
+        return ApiResponse::ok(json!({ "ok": true, "count": total, "passCount": pass_count, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/jobs/purge-filtered
+    if m == "POST" && pathname == "/api/jobs/purge-filtered" {
+        let removed = state.db.purge_filtered_jobs();
+        state.log_event(&format!("已从本地库清理 {removed} 条已过滤杂岗"), "info");
+        return ApiResponse::ok(json!({ "ok": true, "removed": removed, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/jobs/batch-favorite
+    if m == "POST" && pathname == "/api/jobs/batch-favorite" {
+        let ids: Vec<i64> = body
+            .get("jobIds")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        let is_fav = body.get("is_favorite").and_then(|v| v.as_bool()).unwrap_or(true);
+        let updated = state.db.batch_set_favorite(&ids, is_fav).unwrap_or(0);
+        let fav_msg = if is_fav {
+            format!("⭐ 已批量收藏 {updated} 个岗位")
+        } else {
+            format!("已取消收藏 {updated} 个岗位")
+        };
+        state.log_event(&fav_msg, "info");
+        return ApiResponse::ok(json!({ "ok": true, "updated": updated, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/jobs/enrich-commute
+    if m == "POST" && pathname == "/api/jobs/enrich-commute" {
+        let settings = state.db.get_settings();
+        let home_address = body
+            .get("home_address")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("home_address").map(|s| s.as_str()))
+            .unwrap_or("")
+            .trim();
+        if home_address.is_empty() {
+            return ApiResponse::err(400, "请先在「巡检计划与设置」填写你的居住地址后再测算通勤");
+        }
+        let home_city = body
+            .get("home_city")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("home_city").map(|s| s.as_str()))
+            .or_else(|| settings.get("search_city_name").map(|s| s.as_str()))
+            .unwrap_or("广州")
+            .replace("全国", "")
+            .trim()
+            .to_string();
+        let eff_home_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
+        let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+        let all = state.db.get_jobs(&JobFilter::default());
+        let candidates: Vec<Value> = if let Some(arr) = body.get("jobIds").and_then(|v| v.as_array()) {
+            let id_set: HashSet<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
+            all.into_iter().filter(|j| id_set.contains(&j["id"].as_i64().unwrap_or(0))).collect()
+        } else {
+            all.into_iter()
+                .filter(|j| {
+                    j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS"
+                        && (force
+                            || j.pointer("/commute/status").and_then(|v| v.as_str()) != Some("DONE")
+                            || j.pointer("/commute/home_address").and_then(|v| v.as_str()) != Some(home_address))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return ApiResponse::ok(json!({ "ok": true, "updated": 0, "state": build_state_payload(&state) }));
+        }
+        let pid = get_active_profile_id(&state.db);
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let run_res = run_ego_script_in_slot(
+            &state.slots,
+            &pid,
+            &format!("测算单车+地铁通勤（{} 个岗位）", candidates.len()),
+            "PATROL",
+            custom_bin,
+            ENRICH_COMMUTE_JS,
+            json!({
+                "profileId": pid,
+                "jobs": candidates,
+                "homeAddress": home_address,
+                "homeCity": eff_home_city,
+                "defaultCityCode": baidu_city_code(&eff_home_city),
+                "fetchMissing": body.get("fetchMissingAddress").and_then(|v| v.as_bool()).unwrap_or(true),
+            }),
+            (90u64).max((candidates.len() as u64) * 12),
+            |l| state.log_event(l, "info"),
+        ).await;
+
+        let Ok((combined, _, _)) = run_res else {
+            return ApiResponse::err(500, run_res.unwrap_err());
+        };
+        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "items": [] }));
+        let home_resolved = parsed
+            .pointer("/homePt/addr")
+            .or_else(|| parsed.pointer("/homePt/name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(home_address);
+        let raw_items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let enriched = build_commute_payload_and_calc(&raw_items, home_address, home_resolved);
+        for item in &enriched {
+            let jid = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let mut patch = Map::new();
+            if let Some(wa) = item.get("work_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                patch.insert("work_address".into(), json!(wa));
+            }
+            if let Some(lng) = item.get("longitude").and_then(|v| v.as_f64()) {
+                patch.insert("longitude".into(), json!(lng));
+            }
+            if let Some(lat) = item.get("latitude").and_then(|v| v.as_f64()) {
+                patch.insert("latitude".into(), json!(lat));
+            }
+            patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
+            let _ = state.db.update_job_fields(jid, &patch);
+        }
+        return ApiResponse::ok(json!({ "ok": true, "updated": enriched.len(), "state": build_state_payload(&state) }));
+    }
+
+    // Platform & Sync Event routes
+    if m == "GET" && pathname == "/api/platforms/status" {
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "platform_defs": PLATFORM_DEFS.iter().map(|d| json!({ "platform": d.platform, "label": d.label, "short_label": d.short_label })).collect::<Vec<_>>(),
+            "platforms": state.db.get_platform_sync_states(),
+            "unnotified_events": state.db.list_sync_events_filtered(true, None, 50),
+        }));
+    }
+
+    if m == "POST" {
+        if let Some(caps) = Regex::new(r"^/api/platforms/([a-z0-9_-]+)/clear-breaker$").unwrap().captures(&pathname.to_lowercase()) {
+            let plat = &caps[1];
+            state.db.clear_platform_breaker(plat);
+            state.log_event(&format!("已手动解除【{}】今日熔断", platform_label(plat)), "info");
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "platform": plat,
+                "platforms_status": state.db.get_platform_sync_states(),
+                "state": build_state_payload(&state),
+            }));
+        }
+    }
+
+    if m == "GET" && pathname == "/api/sync-events" {
+        let unnotified_only = query_params.get("unnotified").map(|s| s == "1" || s == "true").unwrap_or(false);
+        let plat = query_params.get("platform").map(|s| s.as_str());
+        let limit = query_params.get("limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(100);
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "events": state.db.list_sync_events_filtered(unnotified_only, plat, limit),
+        }));
+    }
+
+    if m == "POST" && pathname == "/api/sync-events/ack" {
+        let ids: Vec<i64> = if body.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+            state.db.list_sync_events_filtered(true, None, 200)
+                .into_iter()
+                .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
+                .collect()
+        } else {
+            body.get("eventIds")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                .unwrap_or_default()
+        };
+        let acked = state.db.ack_sync_events(&ids);
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "acked": acked,
+            "unnotified_events": state.db.list_sync_events_filtered(true, None, 50),
+        }));
+    }
+
+    if m == "POST" && pathname == "/api/deliveries/sync-platforms" {
+        let mode = if body.get("mode").and_then(|v| v.as_str()) == Some("scheduled") {
+            "scheduled"
+        } else {
+            "interactive"
+        };
+        let platforms: Vec<String> = body
+            .get("platforms")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let pid = body.get("profileId").and_then(|v| v.as_str());
+        let skip_broken = body.get("skipBroken").and_then(|v| v.as_bool()).unwrap_or(true);
+        let mut res = sync_platforms(&state.db, &state.slots, &platforms, mode, pid, skip_broken, |l| state.log_event(l, "info")).await;
+        if !body.get("lightweight").and_then(|v| v.as_bool()).unwrap_or(false) {
+            res["state"] = build_state_payload(&state);
+        }
+        return ApiResponse::ok(res);
+    }
+
+    if m == "POST" && pathname == "/api/deliveries/sync-boss" {
+        let pid = body
+            .get("profileId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| get_active_profile_id(&state.db));
+        let settings = state.db.get_settings();
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let run_res = run_ego_script_in_slot(
+            &state.slots,
+            &pid,
+            &format!("同步 Boss 历史沟通记录 ({pid})"),
+            "INTERACTIVE",
+            custom_bin,
+            SYNC_BOSS_CHATS_JS,
+            json!({ "profileId": pid, "maxItems": 60, "handOffOnVerify": true }),
+            75,
+            |l| state.log_event(l, "info"),
+        ).await;
+        let Ok((combined, _, _)) = run_res else {
+            return ApiResponse::err(500, run_res.unwrap_err());
+        };
+        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "chats": [] }));
+        if parsed.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+            let mut out = parsed;
+            out["state"] = build_state_payload(&state);
+            return ApiResponse::accepted(out);
+        }
+        let chats = parsed.get("chats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let norm_items: Vec<Value> = chats.iter().map(crate::platform_sync::normalize_boss_chat_item).collect();
+        let rec = reconcile_platform_items(&state.db, "boss", &norm_items, &pid);
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "syncedCount": rec["syncedCount"],
+            "updatedCount": rec["updatedCount"],
+            "matchedCompanies": rec["matchedCompanies"],
+            "state": build_state_payload(&state),
+        }));
+    }
+
+    // Single Job Routes: /api/jobs/:id/...
+    if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)$").unwrap().captures(&pathname) {
+        let id: i64 = caps[1].parse().unwrap_or(0);
+        if m == "GET" {
+            let Some(mut job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            job["intel"] = state.db.get_company_intel(&cname).unwrap_or(Value::Null);
+            job["company_history"] = json!(state.db.get_company_delivery_history(&cname));
+            job["blacklisted"] = state.db.check_blacklisted(&cname).unwrap_or(Value::Null);
+            return ApiResponse::ok(job);
+        }
+        if m == "PATCH" {
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let mut patch = body.as_object().cloned().unwrap_or_default();
+            if patch.get("status").is_none() {
+                if let Some(bs) = patch.get("boss_stage").and_then(|v| v.as_str()) {
+                    if bs == "INTERVIEW" {
+                        patch.insert("status".into(), json!("INTERVIEW"));
+                    } else if bs == "NOT_INTERESTED" {
+                        patch.insert("status".into(), json!("REJECTED"));
+                    }
+                }
+            }
+            let updated = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(job.clone());
+            if let Some(new_st) = body.get("status").and_then(|v| v.as_str()) {
+                if matches!(new_st, "DELIVERED" | "REPLIED" | "INTERVIEW") {
+                    let has_log = state
+                        .db
+                        .list_delivery_logs(300)
+                        .iter()
+                        .any(|l| l.get("job_id").and_then(|v| v.as_i64()) == Some(id) && matches!(l.get("status").and_then(|v| v.as_str()), Some("DELIVERED" | "SENT")));
+                    if !has_log {
+                        let pid = get_active_profile_id(&state.db);
+                        let img_st = updated.pointer("/tailored_resume/image_delivery").and_then(|v| v.as_str()).unwrap_or("NONE");
+                        let _ = state.db.insert_delivery_log(&json!({
+                            "job_id": id,
+                            "company_name": updated["company_name"],
+                            "job_title": updated["job_title"],
+                            "track_key": "A",
+                            "profile_id": pid,
+                            "action": "MANUAL_SYNC",
+                            "greeting_text": updated.get("custom_greeting").and_then(|v| v.as_str()).unwrap_or(""),
+                            "text_sent": true,
+                            "image_sent": img_st == "SENT",
+                            "image_status": img_st,
+                            "status": "DELIVERED",
+                            "detail": format!("手动确认已沟通（状态：{new_st}）"),
+                        }));
+                    }
+                }
+            }
+            if body.get("lightweight").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return ApiResponse::ok(json!({ "ok": true, "job": updated }));
+            }
+            return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+        }
+        if m == "DELETE" {
+            if state.db.delete_job(id) {
+                return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+            }
+            return ApiResponse::err(404, "岗位不存在");
+        }
+    }
+
+    if m == "POST" {
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/commute$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let settings = state.db.get_settings();
+            let home_address = body.get("home_address").and_then(|v| v.as_str())
+                .or_else(|| settings.get("home_address").map(|s| s.as_str()))
+                .unwrap_or("").trim();
+            if home_address.is_empty() {
+                return ApiResponse::err(400, "请先在「巡检计划与设置」填写居住地址");
+            }
+            let home_city = body.get("home_city").and_then(|v| v.as_str())
+                .or_else(|| settings.get("home_city").map(|s| s.as_str()))
+                .or_else(|| settings.get("search_city_name").map(|s| s.as_str()))
+                .unwrap_or("广州").replace("全国", "").trim().to_string();
+            let eff_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
+            let pid = get_active_profile_id(&state.db);
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let wa_missing = job.get("work_address").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("测算单岗通勤（{}）", job.get("company_name").and_then(|v| v.as_str()).unwrap_or("")),
+                "INTERACTIVE",
+                custom_bin,
+                ENRICH_COMMUTE_JS,
+                json!({
+                    "profileId": pid,
+                    "jobs": [job],
+                    "homeAddress": home_address,
+                    "homeCity": eff_city,
+                    "defaultCityCode": baidu_city_code(&eff_city),
+                    "fetchMissing": wa_missing || body.get("forceAddress").and_then(|v| v.as_bool()).unwrap_or(false),
+                }),
+                60,
+                |l| state.log_event(l, "info"),
+            ).await;
+            let Ok((combined, _, _)) = run_res else {
+                return ApiResponse::err(500, run_res.unwrap_err());
+            };
+            let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "items": [] }));
+            let home_resolved = parsed.pointer("/homePt/addr").or_else(|| parsed.pointer("/homePt/name")).and_then(|v| v.as_str()).unwrap_or(home_address);
+            let items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let enriched = build_commute_payload_and_calc(&items, home_address, home_resolved);
+            if let Some(item) = enriched.first() {
+                let mut patch = Map::new();
+                if let Some(wa) = item.get("work_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                    patch.insert("work_address".into(), json!(wa));
+                }
+                patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
+                let _ = state.db.update_job_fields(id, &patch);
+            }
+            return ApiResponse::ok(json!({ "ok": true, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state) }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/override-filter$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let next_st = if body.get("filter_status").and_then(|v| v.as_str()) == Some("FILTERED") {
+                "FILTERED"
+            } else {
+                "PASS"
+            };
+            let next_reason = if next_st == "PASS" {
+                "人工放行"
+            } else {
+                body.get("filter_reason").and_then(|v| v.as_str()).unwrap_or("手动标记为杂岗过滤")
+            };
+            let mut patch = Map::new();
+            patch.insert("filter_status".into(), json!(next_st));
+            patch.insert("filter_reason".into(), json!(next_reason));
+            let updated = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(job.clone());
+            if next_st == "PASS" {
+                let _ = score_and_store_job(&state, &updated, false, false).await;
+            }
+            return ApiResponse::ok(json!({ "ok": true, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state) }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/intel$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = get_active_profile_id(&state.db);
+            let intel_map = search_companies_intel_via_ego(&state.slots, custom_bin, &[cname.to_string()], &pid, |l| state.log_event(l, "info")).await;
+            if let Some(found) = intel_map.get(cname) {
+                let _ = state.db.upsert_company_intel(found);
+            } else {
+                let _ = state.db.upsert_company_intel(&make_search_intel_placeholder(cname));
+            }
+            let updated = score_and_store_job(&state, &job, false, false).await.unwrap_or(job);
+            return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/evaluate$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let use_llm = body.get("useLlm").and_then(|v| v.as_bool()).unwrap_or(true);
+            let updated = score_and_store_job(&state, &job, false, use_llm).await.unwrap_or(job);
+            return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/open-chrome$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
+            let target_url = if jurl.starts_with("http://") || jurl.starts_with("https://") {
+                jurl.to_string()
+            } else {
+                let q = format!(
+                    "{} {}",
+                    job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""),
+                    job.get("job_title").and_then(|v| v.as_str()).unwrap_or("")
+                );
+                format!("https://www.zhipin.com/web/geek/jobs?query={}", url::form_urlencoded::byte_serialize(q.trim().as_bytes()).collect::<String>())
+            };
+            match open_url_in_google_chrome(&target_url) {
+                Ok(mut res) => {
+                    res["ok"] = json!(true);
+                    return ApiResponse::ok(res);
+                }
+                Err(e) => return ApiResponse::err(500, e),
+            }
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/open$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
+            let target_url = if jurl.starts_with("http://") || jurl.starts_with("https://") {
+                jurl.to_string()
+            } else {
+                let q = format!("{} {}", job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""), job.get("job_title").and_then(|v| v.as_str()).unwrap_or(""));
+                format!("https://www.zhipin.com/web/geek/jobs?query={}", url::form_urlencoded::byte_serialize(q.trim().as_bytes()).collect::<String>())
+            };
+            match run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("打开岗位页 ({pid})"),
+                "INTERACTIVE",
+                custom_bin,
+                OPEN_BOSS_JOB_JS,
+                json!({ "profileId": pid, "targetUrl": target_url }),
+                45,
+                |l| state.log_event(l, "info"),
+            ).await {
+                Ok((combined, _, _)) => {
+                    let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "HANDOFF" }));
+                    return ApiResponse::ok(json!({ "ok": true, "open": parsed, "state": build_state_payload(&state) }));
+                }
+                Err(e) => return ApiResponse::err(500, e),
+            }
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/pdf$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let resume = state.db.get_primary_resume();
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = get_active_profile_id(&state.db);
+            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("company");
+            let safe_cname: String = cname.chars().map(|c| if "\\/:*?\"<>| ".contains(c) { '_' } else { c }).take(32).collect();
+            let filename = format!("resume-{id}-{safe_cname}.pdf");
+            let out_pdf = state.db.pdf_dir.join(&filename);
+            match run_ego_script_in_slot(
+                &state.slots,
+                "RENDER",
+                "导出定制简历 PDF",
+                "INTERACTIVE",
+                custom_bin,
+                RENDER_RESUME_PDF_JS,
+                json!({
+                    "profileId": pid,
+                    "outputPath": out_pdf.to_string_lossy().to_string(),
+                    "resumePrintHtml": RESUME_PRINT_HTML,
+                    "printData": { "job": job, "resume": resume },
+                }),
+                45,
+                |l| state.log_event(l, "info"),
+            ).await {
+                Ok((combined, _, _)) => {
+                    let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({}));
+                    let pdf_b64 = fs::read(&out_pdf).map(|b| BASE64.encode(&b)).unwrap_or_default();
+                    return ApiResponse::ok(json!({
+                        "ok": true,
+                        "filename": filename,
+                        "path": out_pdf.to_string_lossy().to_string(),
+                        "bytes": parsed.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        "pdfBase64": pdf_b64,
+                    }));
+                }
+                Err(e) => return ApiResponse::err(500, e),
+            }
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/chat/sync$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
+            let resume = state.db.get_primary_resume();
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("拉取 Boss 对话内容 ({})", job["company_name"].as_str().unwrap_or("")),
+                "INTERACTIVE",
+                custom_bin,
+                FETCH_CHAT_MSGS_JS,
+                json!({
+                    "profileId": pid,
+                    "companyName": job["company_name"],
+                    "jobTitle": job["job_title"],
+                    "externalId": job["external_id"],
+                }),
+                75,
+                |l| state.log_event(l, "info"),
+            ).await;
+            let Ok((combined, _, _)) = run_res else {
+                return ApiResponse::err(500, run_res.unwrap_err());
+            };
+            let chat_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "messages": [] }));
+            if chat_res.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+                let mut out = chat_res;
+                out["state"] = build_state_payload(&state);
+                return ApiResponse::accepted(out);
+            }
+            let msgs: Vec<Value> = chat_res
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .filter(|a| !a.is_empty())
+                .cloned()
+                .unwrap_or_else(|| job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default());
+            let has_hr = msgs.iter().any(|m| m.get("sender").and_then(|v| v.as_str()) == Some("HR"));
+            let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
+            let next_st = if has_hr && matches!(jstatus, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
+            let updated_job = state.db.update_job_chat_snapshot(id, &json!(msgs), 0, "", next_st).ok().flatten().unwrap_or(job);
+            let advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "chatStatus": chat_res.get("status").cloned().unwrap_or(json!("OK")),
+                "message": chat_res.get("message").cloned().unwrap_or(json!("")),
+                "messages": msgs,
+                "canSendImage": chat_res.get("canSendImage").and_then(|v| v.as_bool()).unwrap_or(false),
+                "advice": advice,
+                "state": build_state_payload(&state),
+            }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/chat/suggest$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let settings = state.db.get_settings();
+            let resume = state.db.get_primary_resume();
+            let msgs = body
+                .get("messages")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_else(|| job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default());
+            let advice = generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            return ApiResponse::ok(json!({ "ok": true, "advice": advice }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/chat/send$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let reply_text = body.get("replyText").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let send_img = body.get("sendImageResume").and_then(|v| v.as_bool()).unwrap_or(false);
+            if reply_text.is_empty() && !send_img {
+                return ApiResponse::err(400, "请先输入回复内容或勾选发送图片简历");
+            }
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
+            let img_meta = state.db.get_resume_image_meta();
+            let img_exists = img_meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
+            let img_path = img_meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("").replace('\\', "/");
+
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("发送连续回复 ({})", job["company_name"].as_str().unwrap_or("")),
+                "INTERACTIVE",
+                custom_bin,
+                SEND_BOSS_REPLY_JS,
+                json!({
+                    "profileId": pid,
+                    "companyName": job["company_name"],
+                    "jobTitle": job["job_title"],
+                    "externalId": job["external_id"],
+                    "replyText": reply_text,
+                    "hasImage": send_img && img_exists,
+                    "normalizedImagePath": img_path,
+                }),
+                80,
+                |l| state.log_event(l, "info"),
+            ).await;
+            let Ok((combined, _, _)) = run_res else {
+                return ApiResponse::err(500, run_res.unwrap_err());
+            };
+            let send_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "FAILED" }));
+            if send_res.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+                let mut out = send_res;
+                out["state"] = build_state_payload(&state);
+                state.emit_event("verification", out.clone());
+                return ApiResponse::accepted(out);
+            }
+
+            let mut prev_msgs = job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let hhmm = chrono::Local::now().format("%H:%M").to_string();
+            let img_sent = send_res.get("imageSent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let txt_sent = send_res.get("textSent").and_then(|v| v.as_bool()).unwrap_or(false);
+            if img_sent {
+                prev_msgs.push(json!({ "sender": "ME", "time": hhmm, "kind": "image", "text": "[图片简历]", "imageUrl": "/api/resume-image" }));
+            }
+            if txt_sent && !reply_text.is_empty() {
+                prev_msgs.push(json!({ "sender": "ME", "time": hhmm, "text": reply_text }));
+            }
+            let mut tr = job.get("tailored_resume").cloned().unwrap_or(json!({}));
+            let next_img_state = if img_sent {
+                "SENT".to_string()
+            } else {
+                tr.get("image_delivery").and_then(|v| v.as_str()).unwrap_or("NONE").to_string()
+            };
+            tr["image_delivery"] = json!(next_img_state);
+
+            let mut patch = Map::new();
+            patch.insert("assigned_profile_id".into(), json!(pid));
+            patch.insert("chat_messages".into(), json!(prev_msgs));
+            if matches!(job.get("status").and_then(|v| v.as_str()), Some("NEW" | "PREPARED")) {
+                patch.insert("status".into(), json!("DELIVERED"));
+            }
+            patch.insert("tailored_resume".into(), tr);
+            let updated_job = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(job.clone());
+            let _ = state.db.insert_delivery_log(&json!({
+                "job_id": id,
+                "company_name": updated_job["company_name"],
+                "job_title": updated_job["job_title"],
+                "track_key": "A",
+                "profile_id": pid,
+                "action": "FOLLOWUP_REPLY",
+                "greeting_text": reply_text,
+                "text_sent": txt_sent,
+                "image_sent": img_sent,
+                "image_status": next_img_state,
+                "status": if txt_sent || img_sent { "DELIVERED" } else { "PREPARED" },
+                "detail": send_res.get("message").and_then(|v| v.as_str()).unwrap_or("已发送连续跟进回复"),
+            }));
+            let resume = state.db.get_primary_resume();
+            let advice = generate_contextual_replies(&updated_job, &resume, &prev_msgs, &settings, "").await;
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "delivery": send_res,
+                "messages": prev_msgs,
+                "advice": advice,
+                "job": updated_job,
+                "state": build_state_payload(&state),
+            }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/deliver$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
+            let jtitle = job.get("job_title").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(bl) = state.db.check_blacklisted(cname) {
+                if !body.get("ignoreBlacklist").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    let reason = bl.get("reason").and_then(|v| v.as_str()).unwrap_or("黑名单企业");
+                    return ApiResponse::err(403, format!("黑名单拦截：公司「{cname}」在避坑黑名单中（{reason}）。"));
+                }
+            }
+            let tracks = state.db.get_tracks();
+            let active_tr = tracks.first().cloned().unwrap_or_else(|| json!({ "track_key": "A", "profile_id": DEFAULT_PROFILE_ID, "daily_limit": DEFAULT_DAILY_LIMIT }));
+            let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from)
+                .unwrap_or_else(|| active_tr.get("profile_id").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROFILE_ID).to_string());
+            let daily_limit = active_tr.get("daily_limit").and_then(|v| v.as_i64()).unwrap_or(DEFAULT_DAILY_LIMIT);
+            let breaker_active = active_tr.get("breaker_active").and_then(|v| v.as_bool()).unwrap_or(false);
+            if breaker_active && !body.get("overrideBreaker").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return ApiResponse::err(429, format!("🛡️ 当日防封熔断生效中：{pid} 今日曾触发验证，今日暂停发送！"));
+            }
+
+            let only_send_image = body.get("onlySendImage").and_then(|v| v.as_bool()).unwrap_or(false);
+            let force_repeat = body.get("forceRepeat").and_then(|v| v.as_bool()).unwrap_or(false);
+            let history = state.db.get_company_delivery_history(cname);
+            let active_history: Vec<&Value> = history
+                .iter()
+                .filter(|h| h.get("status").and_then(|v| v.as_str()) != Some("DRAFT"))
+                .collect();
+            let cur_plat = job.get("platform").and_then(|v| v.as_str()).unwrap_or("boss");
+            let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
+            let same_account_hit = active_history
+                .iter()
+                .find(|h| {
+                    h.get("platform").and_then(|v| v.as_str()).unwrap_or("boss") == cur_plat
+                        && h.get("profile_id").and_then(|v| v.as_str()).map(|s| s.is_empty() || s == pid).unwrap_or(true)
+                });
+            let cross_platform_hits: Vec<&&Value> = active_history
+                .iter()
+                .filter(|h| h.get("platform").and_then(|v| v.as_str()).unwrap_or("boss") != cur_plat)
+                .collect();
+            let already_this = matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW")
+                || same_account_hit.is_some();
+            if !only_send_image && !force_repeat && already_this {
+                return ApiResponse::err_payload(409, json!({
+                    "code": "DUPLICATE_GREETING",
+                    "error": format!("防重复拦截：该岗位/公司「{cname}」此前已由 {pid} 沟通过，已阻止重复发送！如需补发图片请点「补发图片简历」。")
+                }));
+            }
+            if !only_send_image && !force_repeat && !cross_platform_hits.is_empty() {
+                let plats: Vec<String> = cross_platform_hits
+                    .iter()
+                    .map(|h| platform_label(h.get("platform").and_then(|v| v.as_str()).unwrap_or("boss")).to_string())
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                return ApiResponse::err_payload(409, json!({
+                    "code": "CROSS_PLATFORM_DUPLICATE",
+                    "error": format!("跨平台防重复拦截：公司「{cname}」此前已在【{}】投递过，已阻止重复投递！", plats.join("、"))
+                }));
+            }
+
+            let today_count = state.db.count_today_deliveries(&pid);
+            if !only_send_image && today_count >= daily_limit && !body.get("ignoreLimit").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return ApiResponse::err(429, format!("防封号保护：{pid} 今日已投递 {today_count}/{daily_limit} 次，已达上限。"));
+            }
+
+            let settings = state.db.get_settings();
+            let greeting = body.get("greetingText").and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| body.get("templateStyle").and_then(|v| v.as_str()).map(|st| pick_greeting_by_template_style(&job, st)))
+                .or_else(|| job.get("custom_greeting").and_then(|v| v.as_str()).map(String::from))
+                .unwrap_or_default();
+            let auto_send = body.get("autoSend").and_then(|v| v.as_bool()).unwrap_or_else(|| settings.get("deliver_auto_send").map(|s| s.as_str()) != Some("false"));
+            let send_img = if only_send_image { true } else { body.get("sendImageResume").and_then(|v| v.as_bool()).unwrap_or_else(|| settings.get("deliver_send_image").map(|s| s.as_str()) != Some("false")) };
+            let img_meta = state.db.get_resume_image_meta();
+            let has_img = send_img && img_meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
+            let img_path = img_meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("").replace('\\', "/");
+
+            let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
+            let target_url = if jurl.starts_with("http://") || jurl.starts_with("https://") {
+                jurl.to_string()
+            } else {
+                format!("https://www.zhipin.com/web/geek/jobs?query={}", url::form_urlencoded::byte_serialize(format!("{cname} {jtitle}").trim().as_bytes()).collect::<String>())
+            };
+            let target_ext = extract_boss_encrypt_job_id(&target_url);
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("打招呼「{cname} · {jtitle}」({pid})"),
+                "INTERACTIVE",
+                custom_bin,
+                DELIVER_BOSS_JS,
+                json!({
+                    "profileId": pid,
+                    "targetUrl": target_url,
+                    "greetingText": greeting,
+                    "autoSend": auto_send,
+                    "onlySendImage": only_send_image,
+                    "allowAlreadyContacted": force_repeat,
+                    "hasImage": has_img,
+                    "normalizedImagePath": img_path,
+                    "targetChatMeta": { "externalId": target_ext, "companyName": cname, "jobTitle": jtitle },
+                }),
+                95,
+                |l| state.log_event(l, "info"),
+            ).await;
+
+            let Ok((combined, _, _)) = run_res else {
+                let err_msg = run_res.unwrap_err();
+                let _ = state.db.insert_delivery_log(&json!({
+                    "job_id": id,
+                    "company_name": cname,
+                    "job_title": jtitle,
+                    "profile_id": pid,
+                    "action": "GREET",
+                    "greeting_text": greeting,
+                    "status": "FAILED",
+                    "detail": err_msg.clone(),
+                }));
+                return ApiResponse::err(500, err_msg);
+            };
+
+            let d_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "PREPARED_HANDOFF" }));
+            let d_status = d_res.get("status").and_then(|v| v.as_str()).unwrap_or("PREPARED_HANDOFF");
+            if d_status == "VERIFICATION_REQUIRED" {
+                state.db.set_track_breaker(&pid, "打招呼/发送简历时触发安全验证");
+                state.emit_event("verification", d_res.clone());
+                let mut out = d_res;
+                out["state"] = build_state_payload(&state);
+                return ApiResponse::accepted(out);
+            }
+
+            let text_sent = d_res.get("textSent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let image_sent = d_res.get("imageSent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let is_sent = matches!(d_status, "SENT" | "SENT_WITH_IMAGE" | "SENT_TEXT_PENDING_IMAGE" | "ALREADY_CONTACTED_ON_BOSS");
+            let next_img_delivery = if image_sent {
+                "SENT"
+            } else if d_status == "SENT_TEXT_PENDING_IMAGE" || (d_status == "ALREADY_CONTACTED_ON_BOSS" && send_img) {
+                "PENDING_REPLY"
+            } else {
+                job.pointer("/tailored_resume/image_delivery").and_then(|v| v.as_str()).unwrap_or("NONE")
+            };
+
+            let mut patch = Map::new();
+            patch.insert("assigned_profile_id".into(), json!(pid));
+            if !only_send_image && !greeting.is_empty() {
+                patch.insert("custom_greeting".into(), json!(greeting));
+            }
+            if is_sent {
+                if !matches!(jstatus, "REPLIED" | "INTERVIEW") {
+                    patch.insert("status".into(), json!("DELIVERED"));
+                }
+            } else if !matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW") {
+                patch.insert("status".into(), json!("PREPARED"));
+            }
+            let mut tr = job.get("tailored_resume").cloned().unwrap_or(json!({}));
+            tr["image_delivery"] = json!(next_img_delivery);
+            tr["image_blocked_reason"] = d_res.get("imageBlockedReason").cloned().unwrap_or(json!(""));
+            patch.insert("tailored_resume".into(), tr);
+            let _ = state.db.update_job_fields(id, &patch);
+
+            let _ = state.db.insert_delivery_log(&json!({
+                "job_id": id,
+                "company_name": cname,
+                "job_title": jtitle,
+                "track_key": active_tr.get("track_key").and_then(|v| v.as_str()).unwrap_or("A"),
+                "profile_id": pid,
+                "action": if only_send_image { "SEND_IMAGE_ONLY" } else if d_status == "ALREADY_CONTACTED_ON_BOSS" { "BOSS_ALREADY_CONTACTED" } else if auto_send { "AUTO_SEND" } else { "PREFILL_HANDOFF" },
+                "greeting_text": if only_send_image { "" } else { &greeting },
+                "text_sent": text_sent,
+                "image_sent": image_sent,
+                "image_status": next_img_delivery,
+                "status": if is_sent { "DELIVERED" } else { "PREPARED" },
+                "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("已发出"),
+            }));
+
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "delivery": d_res,
+                "job": state.db.get_job_by_id(id),
+                "state": build_state_payload(&state),
+            }));
+        }
+    }
+
+    // POST /api/tasks/cancel
+    if m == "POST" && pathname == "/api/tasks/cancel" {
+        let (count, aborted_label) = state.slots.abort_all();
+        state.patrol_running.store(false, Ordering::SeqCst);
+        state.emit_event("patrol-progress", json!({ "done": true }));
+        let msg = match &aborted_label {
+            Some(lbl) => format!("⏹️ 已手动停止「{lbl}」并释放浏览器锁"),
+            None => "⏹️ 已重置任务锁".to_string(),
+        };
+        state.log_event(&msg, "warn");
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "aborted": {
+                "aborted": count > 0,
+                "abortedLabel": aborted_label.unwrap_or_default(),
+                "count": count,
+            },
+            "state": build_state_payload(&state),
+        }));
+    }
+
+    // POST /api/ego/spaces/:id/finish
+    if m == "POST" {
+        if let Some(caps) = Regex::new(r"^/api/ego/spaces/(\d+)/finish$").unwrap().captures(&pathname) {
+            let sid: u64 = caps[1].parse().unwrap_or(0);
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let _ = run_ego_script_in_slot(
+                &state.slots,
+                "SPACE_FINISH",
+                "关闭验证空间",
+                "INTERACTIVE",
+                custom_bin,
+                FINISH_SPACE_JS,
+                json!({ "taskSpaceId": sid }),
+                15,
+                |_| {},
+            ).await;
+            return ApiResponse::ok(json!({ "ok": true }));
+        }
+    }
+
+    ApiResponse::err(404, format!("未找到接口路由: {m} {pathname}"))
+}

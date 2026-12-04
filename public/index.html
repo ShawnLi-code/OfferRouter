@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>Boss AI Router · 智能选岗与一键沟通助手</title>
+  <title>OfferRouter · 通用智能求职与沟通助手</title>
   <link rel="icon" type="image/png" href="/logo.png">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -13,10 +13,10 @@
     <!-- Left Navigation Rail -->
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar-brand">
-        <img src="/logo.png" alt="Boss AI Router" width="32" height="32" class="sidebar-logo">
+        <img src="/logo.png" alt="OfferRouter" width="32" height="32" class="sidebar-logo">
         <div class="sidebar-brand-text">
-          <span class="sidebar-title">Boss AI Router</span>
-          <span id="app-version-tag" class="sidebar-version">v0.7.0</span>
+          <span class="sidebar-title">OfferRouter</span>
+          <span id="app-version-tag" class="sidebar-version">v1.0.0</span>
         </div>
       </div>
 
@@ -51,12 +51,14 @@
       </div>
 
       <div class="sidebar-footer">
-        <div id="worker-pill" class="engine-status">
+        <div id="worker-pill" class="engine-status" role="button" tabindex="0" title="点击查看本机引擎与 Ego 环境自检">
           <span class="dot" aria-hidden="true"></span>
           <span id="worker-status-text">Ego 引擎空闲</span>
           <button type="button" id="btn-cancel-task" class="btn btn-danger btn-xs" style="margin-left:auto;padding:2px 6px;" hidden>停止</button>
         </div>
         <div class="sidebar-footer-actions">
+          <button type="button" id="btn-open-preflight" class="btn-text">环境自检</button>
+          <button type="button" id="btn-open-onboarding" class="btn-text">新手引导</button>
           <button type="button" id="btn-check-update" class="btn-text">检查更新</button>
           <button type="button" id="theme-toggle-btn" class="btn-text" aria-label="切换明暗主题">明暗切换</button>
         </div>
@@ -94,10 +96,10 @@
             <button type="button" id="btn-patrol" class="btn btn-boss btn-sm">🚀 一键每日巡检</button>
             <button type="button" id="btn-stop-patrol" class="btn btn-danger btn-sm" hidden>⏹️ 停止当前任务</button>
             <div class="quick-scrape-group">
-              <input type="text" id="scrape-query" value="AI测试" placeholder="输入单个岗位词快采..." aria-label="单关键词快采" class="input-compact input-kw">
+              <input type="text" id="scrape-query" value="" placeholder="输入岗位词快采（如：Java / 前端 / AI）" aria-label="单关键词快采" class="input-compact input-kw">
               <button type="button" id="btn-scrape" class="btn btn-secondary btn-sm">单词快采</button>
             </div>
-            <button type="button" id="btn-toggle-watchlist" class="btn btn-ghost btn-sm">巡检词与采集条件 (<span id="watchlist-count-label">9</span>) ▾</button>
+            <button type="button" id="btn-toggle-watchlist" class="btn btn-ghost btn-sm">巡检词与采集条件 (<span id="watchlist-count-label">0</span>) ▾</button>
           </div>
           <div class="toolbar-actions">
             <div class="live-log-inline" aria-live="polite">
@@ -112,12 +114,7 @@
             <label class="inline-ctrl">
               <span>城市</span>
               <select id="scrape-city" class="input-compact">
-                <option value="101280100">广州</option>
-                <option value="101280600">深圳</option>
-                <option value="101210100">杭州</option>
-                <option value="101020100">上海</option>
-                <option value="101270100">成都</option>
-                <option value="101010100">北京</option>
+                <option value="100010000">全国</option>
               </select>
             </label>
             <label class="inline-ctrl">
@@ -160,8 +157,8 @@
           <div class="segmented" role="group" aria-label="岗位分类筛选">
             <button type="button" class="seg-btn active" data-filter="ALL">待看精选 <span id="cnt-all">0</span></button>
             <button type="button" class="seg-btn" data-filter="FAVORITES">⭐ 已收藏 <span id="cnt-favorites">0</span></button>
-            <button type="button" class="seg-btn" data-filter="VOICE_AI">🎙️ 语音/外呼 <span id="cnt-voice-ai">0</span></button>
-            <button type="button" class="seg-btn" data-filter="SALARY_IDEAL">9-12K优先 <span id="cnt-salary-ideal">0</span></button>
+            <span id="smart-view-tabs" style="display:inline-flex;gap:4px;align-items:center;"></span>
+            <button type="button" class="seg-btn" data-filter="SALARY_IDEAL" id="btn-filter-salary-ideal"><span id="lbl-salary-ideal">理想薪资优先</span> <span id="cnt-salary-ideal">0</span></button>
             <button type="button" class="seg-btn" data-filter="CONTACTED">已沟通跟进 <span id="cnt-contacted">0</span></button>
             <button type="button" class="seg-btn" data-filter="FILTERED">已过滤杂岗 <span id="cnt-filtered">0</span></button>
             <button type="button" class="seg-btn" data-filter="DELIVERY_LOGS">投递记录 <span id="cnt-delivery-logs">0</span></button>
@@ -247,26 +244,38 @@
         <div class="view-header">
           <div>
             <h2>沟通记录与防重复台账</h2>
-            <p class="muted">持久保存每次打招呼、图片简历发送状态与招呼语原文；自动拦截重复沟通，并支持从 Boss 同步历史已沟通会话。</p>
+            <p class="muted">统一归集 Boss / 智联 / 51job / 牛客 / 163邮箱 的投递进展、HR 回复与草稿状态，并支持跨平台公司防重复拦截。</p>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm">🔄 同步 Boss 历史已沟通</button>
-            <a class="btn btn-secondary btn-sm" href="/api/export" download>导出备份 JSON</a>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button type="button" id="btn-sync-all-platforms" class="btn btn-boss btn-sm">🌐 同步全部平台</button>
+            <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm">🔄 仅同步 Boss</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-export-json>导出备份 JSON</button>
           </div>
         </div>
+
+        <div id="platform-health-strip" class="platform-health-strip" hidden></div>
 
         <div id="delivery-kpi-strip" class="funnel-grid" style="margin-bottom:14px;"></div>
 
         <section class="surface-box">
+          <div class="platform-filter-bar" role="group" aria-label="按投递平台筛选">
+            <button type="button" class="plat-pill active" data-delivery-platform="ALL">全部平台 <span id="pcnt-all">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="boss">Boss <span id="pcnt-boss">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="zhaopin">智联 <span id="pcnt-zhaopin">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="job51">51job <span id="pcnt-job51">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="nowcoder">牛客 <span id="pcnt-nowcoder">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="email163">163邮箱 <span id="pcnt-email163">0</span></button>
+          </div>
           <div class="subbar" style="padding:0 0 12px;border-bottom:1px solid var(--border-line);margin-bottom:12px;">
-            <div class="segmented" role="group" aria-label="Boss 沟通状态筛选">
+            <div class="segmented" role="group" aria-label="沟通状态筛选">
               <button type="button" class="seg-btn active" data-delivery-filter="ALL">全部 <span id="dcnt-all">0</span></button>
               <button type="button" class="seg-btn" data-delivery-filter="UNREAD">未读 <span id="dcnt-unread">0</span></button>
               <button type="button" class="seg-btn" data-delivery-filter="NEW_GREET">新招呼 <span id="dcnt-new-greet">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="CHATTING">仅沟通 <span id="dcnt-chatting">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="CHATTING">跟进中 <span id="dcnt-chatting">0</span></button>
               <button type="button" class="seg-btn" data-delivery-filter="EXCHANGED">有交换 <span id="dcnt-exchanged">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW">有面试 <span id="dcnt-interview">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED">不感兴趣 <span id="dcnt-not-interested">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW">面试/通知 <span id="dcnt-interview">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="DRAFT">草稿待发 <span id="dcnt-draft">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED">不合适 <span id="dcnt-not-interested">0</span></button>
             </div>
             <div class="subbar-right">
               <select id="delivery-material-filter" aria-label="按发送内容筛选" class="input-compact">
@@ -293,7 +302,7 @@
             <h2>每日抓取统计、沟通记录与黑名单</h2>
             <p class="muted">查看每日抓岗进度、各关键词精选留存率、近期打招呼历史与避坑黑名单公司。</p>
           </div>
-          <a class="btn btn-secondary btn-sm" href="/api/export" download>导出备份 JSON</a>
+          <button type="button" class="btn btn-secondary btn-sm" data-export-json>导出备份 JSON</button>
         </div>
 
         <section class="surface-box" style="margin-bottom:14px;">
@@ -353,8 +362,9 @@
 
         <div class="two-col-grid">
           <section class="surface-box">
-            <h3>沟通转化概览</h3>
+            <h3>沟通转化概览（全平台汇总）</h3>
             <div id="funnel-cards" class="funnel-grid"></div>
+            <div id="platform-funnel-strip" class="platform-funnel-grid" style="margin-top:12px;"></div>
             <hr class="hairline">
             <h3>近期打招呼记录（自动防重复沟通）</h3>
             <div class="logs-list" id="delivery-logs-list">
@@ -392,31 +402,43 @@
           </section>
 
           <section class="surface-box">
-            <h3>日常巡检与打招呼偏好</h3>
+            <h3>求职画像与日常巡检偏好</h3>
             <form id="settings-form" class="stack-sm">
               <div class="form-grid">
+                <label class="field">
+                  <span>职业赛道预设（决定技能词典与杂岗过滤规则）</span>
+                  <select name="job_profile_preset" id="settings-profile-preset"></select>
+                </label>
+                <label class="field">
+                  <span>企业风控偏好策略</span>
+                  <select name="company_risk_mode" id="settings-risk-mode"></select>
+                </label>
                 <label class="field" style="grid-column: 1 / -1;">
                   <span>每日巡检目标岗位词（顿号、逗号或换行分隔）</span>
-                  <textarea name="watchlist_text" rows="2" placeholder="AI应用测试、AI测试、软件测试、测试工程师、大模型测试工程师"></textarea>
+                  <textarea name="watchlist_text" rows="2" placeholder="输入想搜索的岗位词，如：前端开发、React、全栈工程师"></textarea>
+                </label>
+                <label class="field">
+                  <span>期望城市白名单（逗号分隔，留空或填“全国”不限）</span>
+                  <input type="text" name="expected_cities_text" placeholder="如：上海、杭州（留空不限城市）">
+                </label>
+                <label class="field">
+                  <span>所在城市（用于测算通勤）</span>
+                  <input type="text" name="home_city" placeholder="选填，如：杭州">
                 </label>
                 <label class="field">
                   <span>我的居住地址（测算单车+地铁）</span>
-                  <input type="text" name="home_address" placeholder="如：广州市天河区XX地铁站附近">
+                  <input type="text" name="home_address" placeholder="选填：某区XX地铁站附近（留空不显示通勤）">
                 </label>
                 <label class="field">
-                  <span>所在城市</span>
-                  <input type="text" name="home_city" placeholder="广州">
+                  <span>最低起薪过滤门槛 (K，0 表示不限)</span>
+                  <input type="number" name="filter_min_salary_k" min="0" max="100" step="1" value="0">
                 </label>
                 <label class="field">
-                  <span>最低起薪过滤门槛 (K)</span>
-                  <input type="number" name="filter_min_salary_k" min="0" max="30" step="1" value="7">
-                </label>
-                <label class="field">
-                  <span>重点高亮薪资范围 (K)</span>
+                  <span>重点高亮理想薪资范围 (K，填 0 关闭)</span>
                   <div class="range-inline">
-                    <input type="number" name="target_salary_min_k" min="5" max="50" value="9" aria-label="理想薪资下限">
+                    <input type="number" name="target_salary_min_k" min="0" max="150" value="0" aria-label="理想薪资下限">
                     <span class="muted">~</span>
-                    <input type="number" name="target_salary_max_k" min="5" max="80" value="12" aria-label="理想薪资上限">
+                    <input type="number" name="target_salary_max_k" min="0" max="200" value="0" aria-label="理想薪资上限">
                   </div>
                 </label>
                 <label class="field">
@@ -444,15 +466,28 @@
                   <span>每日自动巡检时间</span>
                   <input type="time" name="daily_check_time" value="09:30">
                 </label>
+                <label class="field">
+                  <span>自定义高权重核心词（逗号分隔，提升匹配分）</span>
+                  <input type="text" name="custom_include_keywords" placeholder="如：LangGraph, K8s, B端SaaS">
+                </label>
+                <label class="field">
+                  <span>自定义排除词（命中即过滤）</span>
+                  <input type="text" name="custom_exclude_keywords" placeholder="如：外派, 电销, 驻场">
+                </label>
+                <label class="field" style="grid-column: 1 / -1;">
+                  <span>自定义专题筛选标签（每行一条：`标签名: 关键词1, 关键词2`，会显示在岗位顶部栏）</span>
+                  <textarea name="custom_smart_tags_text" rows="2" placeholder="示例：&#10;🏠 远程/居家: 远程, remote, 居家办公&#10;🤖 Agent实战: agent, 智能体, rag, mcp"></textarea>
+                </label>
               </div>
 
               <div class="ai-settings-box" style="margin-top:14px;padding:12px;border:1px solid var(--border-line);border-radius:10px;background:var(--bg-canvas);">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <strong>🤖 AI 对话模型与提示词（Command Code GOAT / DeepSeek V4.1 Flash Fast）</strong>
+                    <strong>🤖 AI 对话模型与提示词（支持 DeepSeek / 智谱 / 通义 / OpenAI / Ollama）</strong>
                     <span id="llm-config-badge" class="zone-tag zone-RED">未保存 Key</span>
                   </div>
-                  <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+                    <select id="llm-provider-preset" class="input-compact" aria-label="选择模型服务商预设"></select>
                     <button type="button" id="btn-test-llm" class="btn btn-primary btn-xs">🔌 测试并保存启用</button>
                     <button type="button" id="btn-save-ai" class="btn btn-boss btn-xs">💾 保存 AI 配置</button>
                     <button type="button" id="btn-reset-prompt" class="btn btn-ghost btn-xs">↩️ 恢复默认提示词</button>
@@ -461,15 +496,15 @@
                 <div class="form-grid">
                   <label class="field">
                     <span>AI Base URL</span>
-                    <input type="url" name="llm_base_url" placeholder="https://api.commandcode.ai/provider/v1">
+                    <input type="url" name="llm_base_url" placeholder="https://api.deepseek.com/v1">
                   </label>
                   <label class="field">
                     <span>AI 模型名称</span>
-                    <input type="text" name="llm_model" placeholder="deepseek/deepseek-v4.1-flash-fast">
+                    <input type="text" name="llm_model" placeholder="deepseek-chat">
                   </label>
                   <label class="field">
                     <span>AI API Key（仅存本机，填入保存即启用）</span>
-                    <input type="password" name="llm_api_key" placeholder="粘贴 Command Code API Key">
+                    <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key">
                   </label>
                 </div>
                 <label class="field" style="margin-top:10px;">
@@ -479,7 +514,7 @@
               </div>
 
               <details class="advanced-settings">
-                <summary>展开高级筛选规则与防封间隔参数</summary>
+                <summary>展开高级筛选规则、Ego 路径与防封间隔参数</summary>
                 <div class="form-grid" style="margin-top:12px;">
                   <label class="field">
                     <span>每词单次目标新增条数 (1-25)</span>
@@ -493,11 +528,7 @@
                   </label>
                   <label class="field">
                     <span>经验年限要求过滤</span>
-                    <select name="filter_exp_mode">
-                      <option value="prefer_1_3_allow_3_5">优先 1-3年/不限，强相关可留 3-5年</option>
-                      <option value="1_3_only">严格仅留 1-3年/不限</option>
-                      <option value="all">不限年限</option>
-                    </select>
+                    <select name="filter_exp_mode" id="settings-exp-mode"></select>
                   </label>
                   <label class="field">
                     <span>过滤实习 / 兼职</span>
@@ -507,23 +538,23 @@
                     </select>
                   </label>
                   <label class="field">
-                    <span>过滤非测试杂岗（开发/产品/销售等）</span>
-                    <select name="filter_exclude_non_qa">
-                      <option value="true">开启</option>
-                      <option value="false">关闭</option>
+                    <span>过滤偏离目标赛道岗位</span>
+                    <select name="filter_exclude_off_domain">
+                      <option value="true">开启（按当前职业赛道过滤杂岗）</option>
+                      <option value="false">关闭（全量保留搜索结果）</option>
                     </select>
                   </label>
                   <label class="field">
                     <span>过滤跨城 / 异地岗位</span>
                     <select name="filter_exclude_remote">
-                      <option value="true">开启</option>
+                      <option value="true">开启（按期望城市白名单过滤）</option>
                       <option value="false">关闭</option>
                     </select>
                   </label>
                   <label class="field">
                     <span>Boss 搜索页原生筛选前置</span>
                     <select name="boss_native_filter">
-                      <option value="true">开启（全职 + 1-5年/不限）</option>
+                      <option value="true">开启（全职 + 经验前置）</option>
                       <option value="false">关闭</option>
                     </select>
                   </label>
@@ -536,7 +567,7 @@
                     </select>
                   </label>
                   <label class="field">
-                    <span>大公司自动联网查背调与口碑</span>
+                    <span>大公司自动联网查口碑与企业风险</span>
                     <select name="auto_web_search">
                       <option value="true">开启</option>
                       <option value="false">关闭（仅手动点尽调）</option>
@@ -556,6 +587,10 @@
                   <label class="field">
                     <span>最大拟人间隔 (ms)</span>
                     <input type="number" name="delay_max_ms" min="4000" max="30000" value="8500">
+                  </label>
+                  <label class="field">
+                    <span>自定义 Ego 可执行文件路径（留空自动探测）</span>
+                    <input type="text" name="ego_browser_path" placeholder="如：/opt/homebrew/bin/ego-browser 或 C:\...\ego-browser.exe">
                   </label>
                   <label class="field">
                     <span>GitHub 更新仓库</span>
@@ -617,6 +652,7 @@
           <div id="followup-modal-sub" class="muted" style="font-size:12px;"></div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
+          <a id="followup-open-ext-link" class="btn btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>↗ 原平台查看</a>
           <button type="button" id="followup-sync-btn" class="btn btn-primary btn-xs">🔄 拉取最新 Boss 对话</button>
           <form method="dialog">
             <button type="submit" class="btn btn-ghost btn-xs" value="close">关闭</button>
@@ -651,7 +687,7 @@
               <textarea id="followup-reply-textarea" class="greet-textarea" rows="4" placeholder="点选上方任意模板，或自己输入回复..."></textarea>
             </label>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div id="followup-send-img-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <label class="check-label" for="followup-send-img-chk">
                   <input type="checkbox" id="followup-send-img-chk">
                   <span>顺带发出高清图片简历</span>
@@ -688,6 +724,138 @@
         <div class="right-row">
           <a id="update-release-link" class="btn btn-ghost btn-sm" href="https://github.com/ShawnLi-code/boss-ai-router/releases" target="_blank" rel="noreferrer">前往 GitHub</a>
           <button type="button" id="btn-apply-update" class="btn btn-boss btn-sm" hidden>立即下载并重启更新</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Environment Preflight Dialog -->
+  <dialog id="preflight-modal" closedby="any" aria-labelledby="preflight-modal-title">
+    <div class="modal-shell">
+      <header class="modal-head">
+        <h1 id="preflight-modal-title" class="modal-title-h1">运行环境自检（Windows / macOS / Linux）</h1>
+        <form method="dialog">
+          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus>关闭</button>
+        </form>
+      </header>
+      <div class="modal-pad stack-sm">
+        <div id="preflight-cards" class="stack-sm">
+          <p class="muted">正在检测本机环境...</p>
+        </div>
+        <div class="right-row">
+          <button type="button" id="btn-rerun-preflight" class="btn btn-primary btn-sm">🔄 深度检测 Ego 与账号配置</button>
+          <button type="button" id="btn-preflight-to-onboarding" class="btn btn-boss btn-sm">🧭 打开新手引导向导</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- 3-Step First-Run Onboarding Wizard -->
+  <dialog id="onboarding-modal" aria-labelledby="onboarding-modal-title">
+    <div class="modal-shell modal-shell-lg">
+      <header class="modal-head">
+        <div>
+          <h1 id="onboarding-modal-title" class="modal-title-h1">欢迎使用 OfferRouter · 3 步打造你的专属求职助手</h1>
+          <div class="ob-steps-bar" id="ob-steps-bar">
+            <span class="ob-step active" data-ob-step-ind="1">1. 环境与 Ego 浏览器</span>
+            <span class="ob-step" data-ob-step-ind="2">2. 职业赛道与筛选偏好</span>
+            <span class="ob-step" data-ob-step-ind="3">3. 账号、简历与 AI 助聊</span>
+          </div>
+        </div>
+        <button type="button" id="btn-ob-skip" class="btn btn-ghost btn-xs">跳过引导</button>
+      </header>
+      <div class="modal-pad stack-md">
+        <!-- Step 1 -->
+        <div id="ob-panel-1" class="ob-panel stack-sm">
+          <p class="muted">OfferRouter 使用本机 <strong>Ego 浏览器</strong>（自带隔离 Profile，可保留登录态与人工接管验证码）完成低风控抓取与沟通。</p>
+          <div id="ob-preflight-summary" class="stack-sm">
+            <div class="log-item">正在检测本机运行环境与 Ego 浏览器...</div>
+          </div>
+          <div class="right-row">
+            <button type="button" id="btn-ob-probe-ego" class="btn btn-secondary btn-xs">🔄 检测 / 刷新 Ego 账号配置</button>
+          </div>
+        </div>
+
+        <!-- Step 2 -->
+        <div id="ob-panel-2" class="ob-panel stack-sm" hidden>
+          <div>
+            <strong style="font-size:13px;">选择你的目标职业赛道（点击预设即可自动填充词典与过滤策略）：</strong>
+            <div id="ob-preset-grid" class="ob-preset-grid" style="margin-top:8px;"></div>
+          </div>
+          <div class="form-grid">
+            <label class="field" style="grid-column: 1 / -1;">
+              <span>目标搜索岗位关键词（逗号/顿号/换行分隔，可自由删改）</span>
+              <textarea id="ob-watchlist" rows="2" placeholder="如：Java开发, Go后端, 服务端架构"></textarea>
+            </label>
+            <label class="field">
+              <span>期望城市（逗号分隔，留空或填“全国”不限）</span>
+              <input type="text" id="ob-cities" placeholder="如：上海、杭州（留空不限）">
+            </label>
+            <label class="field">
+              <span>经验要求筛选</span>
+              <select id="ob-exp-mode"></select>
+            </label>
+            <label class="field">
+              <span>最低起薪门槛 (K，0 表示不限)</span>
+              <input type="number" id="ob-min-salary" min="0" max="100" value="0">
+            </label>
+            <label class="field">
+              <span>重点高亮理想薪资 (K，0 关闭)</span>
+              <div class="range-inline">
+                <input type="number" id="ob-target-min" min="0" max="150" value="0">
+                <span class="muted">~</span>
+                <input type="number" id="ob-target-max" min="0" max="200" value="0">
+              </div>
+            </label>
+            <label class="field" style="grid-column: 1 / -1;">
+              <span>企业偏好与风险策略</span>
+              <select id="ob-risk-mode"></select>
+            </label>
+            <label class="field">
+              <span>常用核心技能补充（逗号分隔，选填）</span>
+              <input type="text" id="ob-skills" placeholder="如：TypeScript, React, Next.js, Node.js">
+            </label>
+            <label class="field">
+              <span>居住地 / 通勤起点（选填）</span>
+              <input type="text" id="ob-home-addr" placeholder="选填，不填则隐藏通勤测算列">
+            </label>
+          </div>
+        </div>
+
+        <!-- Step 3 -->
+        <div id="ob-panel-3" class="ob-panel stack-sm" hidden>
+          <div class="form-grid">
+            <label class="field">
+              <span>绑定主力 Ego 浏览器配置（Profile）</span>
+              <select id="ob-profile-select"></select>
+            </label>
+            <label class="field">
+              <span>每日打招呼安全上限（最高 180）</span>
+              <input type="number" id="ob-daily-limit" min="1" max="180" value="180">
+            </label>
+            <label class="field" style="grid-column: 1 / -1;">
+              <span>个人优势 / 核心经历简述（选填，稍后也可从 Boss 一键同步线上简历）</span>
+              <textarea id="ob-resume-summary" rows="2" placeholder="简述你的工作年限、核心技术栈与代表项目，用于生成更贴合的招呼语"></textarea>
+            </label>
+            <label class="field">
+              <span>AI 模型服务商（选填，用于润色回复建议）</span>
+              <select id="ob-llm-preset"></select>
+            </label>
+            <label class="field">
+              <span>AI API Key（选填，仅存本地 SQLite）</span>
+              <input type="password" id="ob-llm-key" placeholder="留空也可以先体验全部核心功能">
+            </label>
+            <input type="hidden" id="ob-llm-base">
+            <input type="hidden" id="ob-llm-model">
+          </div>
+        </div>
+
+        <div class="modal-foot-nav">
+          <button type="button" id="btn-ob-prev" class="btn btn-secondary btn-sm" hidden>上一步</button>
+          <div style="margin-left:auto;display:flex;gap:8px;">
+            <button type="button" id="btn-ob-next" class="btn btn-primary btn-sm">下一步 →</button>
+            <button type="button" id="btn-ob-finish" class="btn btn-boss btn-sm" hidden>✅ 完成配置并开始使用</button>
+          </div>
         </div>
       </div>
     </div>

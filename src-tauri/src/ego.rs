@@ -1,0 +1,888 @@
+use regex::Regex;
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+use crate::commute::calculate_bike_plus_metro_metrics;
+use crate::commute::CommuteInput;
+use crate::profiles::{get_job_profile_preset, matches_alias_lower, parse_keyword_list};
+use crate::scoring::{analyze_search_snippets, build_search_query};
+
+pub const LIST_PROFILES_JS: &str = include_str!("../ego_scripts/list_profiles.js");
+pub const FINISH_SPACE_JS: &str = include_str!("../ego_scripts/finish_space.js");
+pub const SEARCH_COMPANIES_JS: &str = include_str!("../ego_scripts/search_companies.js");
+pub const SYNC_RESUME_JS: &str = include_str!("../ego_scripts/sync_resume.js");
+pub const SCRAPE_BOSS_JS: &str = include_str!("../ego_scripts/scrape_boss.js");
+pub const OPEN_BOSS_JOB_JS: &str = include_str!("../ego_scripts/open_boss_job.js");
+pub const DELIVER_BOSS_JS: &str = include_str!("../ego_scripts/deliver_boss.js");
+pub const FETCH_PHONE_JS: &str = include_str!("../ego_scripts/fetch_phone.js");
+pub const SYNC_BOSS_CHATS_JS: &str = include_str!("../ego_scripts/sync_boss_chats.js");
+pub const FETCH_CHAT_MSGS_JS: &str = include_str!("../ego_scripts/fetch_chat_msgs.js");
+pub const SEND_BOSS_REPLY_JS: &str = include_str!("../ego_scripts/send_boss_reply.js");
+pub const RENDER_RESUME_IMAGE_JS: &str = include_str!("../ego_scripts/render_resume_image.js");
+pub const RENDER_RESUME_PDF_JS: &str = include_str!("../ego_scripts/render_resume_pdf.js");
+pub const ENRICH_COMMUTE_JS: &str = include_str!("../ego_scripts/enrich_commute.js");
+pub const SYNC_ZHAOPIN_JS: &str = include_str!("../ego_scripts/sync_zhaopin.js");
+pub const SYNC_JOB51_JS: &str = include_str!("../ego_scripts/sync_job51.js");
+pub const SYNC_NOWCODER_JS: &str = include_str!("../ego_scripts/sync_nowcoder.js");
+pub const SYNC_EMAIL163_JS: &str = include_str!("../ego_scripts/sync_email163.js");
+
+pub const RESUME_PRINT_HTML: &str = include_str!("../../public/resume-print.html");
+
+#[derive(Debug, Clone)]
+pub struct ActiveSlotInfo {
+    pub scope: String,
+    pub label: String,
+    pub kind: String,
+    pub started_at: String,
+    pub pid: Option<u32>,
+    pub aborted: bool,
+}
+
+pub struct SlotManager {
+    active_by_scope: Mutex<HashMap<String, ActiveSlotInfo>>,
+    scope_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl SlotManager {
+    pub fn new() -> Self {
+        Self {
+            active_by_scope: Mutex::new(HashMap::new()),
+            scope_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn get_scope_lock(&self, scope: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.scope_locks.lock().unwrap();
+        map.entry(scope.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn get_active_summary(&self) -> Value {
+        let map = self.active_by_scope.lock().unwrap();
+        if map.is_empty() {
+            return Value::Null;
+        }
+        if let Some(t) = map.values().next() {
+            return json!({
+                "scope": t.scope,
+                "label": t.label,
+                "kind": t.kind,
+                "startedAt": t.started_at,
+            });
+        }
+        Value::Null
+    }
+
+    pub fn set_pid(&self, scope: &str, pid: Option<u32>) {
+        let mut map = self.active_by_scope.lock().unwrap();
+        if let Some(info) = map.get_mut(scope) {
+            info.pid = pid;
+        }
+    }
+
+    pub fn is_aborted(&self, scope: &str) -> bool {
+        let map = self.active_by_scope.lock().unwrap();
+        map.get(scope).map(|s| s.aborted).unwrap_or(false)
+    }
+
+    pub fn abort_scope(&self, scope: &str) -> bool {
+        let pid_opt = {
+            let mut map = self.active_by_scope.lock().unwrap();
+            if let Some(info) = map.get_mut(scope) {
+                info.aborted = true;
+                info.pid
+            } else {
+                None
+            }
+        };
+        if let Some(pid) = pid_opt {
+            kill_pid_tree(pid);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn abort_all(&self) -> (usize, Option<String>) {
+        let (pids, first_label): (Vec<u32>, Option<String>) = {
+            let mut map = self.active_by_scope.lock().unwrap();
+            let mut out = Vec::new();
+            let mut lbl: Option<String> = None;
+            for info in map.values_mut() {
+                info.aborted = true;
+                if lbl.is_none() && !info.label.is_empty() {
+                    lbl = Some(info.label.clone());
+                }
+                if let Some(pid) = info.pid {
+                    out.push(pid);
+                }
+            }
+            (out, lbl)
+        };
+        let count = pids.len();
+        for pid in pids {
+            kill_pid_tree(pid);
+        }
+        (count, first_label)
+    }
+
+    pub fn preempt_patrol_if_needed(&self, scope: &str, kind: &str) -> Option<String> {
+        if kind != "INTERACTIVE" {
+            return None;
+        }
+        let (should_abort, label, pid) = {
+            let mut map = self.active_by_scope.lock().unwrap();
+            if let Some(info) = map.get_mut(scope) {
+                if info.kind == "PATROL" && !info.aborted {
+                    info.aborted = true;
+                    (true, info.label.clone(), info.pid)
+                } else {
+                    (false, String::new(), None)
+                }
+            } else {
+                (false, String::new(), None)
+            }
+        };
+        if should_abort {
+            if let Some(p) = pid {
+                kill_pid_tree(p);
+            }
+            Some(label)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn kill_pid_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedEgo {
+    pub bin: String,
+    pub exists: bool,
+    pub source: &'static str,
+}
+
+pub fn get_ego_install_hint() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "未检测到 ego-browser，请安装后重启或配置路径（默认位于 %USERPROFILE%\\.local\\share\\ego\\active_version_dir\\ego-browser.exe）"
+    } else if cfg!(target_os = "macos") {
+        "未检测到 ego-browser，请确保 ~/.local/bin/ego-browser 或 /Applications/Ego.app 已安装"
+    } else {
+        "未检测到 ego-browser，请确保 ~/.local/bin/ego-browser 或 ~/.local/share/ego/active_version_dir/ego-browser 已安装"
+    }
+}
+
+pub fn resolve_ego_browser_binary(custom_path: &str) -> ResolvedEgo {
+    let custom = custom_path.trim();
+    if !custom.is_empty() {
+        let p = Path::new(custom);
+        return ResolvedEgo {
+            bin: custom.to_string(),
+            exists: p.exists(),
+            source: "custom",
+        };
+    }
+    if let Ok(env_bin) = std::env::var("EGO_BROWSER_BIN") {
+        let t = env_bin.trim();
+        if !t.is_empty() && Path::new(t).exists() {
+            return ResolvedEgo {
+                bin: t.to_string(),
+                exists: true,
+                source: "env",
+            };
+        }
+    }
+
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
+        let local_app = dirs::data_local_dir().unwrap_or_else(|| home.join("AppData\\Local"));
+        vec![
+            home.join(".local\\share\\ego\\active_version_dir\\ego-browser.exe"),
+            home.join(".local\\bin\\ego-browser.exe"),
+            local_app.join("Programs\\ego\\ego-browser.exe"),
+            local_app.join("ego\\active_version_dir\\ego-browser.exe"),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec![
+            home.join(".local/bin/ego-browser"),
+            home.join(".local/share/ego/active_version_dir/ego-browser"),
+            PathBuf::from("/Applications/Ego.app/Contents/MacOS/ego-browser"),
+            PathBuf::from("/usr/local/bin/ego-browser"),
+            PathBuf::from("/opt/homebrew/bin/ego-browser"),
+        ]
+    } else {
+        vec![
+            home.join(".local/bin/ego-browser"),
+            home.join(".local/share/ego/active_version_dir/ego-browser"),
+            PathBuf::from("/usr/local/bin/ego-browser"),
+            PathBuf::from("/usr/bin/ego-browser"),
+        ]
+    };
+
+    for c in candidates {
+        if c.exists() {
+            return ResolvedEgo {
+                bin: c.to_string_lossy().to_string(),
+                exists: true,
+                source: "default-path",
+            };
+        }
+    }
+
+    // Check PATH via `where` / `which`
+    let probe_cmd = if cfg!(target_os = "windows") { "where" } else { "which" };
+    if let Ok(out) = std::process::Command::new(probe_cmd)
+        .arg("ego-browser")
+        .output()
+    {
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !line.is_empty() && Path::new(&line).exists() {
+                return ResolvedEgo {
+                    bin: line,
+                    exists: true,
+                    source: "PATH",
+                };
+            }
+        }
+    }
+
+    ResolvedEgo {
+        bin: "ego-browser".to_string(),
+        exists: false,
+        source: "missing",
+    }
+}
+
+pub fn parse_marked_json(combined: &str) -> Result<Value, String> {
+    let idx = combined
+        .rfind("RESULT_JSON:")
+        .ok_or_else(|| {
+            let preview: String = combined.chars().take(280).collect();
+            format!("未能解析 ego-browser 返回的 RESULT_JSON: {preview}")
+        })?;
+    let tail = &combined[idx + "RESULT_JSON:".len()..];
+    let first_line = tail.lines().next().unwrap_or(tail).trim();
+    serde_json::from_str(first_line).map_err(|e| format!("RESULT_JSON 解析失败: {e}"))
+}
+
+pub async fn run_ego_script_in_slot<F>(
+    slots: &SlotManager,
+    scope: &str,
+    label: &str,
+    kind: &str,
+    custom_bin: &str,
+    script_body: &str,
+    args: Value,
+    timeout_secs: u64,
+    mut on_line: F,
+) -> Result<(String, bool, bool), String>
+where
+    F: FnMut(&str),
+{
+    if let Some(preempted_label) = slots.preempt_patrol_if_needed(scope, kind) {
+        on_line(&format!("⚡ 前台交互优先：已暂停后台任务「{preempted_label}」"));
+    }
+
+    let lock = slots.get_scope_lock(scope);
+    let _guard = lock.lock().await;
+
+    {
+        let mut map = slots.active_by_scope.lock().unwrap();
+        map.insert(
+            scope.to_string(),
+            ActiveSlotInfo {
+                scope: scope.to_string(),
+                label: label.to_string(),
+                kind: kind.to_string(),
+                started_at: crate::db::now_iso(),
+                pid: None,
+                aborted: false,
+            },
+        );
+    }
+
+    let res = run_ego_script_raw(
+        slots,
+        scope,
+        custom_bin,
+        script_body,
+        args,
+        timeout_secs,
+        &mut on_line,
+    )
+    .await;
+
+    {
+        let mut map = slots.active_by_scope.lock().unwrap();
+        map.remove(scope);
+    }
+
+    res
+}
+
+async fn run_ego_script_raw<F>(
+    slots: &SlotManager,
+    scope: &str,
+    custom_bin: &str,
+    script_body: &str,
+    args: Value,
+    timeout_secs: u64,
+    on_line: &mut F,
+) -> Result<(String, bool, bool), String>
+where
+    F: FnMut(&str),
+{
+    let resolved = resolve_ego_browser_binary(custom_bin);
+    if !resolved.exists {
+        return Err(get_ego_install_hint().to_string());
+    }
+
+    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
+    let wrapped = format!(
+        "const __ARGS__ = {args_json};\nasync function main() {{\n{script_body}\n}}\nmain().catch((e) => {{ console.error(e?.stack || String(e)); process.exit(1); }});\n"
+    );
+
+    let mut cmd = Command::new(&resolved.bin);
+    cmd.args(["nodejs", "-e", &wrapped])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    if let Some(parent) = Path::new(&resolved.bin).parent() {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+        cmd.env("PATH", format!("{}{}{}", parent.to_string_lossy(), sep, cur_path));
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 ego-browser 失败: {e}"))?;
+
+    let pid = child.id();
+    slots.set_pid(scope, pid);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, bool)>();
+    let tx_out = tx.clone();
+    let tx_err = tx.clone();
+    drop(tx);
+
+    if let Some(out) = stdout {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(out).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_out.send((line, false));
+            }
+        });
+    }
+    if let Some(err) = stderr {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(err).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = tx_err.send((line, true));
+            }
+        });
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut combined_lines: Vec<String> = Vec::new();
+    let mut timed_out = false;
+
+    loop {
+        tokio::select! {
+            maybe = rx.recv() => {
+                match maybe {
+                    Some((line, is_err)) => {
+                        if is_err || !line.starts_with("RESULT_JSON:") {
+                            on_line(&line);
+                        }
+                        combined_lines.push(line);
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                timed_out = true;
+                if let Some(p) = pid {
+                    kill_pid_tree(p);
+                }
+                let _ = child.kill().await;
+                break;
+            }
+        }
+    }
+
+    let status = child.wait().await.ok();
+    slots.set_pid(scope, None);
+    let aborted = slots.is_aborted(scope);
+    let combined = combined_lines.join("\n");
+
+    if aborted {
+        return Ok((combined, timed_out, true));
+    }
+    if timed_out {
+        return Ok((combined, true, false));
+    }
+    let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+    if !exit_ok && !combined.contains("RESULT_JSON:") {
+        let code = status.and_then(|s| s.code()).unwrap_or(-1);
+        return Err(format!("ego-browser exited with code {code}\n{combined}"));
+    }
+
+    Ok((combined, false, false))
+}
+
+pub async fn check_ego_environment(
+    slots: &SlotManager,
+    custom_path: &str,
+    probe_profiles: bool,
+) -> Value {
+    let resolved = resolve_ego_browser_binary(custom_path);
+    let hint = get_ego_install_hint();
+    if !resolved.exists {
+        return json!({
+            "ok": false,
+            "installed": false,
+            "bin": resolved.bin,
+            "source": resolved.source,
+            "profiles": [],
+            "platform": std::env::consts::OS,
+            "install_hint": hint,
+            "message": "未在本机检测到 ego-browser 可执行文件",
+        });
+    }
+    if !probe_profiles {
+        return json!({
+            "ok": true,
+            "installed": true,
+            "bin": resolved.bin,
+            "source": resolved.source,
+            "profiles": [],
+            "platform": std::env::consts::OS,
+            "install_hint": hint,
+            "message": format!("已检测到 ego-browser ({})", resolved.bin),
+        });
+    }
+
+    match run_ego_script_in_slot(
+        slots,
+        "ENV_PROBE",
+        "检测 Ego 环境与账号配置",
+        "INTERACTIVE",
+        custom_path,
+        LIST_PROFILES_JS,
+        json!({}),
+        25,
+        |_| {},
+    )
+    .await
+    {
+        Ok((combined, _, _)) => {
+            if let Ok(profiles) = parse_marked_json(&combined) {
+                json!({
+                    "ok": true,
+                    "installed": true,
+                    "bin": resolved.bin,
+                    "source": resolved.source,
+                    "profiles": profiles,
+                    "platform": std::env::consts::OS,
+                    "install_hint": hint,
+                    "message": "Ego 环境与浏览器配置就绪",
+                })
+            } else {
+                json!({
+                    "ok": false,
+                    "installed": true,
+                    "bin": resolved.bin,
+                    "source": resolved.source,
+                    "profiles": [],
+                    "platform": std::env::consts::OS,
+                    "install_hint": hint,
+                    "message": "检测到 ego-browser，但配置探测返回异常",
+                })
+            }
+        }
+        Err(e) => json!({
+            "ok": false,
+            "installed": true,
+            "bin": resolved.bin,
+            "source": resolved.source,
+            "profiles": [],
+            "platform": std::env::consts::OS,
+            "install_hint": hint,
+            "message": e,
+        }),
+    }
+}
+
+pub fn build_boss_search_url(
+    query: &str,
+    city: &str,
+    job_type: &str,
+    experience: &str,
+    salary: &str,
+) -> String {
+    let mut url = url::Url::parse("https://www.zhipin.com/web/geek/jobs").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        if !query.trim().is_empty() {
+            qp.append_pair("query", query.trim());
+        }
+        let c = if city.trim().is_empty() { "100010000" } else { city.trim() };
+        qp.append_pair("city", c);
+        if !job_type.trim().is_empty() {
+            qp.append_pair("jobType", job_type.trim());
+        }
+        if !experience.trim().is_empty() {
+            qp.append_pair("experience", experience.trim());
+        }
+        if !salary.trim().is_empty() {
+            qp.append_pair("salary", salary.trim());
+        }
+    }
+    url.to_string()
+}
+
+pub fn normalize_parsed_resume(
+    parsed: &Value,
+    track_key: &str,
+    job_profile_key: &str,
+    candidate_years_override: &str,
+) -> Value {
+    let raw_text = parsed.get("fullRawText").and_then(|v| v.as_str()).unwrap_or("");
+    let skill_text = parsed.get("skillText").and_then(|v| v.as_str()).unwrap_or("");
+    let summary_text = parsed.get("summaryText").and_then(|v| v.as_str()).unwrap_or("");
+    let expect_text = parsed.get("expectText").and_then(|v| v.as_str()).unwrap_or("");
+    let corpus_lower = format!("{skill_text}\n{summary_text}\n{raw_text}").to_lowercase();
+
+    let mut skills_arr: Vec<String> = Vec::new();
+    let mut seen_skills: HashSet<String> = HashSet::new();
+    for s in parse_keyword_list(skill_text) {
+        let low = s.to_lowercase();
+        if !low.is_empty() && seen_skills.insert(low) {
+            skills_arr.push(s);
+        }
+    }
+    let preset = get_job_profile_preset(job_profile_key);
+    for cap in &preset.taxonomy {
+        let hit = cap.aliases.iter().any(|a| matches_alias_lower(&corpus_lower, &a.to_lowercase()));
+        if hit && seen_skills.insert(cap.key.to_lowercase()) {
+            skills_arr.push(cap.key.clone());
+        }
+    }
+    skills_arr.truncate(24);
+
+    let experiences: Vec<Value> = parsed
+        .get("workItems")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|w| {
+                    let company = w.get("company").and_then(|v| v.as_str()).unwrap_or("");
+                    let role = w.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    let period = w.get("period").and_then(|v| v.as_str()).unwrap_or("");
+                    let content = w.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw = w.get("raw").and_then(|v| v.as_str()).unwrap_or("");
+                    json!({
+                        "company": if company.is_empty() { raw.lines().next().unwrap_or("") } else { company },
+                        "role": role,
+                        "period": period,
+                        "content": if content.is_empty() { raw } else { content },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let projects: Vec<Value> = parsed
+        .get("projectItems")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|p| {
+                    let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let role = p.get("role").and_then(|v| v.as_str()).unwrap_or("");
+                    let period = p.get("period").and_then(|v| v.as_str()).unwrap_or("");
+                    let content = p.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                    let raw = p.get("raw").and_then(|v| v.as_str()).unwrap_or("");
+                    json!({
+                        "name": if name.is_empty() { raw.lines().next().unwrap_or("") } else { name },
+                        "role": role,
+                        "period": period,
+                        "content": if content.is_empty() { raw } else { content },
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let edu_text_raw = parsed.get("eduText").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let edu_clean = edu_text_raw.trim_start_matches("教育经历").trim();
+    let edu_source_lines: Vec<String> = if !edu_clean.is_empty() {
+        edu_clean.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()
+    } else {
+        parsed
+            .get("eduItems")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|e| e.get("raw").and_then(|v| v.as_str()))
+            .map(|r| r.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default()
+    };
+    let mut education: Vec<Value> = Vec::new();
+    if !edu_source_lines.is_empty() {
+        let re_year = Regex::new(r"20\d{2}").unwrap();
+        let re_deg = Regex::new(r"本科|硕士|大专|博士").unwrap();
+        let school = edu_source_lines.first().cloned().unwrap_or_default();
+        let period = edu_source_lines.iter().find(|l| re_year.is_match(l)).cloned().unwrap_or_default();
+        let major = edu_source_lines.get(2).cloned().unwrap_or_default();
+        let degree = edu_source_lines.iter().find(|l| re_deg.is_match(l)).cloned().unwrap_or_default();
+        let exp_idx = edu_source_lines.iter().position(|l| l == "经历" || l == "经历:" || l == "经历：");
+        let content = if let Some(idx) = exp_idx {
+            edu_source_lines[idx + 1..].join("\n")
+        } else {
+            String::new()
+        };
+        education.push(json!({
+            "school": school,
+            "period": period,
+            "major": major,
+            "degree": degree,
+            "content": content,
+        }));
+    }
+
+    let years_label = {
+        let ov = candidate_years_override.trim();
+        let parsed_y = parsed.get("yearsLabel").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !ov.is_empty() {
+            ov.to_string()
+        } else {
+            parsed_y.to_string()
+        }
+    };
+
+    let candidate_name = parsed
+        .get("candidateName")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    let combined_summary = if !summary_text.is_empty() {
+        summary_text.to_string()
+    } else {
+        expect_text.to_string()
+    };
+
+    json!({
+        "track_key": track_key,
+        "source": "boss_online_sync",
+        "candidate_name": candidate_name,
+        "years_label": years_label,
+        "summary": combined_summary,
+        "skills": skills_arr,
+        "experiences": experiences,
+        "projects": projects,
+        "education": education,
+        "raw_text": raw_text,
+        "synced_at": crate::db::now_iso(),
+    })
+}
+
+pub async fn search_companies_intel_via_ego<F>(
+    slots: &SlotManager,
+    custom_bin: &str,
+    company_names: &[String],
+    profile_id: &str,
+    mut on_log: F,
+) -> HashMap<String, Value>
+where
+    F: FnMut(&str),
+{
+    let mut unique: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for c in company_names {
+        let t = c.trim();
+        if !t.is_empty() && seen.insert(t.to_string()) {
+            unique.push(t.to_string());
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+
+    let timeout_secs = (90u64).max((unique.len() as u64) * 25);
+    let label = format!("企业三段式深度尽调（{} 家公司）", unique.len());
+    on_line_safe(&mut on_log, &format!("正在通过 Ego 进行企业工商与口碑排查（{} 家）...", unique.len()));
+
+    let res = run_ego_script_in_slot(
+        slots,
+        profile_id,
+        &label,
+        "PATROL",
+        custom_bin,
+        SEARCH_COMPANIES_JS,
+        json!({ "companies": unique, "profileId": profile_id }),
+        timeout_secs,
+        |line| on_log(line),
+    )
+    .await;
+
+    let mut out = HashMap::new();
+    if let Ok((combined, _, _)) = res {
+        if let Ok(parsed) = parse_marked_json(&combined) {
+            if let Some(obj) = parsed.get("results").and_then(|v| v.as_object()) {
+                for (cname, item) in obj {
+                    let analyzed = analyze_search_snippets(cname, item);
+                    out.insert(cname.clone(), analyzed);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn on_line_safe<F: FnMut(&str)>(f: &mut F, msg: &str) {
+    f(msg);
+}
+
+pub fn make_short_sha1_id(prefix: &str, raw: &str) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(raw.as_bytes());
+    let hex = format!("{:x}", hasher.finalize());
+    let short: String = hex.chars().take(12).collect();
+    format!("{prefix}:{short}")
+}
+
+pub fn extract_boss_encrypt_job_id(url: &str) -> String {
+    let re = Regex::new(r"/job_detail/([A-Za-z0-9_-]+)\.html").unwrap();
+    re.captures(url)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+pub fn build_commute_payload_and_calc(
+    raw_items: &[Value],
+    home_address: &str,
+    home_resolved: &str,
+) -> Vec<Value> {
+    let now = crate::db::now_iso();
+    raw_items
+        .iter()
+        .map(|it| {
+            let straight = it.get("straightLineM").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let route = it.get("route");
+            let calc = if let Some(r) = route.filter(|v| v.is_object()) {
+                let lines = r
+                    .get("lines")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                calculate_bike_plus_metro_metrics(&CommuteInput {
+                    distance_m: r.get("distanceM").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    total_sec: r.get("totalSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    walk_distance_m: r.get("walkDistanceM").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    walk_sec: r.get("walkSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    price_fen: r.get("priceFen").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                    straight_line_m: straight,
+                    lines,
+                })
+            } else {
+                calculate_bike_plus_metro_metrics(&CommuteInput {
+                    straight_line_m: straight,
+                    ..Default::default()
+                })
+            };
+
+            let mut item_obj = it.clone();
+            let dest_addr = it
+                .get("work_address")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| it.get("dest_addr").and_then(|v| v.as_str()))
+                .or_else(|| it.get("dest_name").and_then(|v| v.as_str()))
+                .unwrap_or("");
+            let mut commute = calc;
+            if let Some(m) = commute.as_object_mut() {
+                m.insert("home_address".to_string(), json!(home_address));
+                m.insert("home_resolved".to_string(), json!(home_resolved));
+                m.insert("dest_address".to_string(), json!(dest_addr));
+                m.insert("computed_at".to_string(), json!(now));
+            }
+            item_obj["commute"] = commute;
+            item_obj
+        })
+        .collect()
+}
+
+pub fn baidu_city_code(city: &str) -> i64 {
+    match city.trim().trim_end_matches('市') {
+        "广州" => 257,
+        "深圳" => 340,
+        "北京" => 131,
+        "上海" => 289,
+        "杭州" => 179,
+        "成都" => 75,
+        "武汉" => 218,
+        "南京" => 315,
+        "苏州" => 224,
+        "西安" => 233,
+        "佛山" => 138,
+        "东莞" => 119,
+        "珠海" => 140,
+        _ => 257,
+    }
+}
+
+pub fn make_search_intel_placeholder(company_name: &str) -> Value {
+    json!({
+        "company_name": company_name,
+        "query": build_search_query(company_name),
+        "search_status": "SKIPPED",
+        "hit_background_check": false,
+        "matched_vendors": [],
+        "matched_signals": [],
+        "snippets": [],
+        "summary": ""
+    })
+}

@@ -25,6 +25,39 @@ export function compareSemver(a = "0.0.0", b = "0.0.0") {
   return 0;
 }
 
+export function selectReleaseAssetForPlatform(assets = [], platform = process.platform, arch = process.arch) {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  if (platform === "win32") {
+    return (
+      assets.find((a) => /-setup\.exe$/i.test(a.name)) ||
+      assets.find((a) => /\.exe$/i.test(a.name)) ||
+      assets.find((a) => /\.msi$/i.test(a.name)) ||
+      assets[0]
+    );
+  }
+  if (platform === "darwin") {
+    const dmgs = assets.filter((a) => /\.dmg$/i.test(a.name));
+    if (dmgs.length > 0) {
+      if (arch === "arm64") {
+        return dmgs.find((a) => /(aarch64|arm64)/i.test(a.name)) || dmgs[0];
+      }
+      if (arch === "x64") {
+        return dmgs.find((a) => /(x64|x86_64|intel)/i.test(a.name)) || dmgs[0];
+      }
+      return dmgs[0];
+    }
+    return assets.find((a) => /\.app\.tar\.gz$/i.test(a.name)) || assets[0];
+  }
+  if (platform === "linux") {
+    return (
+      assets.find((a) => /\.AppImage$/i.test(a.name)) ||
+      assets.find((a) => /\.deb$/i.test(a.name)) ||
+      assets[0]
+    );
+  }
+  return assets[0];
+}
+
 export async function checkGithubUpdate(repo = "ShawnLi-code/boss-ai-router") {
   const currentVersion = getCurrentVersion();
   const cleanRepo = String(repo || "ShawnLi-code/boss-ai-router").trim();
@@ -37,7 +70,7 @@ export async function checkGithubUpdate(repo = "ShawnLi-code/boss-ai-router") {
       signal: controller.signal,
       headers: {
         Accept: "application/vnd.github+json",
-        "User-Agent": `boss-ai-router/${currentVersion}`,
+        "User-Agent": `offerrouter/${currentVersion}`,
       },
     });
 
@@ -45,6 +78,9 @@ export async function checkGithubUpdate(repo = "ShawnLi-code/boss-ai-router") {
       return {
         ok: true,
         repo: cleanRepo,
+        platform: process.platform,
+        arch: process.arch,
+        can_auto_install: ["win32", "darwin", "linux"].includes(process.platform),
         current_version: currentVersion,
         latest_version: currentVersion,
         has_update: false,
@@ -63,17 +99,14 @@ export async function checkGithubUpdate(repo = "ShawnLi-code/boss-ai-router") {
     const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
 
-    // 优先选 Windows NSIS 安装包，其次便携版 .exe，其次 .msi
-    const preferredAsset =
-      assets.find((a) => /-setup\.exe$/i.test(a.name)) ||
-      assets.find((a) => /boss-ai-router.*\.exe$/i.test(a.name)) ||
-      assets.find((a) => /\.msi$/i.test(a.name)) ||
-      assets[0] ||
-      null;
+    const preferredAsset = selectReleaseAssetForPlatform(assets, process.platform, process.arch);
 
     return {
       ok: true,
       repo: cleanRepo,
+      platform: process.platform,
+      arch: process.arch,
+      can_auto_install: ["win32", "darwin", "linux"].includes(process.platform),
       current_version: currentVersion,
       latest_version: latestVersion,
       has_update: hasUpdate,
@@ -111,8 +144,8 @@ export async function downloadAndPrepareUpdate(downloadUrl, fileName, onProgress
   if (!downloadUrl || !/^https:\/\/(github\.com|objects\.githubusercontent\.com)\//i.test(downloadUrl)) {
     throw new Error("仅允许从 GitHub Releases 官方域名下载更新包");
   }
-  const safeName = path.basename(String(fileName || "boss-ai-router-update.exe")).replace(/[^a-zA-Z0-9._-]/g, "_");
-  const updateDir = path.join(os.tmpdir(), "boss-ai-router-updates");
+  const safeName = path.basename(String(fileName || "offerrouter-update.bin")).replace(/[^a-zA-Z0-9._-]/g, "_");
+  const updateDir = path.join(os.tmpdir(), "offerrouter-updates");
   fs.mkdirSync(updateDir, { recursive: true });
   const targetPath = path.join(updateDir, safeName);
 
@@ -122,7 +155,7 @@ export async function downloadAndPrepareUpdate(downloadUrl, fileName, onProgress
     const res = await fetch(downloadUrl, {
       signal: controller.signal,
       redirect: "follow",
-      headers: { "User-Agent": `boss-ai-router/${getCurrentVersion()}` },
+      headers: { "User-Agent": `offerrouter/${getCurrentVersion()}` },
     });
     if (!res.ok) throw new Error(`下载更新包失败：HTTP ${res.status}`);
 
@@ -155,10 +188,28 @@ export async function downloadAndPrepareUpdate(downloadUrl, fileName, onProgress
 }
 
 export function launchUpdateInstaller(downloadedPath, targetExePath = "") {
-  if (process.platform !== "win32") {
-    throw new Error("当前应用内自动安装仅支持 Windows 桌面端");
-  }
   const ext = path.extname(downloadedPath).toLowerCase();
+
+  if (process.platform === "darwin") {
+    const child = spawn("open", [downloadedPath], { detached: true, stdio: "ignore" });
+    child.unref();
+    return { mode: "dmg_open", path: downloadedPath, autoExit: false };
+  }
+
+  if (process.platform === "linux") {
+    if (/\.appimage$/i.test(downloadedPath)) {
+      try { fs.chmodSync(downloadedPath, 0o755); } catch {}
+    }
+    const targetToOpen = /\.deb$/i.test(downloadedPath) ? downloadedPath : path.dirname(downloadedPath);
+    const child = spawn("xdg-open", [targetToOpen], { detached: true, stdio: "ignore" });
+    child.unref();
+    return { mode: "linux_open", path: downloadedPath, autoExit: false };
+  }
+
+  if (process.platform !== "win32") {
+    throw new Error(`暂不支持当前平台 (${process.platform}) 自动打开安装包`);
+  }
+
   if (/-setup\.exe$/i.test(downloadedPath) || ext === ".msi") {
     const cmd = ext === ".msi" ? "msiexec" : downloadedPath;
     const args = ext === ".msi" ? ["/i", downloadedPath] : [];
@@ -168,10 +219,10 @@ export function launchUpdateInstaller(downloadedPath, targetExePath = "") {
       windowsHide: false,
     });
     child.unref();
-    return { mode: "installer", path: downloadedPath };
+    return { mode: "installer", path: downloadedPath, autoExit: true };
   }
 
-  // 便携版 boss-ai-router.exe 自替换脚本
+  // 便携版自替换脚本
   const exePath = targetExePath || path.join(PROJECT_ROOT, "src-tauri", "target", "release", "boss-ai-router.exe");
   const batPath = path.join(path.dirname(downloadedPath), "apply-update.cmd");
   const script = [
@@ -188,5 +239,5 @@ export function launchUpdateInstaller(downloadedPath, targetExePath = "") {
     windowsHide: true,
   });
   child.unref();
-  return { mode: "portable_replace", path: exePath };
+  return { mode: "portable_replace", path: exePath, autoExit: true };
 }

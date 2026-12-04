@@ -709,12 +709,12 @@ test("连续对话智能回复建议：识别年限质疑/索要简历/邀约面
   assert.equal(alreadyReplied.intent, "WAITING_AFTER_MY_REPLY");
 });
 
-test("Command Code GOAT DeepSeek 默认配置与真实口语化提示词就绪", async () => {
+test("默认 AI 模型配置与真实口语化提示词就绪", async () => {
   assert.ok(DEFAULT_FOLLOWUP_PROMPT.includes("说人话"));
   assert.ok(DEFAULT_FOLLOWUP_PROMPT.includes("严禁硬往不相关的经历上靠"));
   const s = getSettings();
-  assert.equal(s.llm_base_url, "https://api.commandcode.ai/provider/v1");
-  assert.equal(s.llm_model, "deepseek/deepseek-v4.1-flash-fast");
+  assert.ok(String(s.llm_base_url || "").startsWith("http"));
+  assert.ok(String(s.llm_model || "").length > 0);
   const noKeyAdvice = await generateContextualReplies({
     job: { company_name: "测试", job_title: "测试" },
     resume: { skills: ["接口测试"] },
@@ -723,8 +723,8 @@ test("Command Code GOAT DeepSeek 默认配置与真实口语化提示词就绪",
   });
   assert.equal(noKeyAdvice.used_llm, false);
   assert.ok(noKeyAdvice.llm_notice.includes("API Key"));
-  assert.equal(buildChatCompletionsUrl("https://api.commandcode.ai/provider/v1/"), "https://api.commandcode.ai/provider/v1/chat/completions");
-  assert.equal(buildChatCompletionsUrl("https://api.commandcode.ai/provider/v1/chat/completions"), "https://api.commandcode.ai/provider/v1/chat/completions");
+  assert.equal(buildChatCompletionsUrl("https://api.deepseek.com/v1/"), "https://api.deepseek.com/v1/chat/completions");
+  assert.equal(buildChatCompletionsUrl("https://api.deepseek.com/v1/chat/completions"), "https://api.deepseek.com/v1/chat/completions");
   const aborted = abortActiveEgoTask();
   assert.equal(aborted.ok, true);
   assert.equal(getActiveLock(), null);

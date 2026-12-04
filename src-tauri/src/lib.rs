@@ -1,326 +1,350 @@
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+#![recursion_limit = "256"]
+
+pub mod api;
+pub mod commute;
+pub mod db;
+pub mod ego;
+pub mod llm;
+pub mod matcher;
+pub mod platform_sync;
+pub mod profiles;
+pub mod reply_advisor;
+pub mod scoring;
+pub mod updater;
+
+#[cfg(test)]
+mod tests;
+
+use std::fs;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tauri::{Manager, RunEvent};
+use std::sync::Arc;
+use std::time::Duration;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-struct ServerProcess(Arc<Mutex<Option<Child>>>);
+use crate::api::{dispatch, find_chrome_executable, run_daily_patrol, AppState, EventSink, NoopEventSink};
+use crate::db::{today_date_str, Database};
+use crate::ego::resolve_ego_browser_binary;
 
-fn check_our_server(port: u16) -> bool {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let req = format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+struct TauriEventSink(AppHandle);
+
+impl EventSink for TauriEventSink {
+    fn emit(&self, event_name: &str, payload: Value) {
+        let _ = self.0.emit(
+            "offerrouter-event",
+            json!({
+                "kind": event_name,
+                "payload": payload,
+            }),
+        );
     }
-    let mut raw = Vec::with_capacity(2048);
-    let mut buf = [0u8; 512];
-    while raw.len() < 2048 {
-        match stream.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&raw);
-                if text.contains("200 OK") && (text.contains("boss-ai-router") || text.contains("tracks")) {
-                    return true;
-                }
+}
+
+#[tauri::command]
+async fn api_dispatch(
+    state: tauri::State<'_, Arc<AppState>>,
+    method: String,
+    path: String,
+    body: Option<String>,
+) -> Result<Value, String> {
+    let resp = dispatch(state.inner().clone(), &method, &path, &body.unwrap_or_default()).await;
+    Ok(json!({
+        "status": resp.status,
+        "ok": resp.status < 400,
+        "data": resp.body,
+    }))
+}
+
+fn create_main_window(app: &AppHandle, custom_data_dir: Option<PathBuf>) -> tauri::Result<()> {
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("OfferRouter · 全岗位智能选岗与投递协同助手")
+        .inner_size(1440.0, 920.0)
+        .min_inner_size(1120.0, 720.0)
+        .center()
+        .visible(true);
+
+    if let Some(dir) = custom_data_dir {
+        builder = builder.data_directory(dir);
+    }
+    let _win = builder.build()?;
+    Ok(())
+}
+
+fn spawn_daily_patrol_scheduler(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            let settings = state.db.get_settings();
+            if settings.get("daily_check_enabled").map(|s| s.as_str()) != Some("true") {
+                continue;
+            }
+            let today = today_date_str();
+            if settings.get("last_daily_check_date").map(|s| s.as_str()) == Some(today.as_str()) {
+                continue;
+            }
+            let target_time = settings
+                .get("daily_check_time")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("09:30");
+            let now_hhmm = chrono::Local::now().format("%H:%M").to_string();
+            if now_hhmm.as_str() < target_time {
+                continue;
+            }
+            if state.slots.get_active_summary().get("busy").and_then(|v| v.as_bool()).unwrap_or(false) {
+                continue;
+            }
+            let watch = crate::profiles::parse_keyword_list(
+                settings.get("watchlist_keywords").map(|s| s.as_str()).unwrap_or("[]"),
+            );
+            if watch.is_empty() {
+                continue;
+            }
+            state.log_event(&format!("⏰ 触发每日自动巡检 ({now_hhmm})"), "info");
+            if let Ok(res) = run_daily_patrol(&state, &json!({})).await {
+                let summary = format!(
+                    "自动巡检完成: 扫描 {} / 精选 {}",
+                    res.get("scanned").and_then(|v| v.as_u64()).unwrap_or(0),
+                    res.get("kept").and_then(|v| v.as_u64()).unwrap_or(0)
+                );
+                let _ = state.db.set_setting("last_daily_check_date", &today);
+                let _ = state.db.set_setting("last_daily_check_summary", &summary);
             }
         }
-    }
-    false
+    });
 }
 
-fn find_free_port(preferred: u16) -> u16 {
-    if TcpListener::bind(("127.0.0.1", preferred)).is_ok() {
-        return preferred;
+pub fn run_self_test() -> Result<(), String> {
+    println!("============================================================");
+    println!(
+        "OfferRouter v{} Pure-Rust Headless Self-Test ({} / {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    println!("============================================================");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "offerrouter_selftest_{}_{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_millis()
+    ));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("create temp dir failed: {e}"))?;
+
+    let result = (|| -> Result<(), String> {
+        let db = Arc::new(Database::open_in_dir(&temp_dir)?);
+        let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| format!("tokio runtime init failed: {e}"))?;
+
+        rt.block_on(async {
+            // 1. Health & universal defaults
+            let health = dispatch(state.clone(), "GET", "/api/health", "").await;
+            if health.status != 200 || health.body.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                return Err(format!("GET /api/health failed: {:?}", health.body));
+            }
+            println!("[PASS] GET /api/health -> runtime={}", health.body["runtime"]);
+
+            let init_state = dispatch(state.clone(), "GET", "/api/state", "").await;
+            if init_state.status != 200 {
+                return Err("GET /api/state failed".into());
+            }
+            let preset = init_state.body.pointer("/settings/job_profile_preset").and_then(|v| v.as_str()).unwrap_or("");
+            let onboarded = init_state.body.pointer("/settings/onboarding_completed").and_then(|v| v.as_str()).unwrap_or("");
+            if preset != "general" || onboarded != "false" {
+                return Err(format!("Unexpected default preset/onboarding: {preset} / {onboarded}"));
+            }
+            println!("[PASS] GET /api/state -> universal defaults verified (preset={preset}, onboarding={onboarded})");
+
+            // 2. Preflight & binary probes
+            let preflight = dispatch(state.clone(), "GET", "/api/preflight", "").await;
+            let ego_res = resolve_ego_browser_binary("");
+            let chrome_found = find_chrome_executable().is_some();
+            if preflight.status != 200 {
+                return Err("GET /api/preflight failed".into());
+            }
+            println!(
+                "[PASS] GET /api/preflight -> ego_installed={} ({}), chrome_detected={}",
+                ego_res.exists, ego_res.bin, chrome_found
+            );
+
+            // 3. Apply preset (backend -> import jobs -> evaluate -> favorite -> blacklist -> export)
+            let apply_res = dispatch(
+                state.clone(),
+                "POST",
+                "/api/profile/apply-preset",
+                &json!({
+                    "job_profile_preset": "backend",
+                    "company_risk_mode": "balanced",
+                    "watchlist_keywords": ["Rust后端", "Go开发"],
+                    "expected_cities": ["深圳", "上海"],
+                    "filter_min_salary_k": 15,
+                    "resume_summary": "3年后端微服务研发经验，精通 Rust/Go/PostgreSQL/Redis",
+                    "resume_skills": ["Rust", "Go", "PostgreSQL", "Redis", "Docker"]
+                })
+                .to_string(),
+            )
+            .await;
+            if apply_res.status != 200 {
+                return Err(format!("POST /api/profile/apply-preset failed: {:?}", apply_res.body));
+            }
+            println!("[PASS] POST /api/profile/apply-preset (backend)");
+
+            // 4. Import sample jobs
+            let import_res = dispatch(
+                state.clone(),
+                "POST",
+                "/api/jobs/import",
+                &json!({
+                    "runWebSearch": false,
+                    "jobs": [
+                        {
+                            "external_id": "selftest-job-1",
+                            "job_title": "Rust / Go 服务端开发工程师",
+                            "company_name": "腾讯科技(深圳)有限公司",
+                            "city": "深圳",
+                            "salary_range": "20-35K·15薪",
+                            "experience_req": "1-3年",
+                            "scale": "10000人以上",
+                            "financing": "已上市",
+                            "jd_text": "负责高并发后端微服务研发，熟悉 Rust、Go、PostgreSQL、Redis、Docker。"
+                        },
+                        {
+                            "external_id": "selftest-job-2",
+                            "job_title": "电话销售专员",
+                            "company_name": "某营销公司",
+                            "city": "北京",
+                            "salary_range": "4-6K",
+                            "experience_req": "经验不限",
+                            "jd_text": "负责每日电话外呼销售。"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+            .await;
+            if import_res.status != 200 {
+                return Err(format!("POST /api/jobs/import failed: {:?}", import_res.body));
+            }
+            let imported = import_res.body.get("jobs").and_then(|v| v.as_array()).ok_or("missing imported jobs")?;
+            if imported.len() != 2 {
+                return Err(format!("Expected 2 imported jobs, got {}", imported.len()));
+            }
+            let job1_id = imported[0]["id"].as_i64().unwrap_or(0);
+            let job2_filter = imported[1]["filter_status"].as_str().unwrap_or("");
+            if imported[0]["filter_status"].as_str() != Some("PASS") || job2_filter != "FILTERED" {
+                return Err(format!("Unexpected eligibility filtering: j1={}, j2={job2_filter}", imported[0]["filter_status"]));
+            }
+            println!(
+                "[PASS] POST /api/jobs/import -> scoring & eligibility parity OK (job1 score={}, job2={job2_filter})",
+                imported[0]["match_score"]
+            );
+
+            // 5. Evaluate + Favorite toggle + Batch Favorite + Blacklist + Export
+            let eval_res = dispatch(state.clone(), "POST", &format!("/api/jobs/{job1_id}/evaluate"), r#"{"useLlm":false}"#).await;
+            if eval_res.status != 200 {
+                return Err(format!("POST /api/jobs/{job1_id}/evaluate failed"));
+            }
+
+            let fav_res = dispatch(state.clone(), "PATCH", &format!("/api/jobs/{job1_id}"), r#"{"is_favorite":true,"lightweight":true}"#).await;
+            if fav_res.status != 200 || fav_res.body.pointer("/job/is_favorite").and_then(|v| v.as_bool()) != Some(true) {
+                return Err("PATCH favorite failed".into());
+            }
+
+            let bl_res = dispatch(state.clone(), "POST", "/api/blacklist", r#"{"company_name":"黑盒外包测试","reason":"自检"}"#).await;
+            if bl_res.status != 200 {
+                return Err("POST /api/blacklist failed".into());
+            }
+
+            let export_res = dispatch(state.clone(), "GET", "/api/export", "").await;
+            if export_res.status != 200 || export_res.body.get("jobs").and_then(|v| v.as_array()).map(|a| a.len()) != Some(2) {
+                return Err("GET /api/export failed".into());
+            }
+
+            let del_res = dispatch(state.clone(), "DELETE", &format!("/api/jobs/{job1_id}"), "").await;
+            if del_res.status != 200 {
+                return Err("DELETE /api/jobs/:id failed".into());
+            }
+
+            println!("[PASS] Evaluate / Favorite / Blacklist / Export / Delete CRUD verified");
+            Ok::<(), String>(())
+        })
+    })();
+
+    let _ = fs::remove_dir_all(&temp_dir);
+    if result.is_ok() {
+        println!("============================================================");
+        println!("ALL HEADLESS SELF-TESTS PASSED (0 HTTP PORTS / 0 NODE RUNTIME)");
+        println!("============================================================");
     }
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(preferred)
+    result
 }
 
-fn resolve_server_entry(app: &tauri::AppHandle) -> Option<(PathBuf, PathBuf, bool)> {
-    let candidates = [
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().map(|p| p.to_path_buf()),
-        std::env::current_dir().ok(),
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())),
-    ];
-    for base_opt in candidates.into_iter().flatten() {
-        let script = base_opt.join("src").join("server.mjs");
-        if script.exists() {
-            return Some((base_opt, script, false));
+pub fn run_verify_db_smoke() -> Result<(), String> {
+    let db = Arc::new(Database::open_default()?);
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    rt.block_on(async {
+        let st = dispatch(state.clone(), "GET", "/api/state", "").await;
+        if st.status != 200 {
+            return Err(format!("GET /api/state returned status {}", st.status));
         }
-    }
-
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let direct = res_dir.join("src").join("server.mjs");
-        if direct.exists() {
-            return Some((res_dir, direct, true));
+        if !st.body["activeLock"].is_null() {
+            return Err("activeLock should be null when idle".into());
         }
-        let up = res_dir.join("_up_").join("src").join("server.mjs");
-        if up.exists() {
-            return Some((res_dir.join("_up_"), up, true));
+        let jobs = st.body["jobs"].as_array().ok_or("jobs is not array")?;
+        let logs = st.body["logs"].as_array().ok_or("logs is not array")?;
+        let delivered = st.body["funnel"]["A"]["delivered"].as_u64().unwrap_or(0);
+        if let Some(first) = jobs.first() {
+            let jid = first["id"].as_i64().unwrap_or(0);
+            let det = dispatch(state.clone(), "GET", &format!("/api/jobs/{jid}"), "").await;
+            if det.status != 200 || det.body["id"].as_i64() != Some(jid) {
+                return Err(format!("GET /api/jobs/{jid} flat check failed (status {})", det.status));
+            }
         }
-    }
-    None
-}
-
-fn spawn_node_server(app: &tauri::AppHandle) -> Result<(u16, Option<Child>), String> {
-    if check_our_server(3789) {
-        return Ok((3789, None));
-    }
-
-    let port = find_free_port(3789);
-    let (work_dir, script_path, is_packaged) = resolve_server_entry(app)
-        .ok_or_else(|| "找不到 src/server.mjs 服务端入口文件".to_string())?;
-
-    let mut cmd = Command::new("node");
-    cmd.arg(&script_path)
-        .current_dir(&work_dir)
-        .env("BOSS_ROUTER_PORT", port.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        cmd.env("BOSS_ROUTER_EXE_PATH", exe_path);
-    }
-
-    if is_packaged {
-        if let Ok(data_base) = app.path().app_local_data_dir() {
-            cmd.env("BOSS_ROUTER_DATA_DIR", data_base.join("data"));
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 Node 引擎失败（请确认已安装 Node.js >= 22.5）：{e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while Instant::now() < deadline {
-        if check_our_server(port) {
-            return Ok((port, Some(child)));
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("本地服务提前退出：{status}"));
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-
-    let _ = child.kill();
-    Err("等待本地服务就绪超时".to_string())
-}
-
-const SINGLE_INSTANCE_PORT: u16 = 37901;
-
-#[cfg(target_os = "windows")]
-fn current_desktop_name() -> String {
-    use std::ffi::c_void;
-    extern "system" {
-        fn GetCurrentThreadId() -> u32;
-    }
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetThreadDesktop(dwThreadId: u32) -> *mut c_void;
-        fn GetUserObjectInformationA(
-            hObj: *mut c_void,
-            nIndex: i32,
-            pvInfo: *mut u8,
-            nLength: u32,
-            lpnLengthNeeded: *mut u32,
-        ) -> i32;
-    }
-    const UOI_NAME: i32 = 2;
-    unsafe {
-        let desk = GetThreadDesktop(GetCurrentThreadId());
-        if desk.is_null() {
-            return String::new();
-        }
-        let mut needed: u32 = 0;
-        let _ = GetUserObjectInformationA(desk, UOI_NAME, std::ptr::null_mut(), 0, &mut needed);
-        if needed == 0 || needed > 512 {
-            return String::new();
-        }
-        let mut buf = vec![0u8; needed as usize];
-        if GetUserObjectInformationA(desk, UOI_NAME, buf.as_mut_ptr(), needed, &mut needed) == 0 {
-            return String::new();
-        }
-        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        String::from_utf8_lossy(&buf[..end]).to_string()
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn current_desktop_name() -> String {
-    "default".to_string()
-}
-
-fn log_startup_error(msg: &str) {
-    let path = std::env::temp_dir().join("boss-ai-router-startup.log");
-    let _ = std::fs::write(&path, msg);
-}
-
-fn try_focus_existing_instance() -> bool {
-    let addr: SocketAddr = format!("127.0.0.1:{SINGLE_INSTANCE_PORT}").parse().unwrap();
-    let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(200)) else {
-        return false;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(900)));
-    let req = format!("FOCUS:{}\n", current_desktop_name());
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut ack = [0u8; 16];
-    matches!(stream.read(&mut ack), Ok(n) if n >= 2 && &ack[..2] == b"OK")
-}
-
-fn create_main_window(app: &tauri::App) -> tauri::Result<()> {
-    let make_builder = || {
-        tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
-            .title("Boss AI Router · 智能选岗与一键沟通助手")
-            .inner_size(1340.0, 860.0)
-            .min_inner_size(960.0, 640.0)
-            .resizable(true)
-            .center()
-    };
-
-    if make_builder().build().is_ok() {
-        return Ok(());
-    }
-
-    // Fallback when default EBWebView profile is locked (HRESULT 0x800700AA)
-    let fallback_dir = std::env::temp_dir().join(format!("boss-ai-router-wv-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&fallback_dir);
-    make_builder().data_directory(fallback_dir).build()?;
-    Ok(())
+        println!(
+            "PASS legacy DB compat: jobs={}, logs={}, funnel_A_delivered={}, activeLock_is_null=true",
+            jobs.len(),
+            logs.len(),
+            delivered
+        );
+        Ok(())
+    })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if try_focus_existing_instance() {
-        return;
-    }
+    let db = Arc::new(Database::open_default().expect("failed to initialize OfferRouter SQLite DB"));
 
-    let shared_child = Arc::new(Mutex::new(None));
-    let app = tauri::Builder::default()
-        .manage(ServerProcess(shared_child.clone()))
+    let builder = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![api_dispatch])
         .setup(move |app| {
-            if let Err(err) = create_main_window(app) {
-                log_startup_error(&format!("create_main_window failed: {err}"));
-                return Err(err.into());
-            }
-
-            let focus_handle = app.handle().clone();
-            let host_desktop = current_desktop_name();
-            if let Ok(listener) = TcpListener::bind(("127.0.0.1", SINGLE_INSTANCE_PORT)) {
-                std::thread::spawn(move || {
-                    for mut stream in listener.incoming().flatten() {
-                        let mut buf = [0u8; 256];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let caller_desktop = req.trim().strip_prefix("FOCUS:").unwrap_or("");
-                        if !host_desktop.is_empty() && !caller_desktop.is_empty() && caller_desktop != host_desktop {
-                            let _ = stream.write_all(b"DENY\n");
-                            continue;
-                        }
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let h = focus_handle.clone();
-                        let scheduled = focus_handle.run_on_main_thread(move || {
-                            let ok = if let Some(win) = h.get_webview_window("main") {
-                                let _ = win.unminimize();
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                win.is_visible().unwrap_or(true)
-                            } else {
-                                false
-                            };
-                            let _ = tx.send(ok);
-                        });
-                        let focused = scheduled.is_ok()
-                            && matches!(rx.recv_timeout(Duration::from_millis(700)), Ok(true));
-                        let _ = stream.write_all(if focused { b"OK\n" } else { b"DENY\n" });
-                    }
-                });
-            }
-
             let handle = app.handle().clone();
-            let child_slot = shared_child.clone();
-            std::thread::spawn(move || {
-                match spawn_node_server(&handle) {
-                    Ok((port, maybe_child)) => {
-                        if let Some(child) = maybe_child {
-                            if let Ok(mut guard) = child_slot.lock() {
-                                *guard = Some(child);
-                            }
-                        }
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let target: tauri::Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
-                            let _ = win.navigate(target);
-                        }
-                        // Monitor for exit code 42 (self-update restart signal)
-                        loop {
-                            std::thread::sleep(Duration::from_millis(450));
-                            let mut exited_for_update = false;
-                            if let Ok(mut guard) = child_slot.lock() {
-                                if let Some(ref mut ch) = *guard {
-                                    if let Ok(Some(st)) = ch.try_wait() {
-                                        if st.code() == Some(42) {
-                                            exited_for_update = true;
-                                            *guard = None;
-                                        } else {
-                                            *guard = None;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                            if exited_for_update {
-                                handle.exit(0);
-                                break;
-                            }
-                        }
-                    }
-                    Err(err_msg) => {
-                        if let Some(win) = handle.get_webview_window("main") {
-                            let js = format!(
-                                "document.getElementById('status').textContent = {};",
-                                format!("{:?}", err_msg)
-                            );
-                            let _ = win.eval(&js);
-                        }
-                    }
-                }
-            });
+            let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink(handle.clone()));
+            let state = Arc::new(AppState::new(db.clone(), sink));
+            app.manage(state.clone());
+
+            spawn_daily_patrol_scheduler(state);
+
+            if create_main_window(&handle, None).is_err() {
+                let fallback_dir = db.data_dir.join(format!("webview2-fallback-{}", std::process::id()));
+                let _ = fs::create_dir_all(&fallback_dir);
+                let _ = create_main_window(&handle, Some(fallback_dir));
+            }
             Ok(())
-        })
+        });
+
+    let app = builder
         .build(tauri::generate_context!())
-        .expect("error while building tauri application");
+        .expect("error while building OfferRouter Tauri application");
 
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
-            if let Ok(mut guard) = app_handle.state::<ServerProcess>().0.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+            if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
+                state.slots.abort_all();
             }
         }
     });
