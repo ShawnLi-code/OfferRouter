@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="120" y1="60" x2="904" y2="964" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1b1d22"/>
+      <stop offset="100%" stop-color="#0d0e11"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="120" y1="60" x2="904" y2="964" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.13"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Matte Charcoal Squircle -->
+  <rect x="48" y="48" width="928" height="928" rx="216" fill="url(#bg)"/>
+  <rect x="50" y="50" width="924" height="924" rx="214" stroke="url(#rim)" stroke-width="4"/>
+
+  <!-- Left Spine: x=292..352 (outer), clean 40px gap to lobes at x=392 -->
+  <rect x="292" y="280" width="60" height="464" rx="26" fill="#F4F4F6"/>
+
+  <!-- Upper Track (A-Track · Quiet Slate, outer y=280..492) -->
+  <path d="M432 309 H582 C627.3 309 664 345.7 664 391 V391 C664 430.8 631.8 463 592 463 H432 C425.4 463 420 457.6 420 451 V321 C420 314.4 425.4 309 432 309 Z"
+        stroke="#64748B" stroke-width="58" stroke-linejoin="round" fill="none"/>
+
+  <!-- Lower Track (B-Track · Crisp Ivory, outer y=532..744) -->
+  <path d="M432 561 H608 C647.8 561 680 593.2 680 633 V633 C680 678.3 643.3 715 598 715 H432 C425.4 715 420 709.6 420 703 V573 C420 566.4 425.4 561 432 561 Z"
+        stroke="#F4F4F6" stroke-width="58" stroke-linejoin="round" fill="none"/>
+
+  <!-- Restrained Active Route Indicator (Optically centered in lower window x=449..651, y=590..686) -->
+  <rect x="498" y="615" width="96" height="46" rx="23" fill="#14B8A6"/>
+</svg>

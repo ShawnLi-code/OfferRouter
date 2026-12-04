@@ -1,0 +1,591 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    try {
+      var savedScheme = localStorage.getItem("color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (e) {}
+    document.documentElement.classList.add("js-motion");
+  </script>
+  <title>OfferRouter · 本地优先的 AI 求职选岗与企业风控桌面应用</title>
+  <meta name="description" content="OfferRouter 是一款基于 Pure Rust + Tauri 2 的开源跨平台桌面应用，提供 9 大职业赛道冷启动、3 档企业风控排雷、Ego 低频拟人防风控与 100% 本地 SQLite 隐私存储。" />
+  <meta property="og:title" content="OfferRouter · 把求职从海投，变成精准路由" />
+  <meta property="og:description" content="Pure Rust + Tauri 2 原生单文件桌面应用，零本地 HTTP 端口、零云端上传，支持 Windows / macOS / Linux。" />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="assets/images/workspace-light.webp" />
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-content">跳至正文内容</a>
+
+  <header class="site-header">
+    <div class="shell header-inner">
+      <a class="brand-mark" href="#top" aria-label="OfferRouter 首页">
+        <img src="assets/logo.svg" alt="" width="28" height="28" />
+        <span>OfferRouter</span>
+      </a>
+
+      <nav class="site-nav" aria-label="主导航">
+        <a href="#router-demo">风控路由</a>
+        <a href="#capabilities">核心能力</a>
+        <a href="#privacy">本地架构</a>
+        <a href="#download">三端下载</a>
+        <a href="#faq">常见问题</a>
+      </nav>
+
+      <div class="header-actions">
+        <a
+          class="text-link star-link"
+          href="https://github.com/ShawnLi-code/OfferRouter"
+          target="_blank"
+          rel="noopener noreferrer"
+          id="nav-github-link"
+        >
+          <span>GitHub</span>
+          <span class="star-count" id="github-star-count" aria-label="GitHub Star 数">MIT 开源</span>
+        </a>
+
+        <button
+          type="button"
+          class="theme-toggle"
+          id="theme-toggle"
+          aria-label="切换浅色或深色外观"
+        >
+          <span class="theme-opt-dark" aria-hidden="true">深色</span>
+          <span class="theme-opt-light" aria-hidden="true">浅色</span>
+        </button>
+
+        <a class="btn-primary header-cta" href="#download" id="header-download-cta">下载应用</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content">
+    <!-- HERO -->
+    <section class="hero-section" id="top">
+      <div class="shell hero-grid">
+        <div class="hero-copy">
+          <h1 class="hero-title">
+            <span class="mask-line"><span class="mask-inner">把求职从海投，</span></span>
+            <span class="mask-line"><span class="mask-inner">变成精准路由。</span></span>
+          </h1>
+          <p class="hero-lead reveal-item">
+            OfferRouter 是面向全行业的 Pure Rust 与 Tauri 2 原生单文件桌面应用。内置 9 大职业赛道画像、3 档企业风控排雷与 Ego 低频拟人调度，所有简历与密钥仅存在你的本地 SQLite 数据库，零端口监听，零云端上传。
+          </p>
+          <div class="hero-actions reveal-item">
+            <a
+              class="btn-primary"
+              id="hero-os-download"
+              href="https://github.com/ShawnLi-code/OfferRouter/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              下载 v1.0.0 桌面版
+            </a>
+            <a
+              class="btn-secondary"
+              href="https://github.com/ShawnLi-code/OfferRouter"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              查看 GitHub 源码
+            </a>
+          </div>
+          <p class="hero-meta reveal-item" id="hero-release-meta">
+            支持 Windows x64、macOS（Apple Silicon / Intel）与 Linux · 安装包轻至 6.4 MB · MIT 开源协议
+          </p>
+        </div>
+
+        <dl class="hero-facts reveal-item" aria-label="关键技术规格">
+          <div class="fact-item">
+            <dt class="fact-val">6.4 MB</dt>
+            <dd class="fact-desc">纯 Rust 原生安装程序，零 Node.js 运行时</dd>
+          </div>
+          <div class="fact-item">
+            <dt class="fact-val">0 端口</dt>
+            <dd class="fact-desc">Tauri 进程内 IPC，不监听本地 HTTP</dd>
+          </div>
+          <div class="fact-item">
+            <dt class="fact-val">9 赛道</dt>
+            <dd class="fact-desc">首次 3 步冷启动，支持全行业自定义</dd>
+          </div>
+          <div class="fact-item">
+            <dt class="fact-val">100% 本地</dt>
+            <dd class="fact-desc">SQLite WAL 存储，简历永不离开本机</dd>
+          </div>
+        </dl>
+      </div>
+
+      <div class="shell hero-stage-wrap">
+        <figure class="hero-stage reveal-item" data-ui>
+          <div class="stage-bar">
+            <span class="stage-caption">OfferRouter v1.0.0 实机工作台（虚构示例数据）</span>
+            <div class="stage-controls" role="group" aria-label="切换实机预览主题">
+              <button type="button" class="stage-switch is-active" data-stage-shot="light">浅色界面</button>
+              <button type="button" class="stage-switch" data-stage-shot="dark">深色界面</button>
+            </div>
+          </div>
+          <div class="stage-media" id="hero-stage-media" data-active-shot="light">
+            <img
+              class="stage-img stage-img-light"
+              src="assets/images/workspace-light.webp"
+              alt="OfferRouter 浅色模式桌面工作台：左侧赛道导航、中部企业风控岗位列表与右侧五维匹配分析"
+              width="1440"
+              height="900"
+              fetchpriority="high"
+            />
+            <img
+              class="stage-img stage-img-dark"
+              src="assets/images/workspace-dark.webp"
+              alt="OfferRouter 深色模式桌面工作台：高对比暗色界面与绿黄红三区风控标注"
+              width="1440"
+              height="900"
+              fetchpriority="low"
+              loading="lazy"
+            />
+          </div>
+        </figure>
+      </div>
+    </section>
+
+    <!-- SECTION 1: LIVE INTERACTIVE RISK & MATCH ROUTER (THE LIVE THING) -->
+    <section class="band band-stone" id="router-demo" aria-labelledby="demo-heading">
+      <div class="shell">
+        <div class="section-intro">
+          <h2 id="demo-heading" class="reveal-item">同一批职位，按你的风控标准实时路由</h2>
+          <p class="section-lead reveal-item">
+            不用下载软件，直接在这里切换职业赛道与 3 档企业风控模式。看看 OfferRouter 如何在几毫秒内重新划分绿、黄、红区，拆解 5 维匹配证据，并写出不带模板味的口语化开场白。
+          </p>
+        </div>
+
+        <div class="router-sim reveal-item" data-ui>
+          <div class="sim-controls-bar">
+            <div class="control-group">
+              <span class="control-label" id="track-group-label">职业赛道预设</span>
+              <div class="segmented" role="group" aria-labelledby="track-group-label" id="sim-track-group">
+                <button type="button" class="seg-btn is-active" data-track="ai_algo" aria-pressed="true">AI Agent / 大模型</button>
+                <button type="button" class="seg-btn" data-track="qa_ai" aria-pressed="false">软件测试 / AI评测</button>
+                <button type="button" class="seg-btn" data-track="backend" aria-pressed="false">后端 / 服务端</button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <span class="control-label" id="risk-group-label">企业风控策略</span>
+              <div class="segmented" role="group" aria-labelledby="risk-group-label" id="sim-risk-group">
+                <button type="button" class="seg-btn is-active" data-risk="balanced" aria-pressed="true">大众平衡（默认）</button>
+                <button type="button" class="seg-btn" data-risk="big_tech" aria-pressed="false">大厂 / 稳健优先</button>
+                <button type="button" class="seg-btn" data-risk="strict_bgcheck" aria-pressed="false">严背调避险</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-workspace">
+            <div class="sim-list-col" role="listbox" aria-label="模拟岗位路由列表" id="sim-job-list">
+              <!-- Populated by app.js; static fallback below -->
+              <noscript>
+                <div class="sim-noscript">开启 JavaScript 后可实时切换 3 档企业风控与 3 大赛道查看路由结果。</div>
+              </noscript>
+            </div>
+
+            <div class="sim-inspector-col" id="sim-inspector" aria-live="polite">
+              <!-- Populated by app.js -->
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 2: CAPABILITIES WITH REAL CROPPED UI PLATES (ASYMMETRIC EDITORIAL) -->
+    <section class="band band-paper" id="capabilities" aria-labelledby="cap-heading">
+      <div class="shell">
+        <div class="section-intro">
+          <h2 id="cap-heading" class="reveal-item">把繁琐筛岗，做成安静顺手的工具</h2>
+          <p class="section-lead reveal-item">
+            不搞噱头功能，每一项能力都针对求职时最耗精力的环节：筛掉不靠谱的岗位、算清真实匹配度、保护账号安全、管好全平台沟通。
+          </p>
+        </div>
+
+        <div class="editorial-split reveal-item">
+          <div class="editorial-text">
+            <h3>三区企业风控与防撞车保护</h3>
+            <p>
+              系统根据你选定的风控档位自动分析企业规模、融资阶段、招聘角色与 JD 隐性表述。遇到驻场外包、培训贷收费实训、参保异常或严背调信号立即标红预警，并结合联网口碑补查与集团分公司名称归一化，避免重复打扰同一家公司。
+            </p>
+            <dl class="plain-specs">
+              <div>
+                <dt>大众平衡模式</dt>
+                <dd>大厂、上市公司与 HRBP 中性展示，只盯外包、培训与负面舆情。</dd>
+              </div>
+              <div>
+                <dt>大厂稳健优先</dt>
+                <dd>优先突出规范融资与中大规模团队，加强小微无融资提醒。</dd>
+              </div>
+              <div>
+                <dt>严背调避险</dt>
+                <dd>强化识别第三方背调、查流水、央国企金融与驻场外包信号。</dd>
+              </div>
+            </dl>
+          </div>
+          <figure class="editorial-plate" data-ui>
+            <img
+              src="assets/images/detail-triage-list.webp"
+              alt="OfferRouter 岗位筛选列表界面：展示绿区与红区风险分、薪资高亮与智能标签"
+              width="461"
+              height="647"
+              loading="lazy"
+            />
+            <figcaption>主列表一眼区分绿/黄/红区、理想薪资与专题筛选标签</figcaption>
+          </figure>
+        </div>
+
+        <div class="editorial-split editorial-split-reverse reveal-item">
+          <div class="editorial-text">
+            <h3>五维匹配分析、口语化助聊与图片简历</h3>
+            <p>
+              针对每一份岗位，Rust 引擎先用本地能力词典从核心技能、经验年限、薪资贴合、行业场景与硬性门槛五个维度打分，并给出“推荐沟通 / 匹配良好 / 匹配偏低”明确建议。不填大模型 API Key 也能完整使用规则匹配与 3 套话术模板。
+            </p>
+            <dl class="plain-specs">
+              <div>
+                <dt>8+ 大模型接口预设</dt>
+                <dd>内置 DeepSeek、硅基流动、智谱、通义千问、Kimi、OpenAI 与本地 Ollama。</dd>
+              </div>
+              <div>
+                <dt>PDF 一键转高清长图</dt>
+                <dd>聊天窗口支持发送文字加高清图片简历，HR 手机端点开即看，无需等待附件同意。</dd>
+              </div>
+              <div>
+                <dt>Ego 低频拟人防风控</dt>
+                <dd>复用本机 Ego Lite 登录态，同号串行防并发，遇滑块自动移交人工并触发当日熔断。</dd>
+              </div>
+            </dl>
+          </div>
+          <figure class="editorial-plate" data-ui>
+            <img
+              src="assets/images/detail-match-inspector.webp"
+              alt="OfferRouter 五维匹配检查器与专属打招呼话术面板"
+              width="754"
+              height="775"
+              loading="lazy"
+            />
+            <figcaption>右侧检查器实时展示风险依据、能力命中项与 120 字内定制开场白</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 3: LOCAL-FIRST PRIVACY & CLI WORKFLOW (DEEP CONTRAST CHAPTER) -->
+    <section class="band band-ink" id="privacy" aria-labelledby="privacy-heading">
+      <div class="shell">
+        <div class="section-intro">
+          <h2 id="privacy-heading" class="reveal-item">纯 Rust 单文件，零端口不上传</h2>
+          <p class="section-lead reveal-item">
+            求职简历、沟通记录和大模型密钥都是高度敏感的个人数据。OfferRouter v1.0 彻底移除 Node.js 运行时与本地 HTTP 端口，前后端仅在操作系统进程内通过 Tauri IPC 对话。
+          </p>
+        </div>
+
+        <div class="arch-diagram reveal-item" data-ui aria-label="本地零上传数据流架构">
+          <div class="arch-chain">
+            <div class="arch-step">
+              <span class="arch-role">原生界面层</span>
+              <strong>Tauri 2 Native WebView</strong>
+              <p>系统自带渲染内核，安装包轻至 6.4 MB</p>
+            </div>
+            <span class="arch-connector" aria-hidden="true">IPC →</span>
+            <div class="arch-step">
+              <span class="arch-role">核心计算层</span>
+              <strong>Pure Rust Engine</strong>
+              <p>匹配评分、企业风控、通勤测算与多平台归档</p>
+            </div>
+            <span class="arch-connector" aria-hidden="true">SQLite →</span>
+            <div class="arch-step">
+              <span class="arch-role">持久存储层</span>
+              <strong>Local SQLite (WAL)</strong>
+              <p>简历、岗位池、黑名单与 Key 仅存本机目录</p>
+            </div>
+            <span class="arch-connector" aria-hidden="true">Ego →</span>
+            <div class="arch-step">
+              <span class="arch-role">浏览器层</span>
+              <strong>Local Ego Lite</strong>
+              <p>复用用户登录态，遇滑块自动 handOff 保护账号</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="cli-split reveal-item">
+          <div class="cli-copy">
+            <h3>也支持命令行无头自检与脚本调度</h3>
+            <p>
+              除了图形桌面端，同一个单文件二进制还内置无头模式。无需显示器或桌面环境，即可在 Linux 服务器或本地自动化脚本中执行端到端自检、多平台预检与接口调用。
+            </p>
+            <div class="code-panel">
+              <div class="code-head">
+                <span>无头 CLI 与端到端验证</span>
+                <button type="button" class="copy-btn" data-copy-target="cli-snippet">复制命令</button>
+              </div>
+              <pre><code id="cli-snippet"># 无头端到端自检（0 端口 / 0 GUI 依赖，退出码 0 即通过）
+./OfferRouter --self-test
+
+# 多平台轻量预检（无变化退出码 10 静默跳过，有变化返回 0）
+./OfferRouter --cli precheck \
+  --platforms boss,zhaopin,job51,nowcoder,email163</code></pre>
+            </div>
+          </div>
+
+          <figure class="dark-plate" data-ui>
+            <img
+              src="assets/images/detail-dark-workbench.webp"
+              alt="OfferRouter 深色模式工作台全景细节"
+              width="1440"
+              height="900"
+              loading="lazy"
+            />
+            <figcaption>软件内置自动同步系统深/浅色模式，不开启任何外部端口</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 4: MULTI-PLATFORM MATRIX & ROADMAP (RECOGNITION TABLE) -->
+    <section class="band band-paper" id="roadmap" aria-labelledby="roadmap-heading">
+      <div class="shell">
+        <div class="section-intro">
+          <h2 id="roadmap-heading" class="reveal-item">多平台适配与演进路线</h2>
+          <p class="section-lead reveal-item">
+            以 Boss 直聘完整闭环为起点，逐步将主流招聘渠道与邮箱 ATS 进展统一收口到同一份本地求职漏斗中。
+          </p>
+        </div>
+
+        <div class="table-wrap reveal-item">
+          <table class="roadmap-table">
+            <thead>
+              <tr>
+                <th scope="col">平台 / 能力</th>
+                <th scope="col">当前阶段</th>
+                <th scope="col">已覆盖能力与下一步计划</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Boss 直聘</strong></td>
+                <td><span class="status-tag status-live">正式支持</span></td>
+                <td>全行业巡检抓取、5 维匹配、3 档企业风控、单/批量拟人打招呼、高清图片简历发送、7 类会话状态同步与 AI 助聊。</td>
+              </tr>
+              <tr>
+                <td><strong>智联招聘</strong></td>
+                <td><span class="status-tag status-beta">台账同步 Beta</span></td>
+                <td>已支持通过 Ego 会话自动同步历史投递与 HR 回复到统一漏斗；正在推进定向选岗与沟通闭环。</td>
+              </tr>
+              <tr>
+                <td><strong>前程无忧 51job</strong></td>
+                <td><span class="status-tag status-beta">台账同步 Beta</span></td>
+                <td>已支持同步简历查看与投递进展；后续规划岗位筛选与跨平台去重投递。</td>
+              </tr>
+              <tr>
+                <td><strong>牛客网</strong></td>
+                <td><span class="status-tag status-beta">台账同步 Beta</span></td>
+                <td>已支持笔试/面试阶段同步与事件提醒；后续补齐校招与社招定向巡检。</td>
+              </tr>
+              <tr>
+                <td><strong>163 邮箱 / ATS</strong></td>
+                <td><span class="status-tag status-beta">台账同步 Beta</span></td>
+                <td>自动识别招聘回复与面试邀约邮件并关联对应职位；计划扩展至通用 IMAP 邮箱。</td>
+              </tr>
+              <tr>
+                <td><strong>猎聘 / 拉勾</strong></td>
+                <td><span class="status-tag status-plan">路线图规划</span></td>
+                <td>按社区 Issue 投票优先级排期接入，欢迎通过 GitHub Feature Request 共建。</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 5: THREE-PLATFORM DOWNLOAD & TROUBLESHOOTING -->
+    <section class="band band-stone" id="download" aria-labelledby="download-heading">
+      <div class="shell">
+        <div class="section-intro">
+          <h2 id="download-heading" class="reveal-item">三端原生下载，开箱即用</h2>
+          <p class="section-lead reveal-item" id="download-version-lead">
+            所有发行包均由 GitHub Actions 从公开源码自动编译构建，当前版本 v1.0.0。运行前请在本机准备好 Ego Lite 浏览器。
+          </p>
+        </div>
+
+        <div class="download-layout reveal-item">
+          <div class="dl-featured" data-os-card="windows">
+            <div class="dl-featured-body">
+              <h3>Windows (x64)</h3>
+              <p>提供 6.4 MB 标准安装程序、9.2 MB MSI 与 24.4 MB 单文件便携版，静态内置 SQLite 引擎，双击即用。</p>
+              <ul class="dl-spec-list">
+                <li>标准安装程序：<code>OfferRouter_1.0.0_x64-setup.exe</code>（6.4 MB）</li>
+                <li>便携单文件：<code>OfferRouter-portable-x64.exe</code>（24.4 MB，免安装）</li>
+                <li>企业部署包：<code>OfferRouter_1.0.0_x64_en-US.msi</code>（9.2 MB）</li>
+              </ul>
+            </div>
+            <div class="dl-links">
+              <a class="btn-primary dl-primary" data-asset-key="win-setup" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">下载安装包 (.exe · 6.4 MB)</a>
+              <a class="text-link" data-asset-key="win-portable" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">单文件便携版</a>
+            </div>
+          </div>
+
+          <div class="dl-others">
+            <div class="dl-row" data-os-card="macos">
+              <div>
+                <h3>macOS</h3>
+                <p>原生适配 Apple Silicon（10.7 MB）与 Intel 芯片（11.1 MB）。</p>
+              </div>
+              <div class="dl-links">
+                <a class="btn-primary dl-primary" data-asset-key="mac-arm" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">Apple Silicon (.dmg)</a>
+                <a class="text-link" data-asset-key="mac-intel" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">Intel (.dmg)</a>
+              </div>
+            </div>
+
+            <div class="dl-row" data-os-card="linux">
+              <div>
+                <h3>Linux (x64)</h3>
+                <p>提供 Debian/Ubuntu .deb（9.7 MB）、全发行版 AppImage 与独立命令行二进制。</p>
+              </div>
+              <div class="dl-links">
+                <a class="btn-primary dl-primary" data-asset-key="linux-appimage" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">下载 AppImage</a>
+                <a class="text-link" data-asset-key="linux-deb" href="https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.0" target="_blank" rel="noopener noreferrer">Debian / Ubuntu (.deb)</a>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="install-tips reveal-item">
+          <div class="code-panel code-panel-light">
+            <div class="code-head">
+              <span>macOS 首次打开放行命令（拖入应用程序后执行一次）</span>
+              <button type="button" class="copy-btn" data-copy-target="mac-fix-cmd">复制</button>
+            </div>
+            <pre><code id="mac-fix-cmd">xattr -cr /Applications/OfferRouter.app</code></pre>
+          </div>
+
+          <div class="code-panel code-panel-light">
+            <div class="code-head">
+              <span>Linux AppImage 赋予执行权限并启动</span>
+              <button type="button" class="copy-btn" data-copy-target="linux-fix-cmd">复制</button>
+            </div>
+            <pre><code id="linux-fix-cmd">chmod +x OfferRouter*.AppImage &amp;&amp; ./OfferRouter*.AppImage</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 6: FAQ (NATIVE ACCESSIBLE ACCORDION) -->
+    <section class="band band-paper" id="faq" aria-labelledby="faq-heading">
+      <div class="shell faq-layout">
+        <div class="faq-head">
+          <h2 id="faq-heading" class="reveal-item">常见问题</h2>
+          <p class="section-lead reveal-item">
+            关于费用、隐私、风控安全与模型配置，这里有直接坦诚的回答。
+          </p>
+          <button
+            type="button"
+            class="btn-secondary faq-toggle-all reveal-item"
+            id="faq-toggle-all"
+            aria-expanded="false"
+          >
+            <span class="lbl-expand">展开全部问题</span>
+            <span class="lbl-collapse">收起全部问题</span>
+          </button>
+        </div>
+
+        <div class="accordion reveal-item" id="faq-accordion">
+          <details open>
+            <summary>OfferRouter 是否完全免费开源？</summary>
+            <div class="details-body">
+              <p>是的。项目基于 MIT 协议在 GitHub 完全开源，三端安装包免费下载，没有任何付费墙、会员订阅或功能阉割。如果你开启可选的大模型助聊功能，只需要填写你自己的 API Key 或接入本地 Ollama 模型。</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>没有大模型 API Key 能不能正常使用？</summary>
+            <div class="details-body">
+              <p>完全可以。岗位巡检、9 大职业赛道规则过滤、5 维度本地能力打分、3 档企业风控评估、3 套基础打招呼模板、图片简历发送和多平台台账管理全部在本地 Rust 引擎内离线运行，不依赖任何付费大模型接口。</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>我的简历、岗位记录和 API Key 会上传到服务器吗？</summary>
+            <div class="details-body">
+              <p>不会。OfferRouter 没有后端采集服务器，也不收集遥测统计。所有数据仅写入你的本机 SQLite 数据库（Windows 默认位于本地应用数据目录 <code>OfferRouter/data/router.db</code>）。只有在你主动点击 AI 评估或回复建议时，才会向你配置的 LLM 接口发送当前岗位上下文。</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>使用自动化巡检或打招呼会触发招聘平台风控吗？</summary>
+            <div class="details-body">
+              <p>软件按“低频拟人”原则设计：复用你本机已登录的 Ego Lite 浏览器会话，内置随机延时、单账号串行防并发与每日额度上限；一旦检测到滑块或登录验证，会立刻暂停并移交人工处理，同时触发当日熔断防止继续请求。请合理控制投递频率，遵守目标平台协议。</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>为什么需要安装 Ego Lite？没有 Ego 或在 Linux 下能用吗？</summary>
+            <div class="details-body">
+              <p>Ego Lite（<a class="text-link" href="https://lite.ego.app/" target="_blank" rel="noopener noreferrer">lite.ego.app</a>）提供持久化本地浏览器 Profile 与遇滑块人工接管（handOff），Windows 与 macOS 下载安装后完成一次首次引导即可自动被 OfferRouter 识别。Linux 或暂未安装 Ego 的用户也完全不影响直接体验：软件内支持跳过 Ego 安装，先离线使用手动导入 JD、9 大赛道 5 维匹配、3 档企业风控、简历管理、AI 回复建议与无头 CLI 模式，随时可在软件内一键配置自定义路径或补装。</p>
+            </div>
+          </details>
+
+          <details>
+            <summary>可以从旧版 0.7.x 无损升级到 v1.0.0 吗？</summary>
+            <div class="details-body">
+              <p>可以。v1.0.0 纯 Rust 引擎完整向下兼容旧版 <code>router.db</code> 与 <code>resume-assets/meta.json</code>。大版本升级前建议顺手备份一次本地 <code>data/</code> 目录，升级后全部历史岗位、收藏、黑名单、简历与投递记录会自动保留。</p>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 7: QUIET CLOSING CTA -->
+    <section class="band band-close" aria-label="开始使用">
+      <div class="shell close-inner reveal-item">
+        <p class="close-statement">
+          把重复翻页和避坑留给本地程序，把精力留给真正值得深入聊的面试。
+        </p>
+        <div class="close-actions">
+          <a
+            class="btn-primary"
+            href="https://github.com/ShawnLi-code/OfferRouter/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            前往 GitHub Releases 下载 v1.0.0
+          </a>
+          <a
+            class="text-link"
+            href="https://github.com/ShawnLi-code/OfferRouter/blob/main/CONTRIBUTING.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            参与开源共建
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="shell footer-grid">
+      <span class="footer-left">OfferRouter · 本地优先开源求职桌面应用</span>
+      <div class="footer-links">
+        <a href="https://github.com/ShawnLi-code/OfferRouter" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+        <a href="https://github.com/ShawnLi-code/OfferRouter/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新日志</a>
+        <a href="https://github.com/ShawnLi-code/OfferRouter/issues" target="_blank" rel="noopener noreferrer">问题反馈</a>
+      </div>
+      <span class="footer-right">2026 · <a href="https://github.com/ShawnLi-code/OfferRouter/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">隐私与安全</a></span>
+    </div>
+  </footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

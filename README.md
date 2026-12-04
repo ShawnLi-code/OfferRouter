@@ -9,11 +9,11 @@
 Pure Rust + Tauri 2 原生单文件引擎 · 零 Node.js 依赖 · 零常驻 HTTP 端口 · 100% 本地 SQLite 隐私存储
 
 <p>
-  <a href="https://github.com/ShawnLi-code/boss-ai-router/releases"><img src="https://img.shields.io/github/v/release/ShawnLi-code/boss-ai-router?include_prereleases&style=flat-square&color=0ea5e9&label=Release" alt="Latest Release" /></a>
+  <a href="https://github.com/ShawnLi-code/OfferRouter/releases"><img src="https://img.shields.io/github/v/release/ShawnLi-code/OfferRouter?include_prereleases&style=flat-square&color=0ea5e9&label=Release" alt="Latest Release" /></a>
   <img src="https://img.shields.io/badge/Core-Pure%20Rust%20%2B%20Tauri%202-f97316?style=flat-square" alt="Pure Rust + Tauri 2" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-22c55e?style=flat-square" alt="Cross Platform" />
   <img src="https://img.shields.io/badge/Privacy-Local%20SQLite%20%C2%B7%20Zero%20Upload-6366f1?style=flat-square" alt="Local First Privacy" />
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/ShawnLi-code/boss-ai-router?style=flat-square&color=64748b" alt="MIT License" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ShawnLi-code/OfferRouter?style=flat-square&color=64748b" alt="MIT License" /></a>
 </p>
 
 <p>
@@ -23,6 +23,7 @@ Pure Rust + Tauri 2 原生单文件引擎 · 零 Node.js 依赖 · 零常驻 HTT
   <a href="#本地隐私与架构设计">本地隐私架构</a> •
   <a href="#多平台支持与演进路线图">多平台路线图</a> •
   <a href="#开发者源码构建与无头-cli">源码构建与 CLI</a> •
+  <a href="website/">独立官网</a> •
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
@@ -122,7 +123,7 @@ flowchart LR
 
 ### 方式一：下载跨平台原生安装包（推荐）
 
-前往 [GitHub Releases](https://github.com/ShawnLi-code/boss-ai-router/releases) 下载对应系统版本（无需安装 Node.js 或任何运行时）：
+前往 [GitHub Releases](https://github.com/ShawnLi-code/OfferRouter/releases) 下载对应系统版本（无需安装 Node.js 或任何运行时）：
 
 | 操作系统 | 推荐下载产物 | 说明 |
 | --- | --- | --- |
@@ -145,8 +146,8 @@ flowchart LR
    chmod +x OfferRouter*.AppImage && ./OfferRouter*.AppImage
    ```
 3. **抓岗 / 自动沟通提示未找到 Ego 浏览器**：
-   - 先安装 **Ego Lite**（`ego-browser`）并在对应 Profile 中登录目标招聘平台。
-   - 打开 OfferRouter 点击左下角 **「环境自检」**，确认 Ego 状态为绿色；如安装在自定义目录，可在 **「设置 → 高级设置」** 中手动填写 `ego-browser` 路径。
+   - **Windows / macOS**：前往官方站 [lite.ego.app](https://lite.ego.app/) 下载安装 **Ego Lite**，打开后完成一次首次初始化引导（会自动注册 `ego-browser` 命令）并登录目标招聘平台；回到 OfferRouter 点击左下角 **「环境自检 → 重新检测」** 变绿即用，无需重启。
+   - **Linux / 其他环境**：Ego Lite 官方安装包目前主推 Windows 与 macOS；如你在 Linux 下有自定义 `ego-browser` 路径可直接在「新手引导 / 环境自检 / 设置」中填写路径或配置 `EGO_BROWSER_BIN`。**即使暂不安装 Ego**，依然可以在 OfferRouter 中完整使用手动导入 JD、9 大赛道 5 维匹配、3 档企业风控、简历管理、AI 助聊与 `--self-test` / `--cli` 无头模式。
 
 </details>
 
@@ -162,8 +163,8 @@ flowchart LR
 | **牛客网** | 🧪 同步台账（Beta） | 校招/社招投递与笔面试状态同步；后续补齐定向筛选 |
 | **163 邮箱 / ATS 追踪** | 🧪 同步台账（Beta） | 自动识别招聘回复与面试邀约邮件，关联公司与职位记录 |
 | **Rust 无头 CLI 自动化** | ✅ v1.0 新增 | `--self-test`、`--cli health / precheck / dispatch` 支持无 GUI 巡检与本地脚本编排 |
-| **猎聘 / 拉勾 / 通用 IMAP 邮箱** | 🗺️ 路线图规划 | 社区按需共建，欢迎提交 [Feature Request](https://github.com/ShawnLi-code/boss-ai-router/issues/new/choose) |
-| **独立产品官网与在线文档** | 🚧 设计中 | 即将上线三端下载引导、风控说明与最佳实践文档 |
+| **猎聘 / 拉勾 / 通用 IMAP 邮箱** | 🗺️ 路线图规划 | 社区按需共建，欢迎提交 [Feature Request](https://github.com/ShawnLi-code/OfferRouter/issues/new/choose) |
+| **独立产品官网（纯静态）** | ✅ 已内置 | 位于 [`website/`](website/)（零构建依赖，含 OS 自动探测、GitHub Releases 联动与 [Nginx/Caddy 部署指南](website/README.md)） |
 
 ---
 
@@ -213,7 +214,7 @@ npx tauri build --bundles deb,appimage   # Linux
 
 - 贡献流程、测试门禁与隐私规范请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - 本地数据保护与漏洞反馈渠道请阅读 [SECURITY.md](SECURITY.md)。
-- 遇到 Bug 或想支持新的招聘平台，欢迎直接提交 [GitHub Issue](https://github.com/ShawnLi-code/boss-ai-router/issues/new/choose)。
+- 遇到 Bug 或想支持新的招聘平台，欢迎直接提交 [GitHub Issue](https://github.com/ShawnLi-code/OfferRouter/issues/new/choose)。
 
 ## 免责声明与开源协议
 
