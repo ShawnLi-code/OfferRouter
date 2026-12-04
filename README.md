@@ -23,7 +23,7 @@ Pure Rust + Tauri 2 原生单文件引擎 · 零 Node.js 依赖 · 零常驻 HTT
   <a href="#本地隐私与架构设计">本地隐私架构</a> •
   <a href="#多平台支持与演进路线图">多平台路线图</a> •
   <a href="#开发者源码构建与无头-cli">源码构建与 CLI</a> •
-  <a href="website/">独立官网</a> •
+  <a href="https://shawnli-code.github.io/offerrouter-site/">独立官网</a> •
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
@@ -164,7 +164,7 @@ flowchart LR
 | **163 邮箱 / ATS 追踪** | 🧪 同步台账（Beta） | 自动识别招聘回复与面试邀约邮件，关联公司与职位记录 |
 | **Rust 无头 CLI 自动化** | ✅ v1.0 新增 | `--self-test`、`--cli health / precheck / dispatch` 支持无 GUI 巡检与本地脚本编排 |
 | **猎聘 / 拉勾 / 通用 IMAP 邮箱** | 🗺️ 路线图规划 | 社区按需共建，欢迎提交 [Feature Request](https://github.com/ShawnLi-code/OfferRouter/issues/new/choose) |
-| **独立产品官网（纯静态）** | ✅ 已内置 | 位于 [`website/`](website/)（零构建依赖，含 OS 自动探测、GitHub Releases 联动与 [Nginx/Caddy 部署指南](website/README.md)） |
+| **独立产品官网** | ✅ 已上线 | [shawnli-code.github.io/offerrouter-site](https://shawnli-code.github.io/offerrouter-site/)（纯静态，GitHub Pages 托管，源码在 [offerrouter-site](https://github.com/ShawnLi-code/offerrouter-site)） |
 
 ---
 

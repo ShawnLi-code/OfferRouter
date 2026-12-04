@@ -13,7 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Changed
 - 仓库更名为 `ShawnLi-code/OfferRouter`：默认更新源、设置项与旧库中的 `github_repo` 均自动迁移到新仓库名。
 - 扩展 Windows / macOS / Linux 的 `ego-browser` 自动探测路径，并统一支持 `EGO_BROWSER_BIN` / `EGO_BROWSER_PATH` 环境变量。
-- 独立官网 `website/` 统一使用与应用图标、README 一致的官方 Logo。
+- 独立官网已上线并由 GitHub Pages 托管：[shawnli-code.github.io/offerrouter-site](https://shawnli-code.github.io/offerrouter-site/)（源码仓库 [ShawnLi-code/offerrouter-site](https://github.com/ShawnLi-code/offerrouter-site)）。
 
 ### Fixed
 - 修复 macOS 在环境自检中被误识别为 Windows 的问题。
