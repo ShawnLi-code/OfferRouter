@@ -4137,7 +4137,12 @@ async function openOnboardingModal(startStep = 1) {
   if (!els.onboardingModal) return;
   populateOnboardingControls();
   setOnboardingStep(startStep);
-  if (!els.onboardingModal.open) els.onboardingModal.showModal();
+  if (!els.onboardingModal.open) {
+    els.onboardingModal.showModal();
+    // Focus the title, not the header's "跳过引导" button (the dialog's first focusable
+    // element): a stray Enter/Space would silently mark onboarding complete for good.
+    document.getElementById("onboarding-modal-title")?.focus({ preventScroll: true });
+  }
   if (startStep === 1) {
     await runPreflightCheck({ probeProfiles: true, targetEl: document.getElementById("ob-preflight-summary") });
     populateOnboardingControls();

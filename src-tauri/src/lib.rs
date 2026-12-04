@@ -56,11 +56,31 @@ async fn api_dispatch(
     }))
 }
 
+/// Inner window size that always fits the monitor: a fixed 1440x920 overflows the work
+/// area on 768p/1080p displays at 125% scaling and hides the sidebar footer behind the taskbar.
+fn fit_window_size(work_width: f64, work_height: f64) -> (f64, f64) {
+    // Leave room for the window frame and title bar, and never exceed the designed size.
+    (
+        (work_width - 16.0).min(1440.0),
+        (work_height - 48.0).min(920.0),
+    )
+}
+
 fn create_main_window(app: &AppHandle, custom_data_dir: Option<PathBuf>) -> tauri::Result<()> {
+    let (width, height) = match app.primary_monitor() {
+        Ok(Some(monitor)) => {
+            let scale = monitor.scale_factor().max(1.0);
+            // Prefer the OS work area (taskbar excluded) so the sidebar footer stays reachable.
+            let size = monitor.work_area().size.to_logical::<f64>(scale);
+            fit_window_size(size.width, size.height)
+        }
+        _ => (1440.0, 920.0),
+    };
+
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("OfferRouter · 全岗位智能选岗与投递协同助手")
-        .inner_size(1440.0, 920.0)
-        .min_inner_size(1120.0, 720.0)
+        .inner_size(width, height)
+        .min_inner_size(960.0, 560.0)
         .center()
         .visible(true);
 

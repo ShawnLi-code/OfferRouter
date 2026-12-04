@@ -668,3 +668,19 @@ fn test_repo_migration_preflight_setup_guide_and_open_url_validation() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_fit_window_size_never_overflows_the_monitor() {
+    // Work area of a 1920x1080 display at 125% scaling with a taskbar: 1229x653 logical.
+    // The old fixed 1440x920 pushed the sidebar footer off-screen.
+    let (w, h) = crate::fit_window_size(1229.0, 653.0);
+    assert!(h + 48.0 <= 653.0, "outer height must fit inside the work area, got inner {h}");
+    assert!(w + 16.0 <= 1229.0, "outer width must fit inside the work area, got inner {w}");
+    assert!(w >= 960.0 && h >= 560.0, "must respect the minimum usable size");
+
+    // Large work areas keep the designed size.
+    assert_eq!(crate::fit_window_size(2560.0, 1440.0), (1440.0, 920.0));
+    // Small work areas shrink instead of overflowing.
+    let (w2, h2) = crate::fit_window_size(1024.0, 600.0);
+    assert!(w2 + 16.0 <= 1024.0 && h2 + 48.0 <= 600.0);
+}

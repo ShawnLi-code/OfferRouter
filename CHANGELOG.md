@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-12-04
+
+### Fixed
+- 修复窗口固定 1440×920 在 768p / 1080p 屏幕（尤其 125% 缩放、含任务栏）下超出可用区域、导致侧栏底部「环境自检 / 新手引导 / 检查更新 / 明暗切换」被任务栏遮挡点不到的问题：窗口尺寸改为按系统工作区自适应，侧栏在窗口变矮时可滚动且底部入口保持可见。
+- 修复新手引导一弹出就被误跳过的问题：引导默认焦点落在页头的「跳过引导」按钮上，敲一下回车或空格即被标记为永久完成；现改为焦点落在标题上。
+
 ## [1.0.1] - 2026-12-04
 
 ### Added
