@@ -55,6 +55,7 @@ export function resolveEgoBrowserBinary(customPath = "") {
 
   const explicitCandidates = [
     { p: String(customPath || "").trim(), source: "param" },
+    { p: String(process.env.EGO_BROWSER_BIN || "").trim(), source: "env" },
     { p: String(process.env.EGO_BROWSER_PATH || "").trim(), source: "env" },
     { p: settingPath, source: "setting" },
   ];
@@ -65,17 +66,22 @@ export function resolveEgoBrowserBinary(customPath = "") {
   }
 
   const exeName = process.platform === "win32" ? "ego-browser.exe" : "ego-browser";
+  const programFiles = process.env.PROGRAMFILES || "C:\\Program Files";
   const standardCandidates = process.platform === "win32"
     ? [
         path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser.exe"),
         process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "ego", "active_version_dir", "ego-browser.exe") : "",
         process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "ego", "ego-browser.exe") : "",
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Citro Labs", "ego lite", "Application", "ego-browser.exe") : "",
+        path.join(programFiles, "Citro Labs", "ego lite", "Application", "ego-browser.exe"),
         path.join(home, ".local", "bin", "ego-browser.exe"),
       ]
     : process.platform === "darwin"
       ? [
           path.join(home, ".local", "share", "ego", "active_version_dir", "ego-browser"),
           path.join(home, ".local", "bin", "ego-browser"),
+          "/Applications/ego lite.app/Contents/MacOS/ego-browser",
+          path.join(home, "Applications", "ego lite.app", "Contents", "MacOS", "ego-browser"),
           "/opt/homebrew/bin/ego-browser",
           "/usr/local/bin/ego-browser",
           "/Applications/Ego.app/Contents/MacOS/ego-browser",
@@ -85,6 +91,8 @@ export function resolveEgoBrowserBinary(customPath = "") {
           path.join(home, ".local", "bin", "ego-browser"),
           "/usr/local/bin/ego-browser",
           "/usr/bin/ego-browser",
+          "/opt/ego/ego-browser",
+          "/opt/ego-lite/ego-browser",
         ];
 
   for (const candidate of standardCandidates) {
@@ -112,12 +120,25 @@ export function resolveEgoBrowserBinary(customPath = "") {
 
 export function getEgoInstallHint(platform = process.platform) {
   if (platform === "darwin") {
-    return "macOS 请先安装 Ego Lite（确认 ~/.local/share/ego/active_version_dir/ego-browser 或 /opt/homebrew/bin/ego-browser 可用），并启动后扫码登录 Boss 直聘。";
+    return "未检测到 ego-browser：请前往 https://lite.ego.app/ 下载对应芯片的 Ego Lite DMG，拖入应用程序并完成首次引导后点击「重新检测」";
   }
   if (platform === "linux") {
-    return "Linux 请先安装 Ego Lite（~/.local/share/ego/active_version_dir/ego-browser 或 /usr/local/bin/ego-browser），并在桌面环境完成 Boss 扫码登录。";
+    return "Linux 暂无官方 Ego Lite 安装包（可关注 https://lite.ego.app/）；如有自定义二进制请填路径或设 EGO_BROWSER_BIN，也可直接使用离线/CLI 模式";
   }
-  return "Windows 请确认已安装 Ego Lite（%USERPROFILE%\\.local\\share\\ego\\active_version_dir\\ego-browser.exe），并在里面扫码登录 Boss 直聘。";
+  return "未检测到 ego-browser：请前往 https://lite.ego.app/ 下载安装 Ego Lite，打开完成首次引导后点击「重新检测」（也可跳过先用离线模式）";
+}
+
+export function buildEgoSetupGuide(platform = process.platform) {
+  const normalizedOs = platform === "darwin" ? "macos" : platform === "win32" ? "windows" : platform;
+  return {
+    official_url: "https://lite.ego.app/",
+    os: normalizedOs,
+    arch: process.arch,
+    official_installer_available: platform === "win32" || platform === "darwin",
+    verify_cmd: platform === "win32" ? "where ego-browser" : "which ego-browser",
+    upgrade_cmd: "ego-browser upgrade",
+    offline_ready: true,
+  };
 }
 
 function killChildTree(child) {
@@ -337,6 +358,7 @@ export function runEgoScript(scriptName, code, timeoutMs = 180_000, { onLine = n
 export async function checkEgoEnvironment(customPath = "", { probeProfiles = false } = {}) {
   const resolved = resolveEgoBrowserBinary(customPath);
   const hint = getEgoInstallHint();
+  const setupGuide = buildEgoSetupGuide();
   if (!resolved.exists) {
     return {
       ok: false,
@@ -346,7 +368,8 @@ export async function checkEgoEnvironment(customPath = "", { probeProfiles = fal
       profiles: [],
       platform: process.platform,
       install_hint: hint,
-      message: "未在本机检测到 ego-browser 可执行文件",
+      setup_guide: setupGuide,
+      message: "未在本机检测到 ego-browser 可执行文件（离线筛选与 AI 助聊仍可正常使用）",
     };
   }
   if (!probeProfiles) {
@@ -358,6 +381,7 @@ export async function checkEgoEnvironment(customPath = "", { probeProfiles = fal
       profiles: [],
       platform: process.platform,
       install_hint: hint,
+      setup_guide: setupGuide,
       message: `已检测到 ego-browser (${resolved.bin})`,
     };
   }
@@ -371,6 +395,7 @@ export async function checkEgoEnvironment(customPath = "", { probeProfiles = fal
       profiles: Array.isArray(profiles) ? profiles : [],
       platform: process.platform,
       install_hint: hint,
+      setup_guide: setupGuide,
       message: `Ego 引擎正常，检测到 ${(profiles || []).length} 个浏览器配置`,
     };
   } catch (err) {
@@ -383,7 +408,8 @@ export async function checkEgoEnvironment(customPath = "", { probeProfiles = fal
       error: err.message,
       platform: process.platform,
       install_hint: hint,
-      message: `已找到 ego-browser，但读取账号配置失败（请确认 Ego 客户端已启动或路径权限正常）：${err.message}`,
+      setup_guide: setupGuide,
+      message: `已找到 ego-browser，但读取账号配置失败（请确认 Ego 客户端已启动并完成首次引导）：${err.message}`,
     };
   }
 }

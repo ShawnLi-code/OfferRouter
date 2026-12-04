@@ -385,7 +385,7 @@ function seedDefaults() {
     delay_max_ms: "8500",
     auto_web_search: "true",
     auto_check_update: "true",
-    github_repo: "ShawnLi-code/boss-ai-router",
+    github_repo: "ShawnLi-code/OfferRouter",
     llm_base_url: "https://api.deepseek.com/v1",
     llm_model: "deepseek-chat",
     llm_api_key: "",

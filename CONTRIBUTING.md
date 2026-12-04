@@ -11,7 +11,7 @@
 ## 代码结构速览
 
 ```text
-boss-ai-router/
+OfferRouter/
 ├── public/                 # 纯原生前端界面（HTML / CSS / Vanilla JS，通过 Tauri IPC 通信）
 ├── src-tauri/
 │   ├── src/

@@ -494,13 +494,19 @@ pub fn find_chrome_executable() -> Option<String> {
             local.join("Google\\Chrome\\Application\\chrome.exe"),
         ]
     } else if cfg!(target_os = "macos") {
-        vec![PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+        vec![
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ]
     } else {
         vec![
             PathBuf::from("/usr/bin/google-chrome"),
             PathBuf::from("/usr/bin/google-chrome-stable"),
             PathBuf::from("/usr/bin/chromium"),
             PathBuf::from("/usr/bin/chromium-browser"),
+            PathBuf::from("/usr/bin/brave-browser"),
+            PathBuf::from("/usr/bin/microsoft-edge"),
         ]
     };
 
@@ -510,6 +516,47 @@ pub fn find_chrome_executable() -> Option<String> {
         }
     }
     None
+}
+
+pub fn validate_safe_https_url(target_url: &str) -> Result<String, String> {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err("链接不能为空或过长".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("链接包含非法控制字符".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| "无效的 URL 格式".to_string())?;
+    if parsed.scheme() != "https" || parsed.host_str().unwrap_or("").is_empty() {
+        return Err("仅允许打开合法的 https:// 外部链接".to_string());
+    }
+    Ok(parsed.to_string())
+}
+
+pub fn open_external_https_url(target_url: &str) -> Result<Value, String> {
+    let safe_url = validate_safe_https_url(target_url)?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("打开系统浏览器失败: {e}"))?;
+    }
+    Ok(json!({ "ok": true, "url": safe_url }))
 }
 
 pub fn open_url_in_google_chrome(target_url: &str) -> Result<Value, String> {
@@ -818,6 +865,18 @@ pub async fn dispatch(
                 "risk_mode": settings.get("company_risk_mode").cloned().unwrap_or_else(|| "balanced".to_string()),
             }
         }));
+    }
+
+    // POST /api/system/open-url (https:// only, for Tauri WebView external links)
+    if m == "POST" && pathname == "/api/system/open-url" {
+        let target = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if let Err(msg) = validate_safe_https_url(target) {
+            return ApiResponse::err(400, msg);
+        }
+        match open_external_https_url(target) {
+            Ok(res) => return ApiResponse::ok(res),
+            Err(e) => return ApiResponse::err(500, e),
+        }
     }
 
     // GET /api/ego/profiles

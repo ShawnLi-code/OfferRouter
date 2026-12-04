@@ -58,9 +58,9 @@ export function selectReleaseAssetForPlatform(assets = [], platform = process.pl
   return assets[0];
 }
 
-export async function checkGithubUpdate(repo = "ShawnLi-code/boss-ai-router") {
+export async function checkGithubUpdate(repo = "ShawnLi-code/OfferRouter") {
   const currentVersion = getCurrentVersion();
-  const cleanRepo = String(repo || "ShawnLi-code/boss-ai-router").trim();
+  const cleanRepo = String(repo || "ShawnLi-code/OfferRouter").trim();
   const apiUrl = `https://api.github.com/repos/${cleanRepo}/releases/latest`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);

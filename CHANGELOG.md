@@ -1,8 +1,22 @@
 # Changelog
 
-All notable changes to **OfferRouter** (`ShawnLi-code/boss-ai-router`) are documented in this file.
+All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.1] - 2026-12-04
+
+### Added
+- **跨平台 Ego Lite 新人引导与环境自检**：新手引导第 1 步与环境自检弹窗内置按系统分标签（Windows / macOS / Linux 及其他环境）的 Ego Lite 安装指引，提供直达 `lite.ego.app`、一键重新检测与折叠式自定义路径；未安装 Ego 也可一键进入离线模式继续体验。
+- **安全外链打开接口**：新增 `POST /api/system/open-url`，严格仅放行合法 `https://` 链接，供桌面端在系统浏览器中打开官网与下载页。
+
+### Changed
+- 仓库更名为 `ShawnLi-code/OfferRouter`：默认更新源、设置项与旧库中的 `github_repo` 均自动迁移到新仓库名。
+- 扩展 Windows / macOS / Linux 的 `ego-browser` 自动探测路径，并统一支持 `EGO_BROWSER_BIN` / `EGO_BROWSER_PATH` 环境变量。
+- 独立官网 `website/` 统一使用与应用图标、README 一致的官方 Logo。
+
+### Fixed
+- 修复 macOS 在环境自检中被误识别为 Windows 的问题。
 
 ## [1.0.0] - 2026-12-04
 

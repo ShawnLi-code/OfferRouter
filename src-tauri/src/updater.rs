@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-pub const DEFAULT_GITHUB_REPO: &str = "ShawnLi-code/boss-ai-router";
+pub const DEFAULT_GITHUB_REPO: &str = "ShawnLi-code/OfferRouter";
 
 pub fn get_current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -606,3 +606,65 @@ fn test_migration_preserves_manual_track_reads_meta_json_and_contacted_all() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_repo_migration_preflight_setup_guide_and_open_url_validation() {
+    let tmp = make_temp_dir("repo_rename_and_onboarding");
+    {
+        let db = Database::open_in_dir(&tmp).unwrap();
+        assert_eq!(
+            db.get_setting("github_repo").as_deref(),
+            Some("ShawnLi-code/OfferRouter")
+        );
+        // Simulate legacy repo slug persisted in an existing user's SQLite DB
+        let _ = db.set_setting("github_repo", "ShawnLi-code/boss-ai-router");
+    }
+
+    // Re-open DB and confirm seed_defaults auto-migrates legacy github_repo
+    let db2 = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    assert_eq!(
+        db2.get_setting("github_repo").as_deref(),
+        Some("ShawnLi-code/OfferRouter"),
+        "legacy github_repo must auto-migrate to ShawnLi-code/OfferRouter"
+    );
+
+    // Validate safe HTTPS helper directly
+    assert_eq!(
+        crate::api::validate_safe_https_url("https://lite.ego.app/").unwrap(),
+        "https://lite.ego.app/"
+    );
+    assert!(crate::api::validate_safe_https_url("http://lite.ego.app/").is_err());
+
+    let state = Arc::new(AppState::new(db2, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let pf = dispatch(state.clone(), "GET", "/api/preflight", "").await;
+        assert_eq!(pf.status, 200);
+        assert_eq!(pf.body["ego"]["setup_guide"]["official_url"], "https://lite.ego.app/");
+        assert_eq!(pf.body["ego"]["setup_guide"]["offline_ready"], true);
+        assert_eq!(pf.body["ego"]["setup_guide"]["upgrade_cmd"], "ego-browser upgrade");
+        assert!(!pf.body["os"]["platform"].as_str().unwrap_or("").is_empty());
+
+        for bad_url in [
+            "",
+            "http://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://lite.ego.app/\nfoo",
+        ] {
+            let res = dispatch(
+                state.clone(),
+                "POST",
+                "/api/system/open-url",
+                &json!({ "url": bad_url }).to_string(),
+            )
+            .await;
+            assert_eq!(
+                res.status, 400,
+                "POST /api/system/open-url must reject unsafe url: {bad_url:?}"
+            );
+        }
+    });
+
+    let _ = fs::remove_dir_all(&tmp);
+}

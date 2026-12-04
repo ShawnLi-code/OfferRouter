@@ -18,5 +18,5 @@ OfferRouter 是一款 **Local-First（本地优先）** 的桌面软件：
 如果你发现了安全漏洞（如本地命令注入、路径穿越、敏感信息意外泄露、跨站脚本等）：
 
 1. **请勿**直接在公开 Issue 中披露可被直接利用的细节。
-2. 请优先通过本仓库的 [GitHub Security Advisories](https://github.com/ShawnLi-code/boss-ai-router/security/advisories/new) 私密上报；如暂不可用，可先提一个不含利用细节的 Issue 请求私下联系。
+2. 请优先通过本仓库的 [GitHub Security Advisories](https://github.com/ShawnLi-code/OfferRouter/security/advisories/new) 私密上报；如暂不可用，可先提一个不含利用细节的 Issue 请求私下联系。
 3. 请尽量附上影响版本、复现步骤与潜在影响范围，我们会在确认后尽快评估并发布修复版本。

@@ -475,7 +475,7 @@ impl Database {
             ("delay_max_ms", "8500"),
             ("auto_web_search", "true"),
             ("auto_check_update", "true"),
-            ("github_repo", "ShawnLi-code/boss-ai-router"),
+            ("github_repo", "ShawnLi-code/OfferRouter"),
             ("llm_base_url", "https://api.deepseek.com/v1"),
             ("llm_model", "deepseek-chat"),
             ("llm_api_key", ""),
@@ -511,6 +511,13 @@ impl Database {
             )
             .map_err(|e| e.to_string())?;
         }
+
+        // Auto-migrate legacy repository slug to renamed ShawnLi-code/OfferRouter
+        conn.execute(
+            "UPDATE settings SET value = 'ShawnLi-code/OfferRouter', updated_at = ?1 WHERE key = 'github_repo' AND value = 'ShawnLi-code/boss-ai-router'",
+            params![now],
+        )
+        .ok();
 
         conn.execute(
             "INSERT OR IGNORE INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, updated_at)

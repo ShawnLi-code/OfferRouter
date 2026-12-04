@@ -10,8 +10,7 @@ website/
 ├── styles.css                   # 响应式排版、色彩 Token 与交互样式
 ├── app.js                       # OS 自动探测、GitHub Releases/Stars 实时联动、互动风控路由器
 ├── assets/
-│   ├── logo.svg / logo.png      # 品牌 Logo
-│   ├── favicon.svg              # 站点图标
+│   ├── logo.png                # 品牌 Logo（与应用图标、README 同一份原版 Logo）
 │   └── images/*.webp            # 100% 虚构示例数据渲染的 OfferRouter 实机界面图
 └── deploy/
     ├── nginx-offerrouter.conf   # Nginx 静态站点配置模板（替换为你的域名即可）

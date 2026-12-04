@@ -594,7 +594,7 @@
                   </label>
                   <label class="field">
                     <span>GitHub 更新仓库</span>
-                    <input type="text" name="github_repo" placeholder="ShawnLi-code/boss-ai-router">
+                    <input type="text" name="github_repo" placeholder="ShawnLi-code/OfferRouter">
                   </label>
                 </div>
               </details>
@@ -722,7 +722,7 @@
           <progress id="update-progress" max="100" value="0"></progress>
         </div>
         <div class="right-row">
-          <a id="update-release-link" class="btn btn-ghost btn-sm" href="https://github.com/ShawnLi-code/boss-ai-router/releases" target="_blank" rel="noreferrer">前往 GitHub</a>
+          <a id="update-release-link" class="btn btn-ghost btn-sm" href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noreferrer">前往 GitHub</a>
           <button type="button" id="btn-apply-update" class="btn btn-boss btn-sm" hidden>立即下载并重启更新</button>
         </div>
       </div>
@@ -767,12 +767,12 @@
       <div class="modal-pad stack-md">
         <!-- Step 1 -->
         <div id="ob-panel-1" class="ob-panel stack-sm">
-          <p class="muted">OfferRouter 使用本机 <strong>Ego 浏览器</strong>（自带隔离 Profile，可保留登录态与人工接管验证码）完成低风控抓取与沟通。</p>
+          <p class="muted"><strong>Ego Lite</strong> 用于自动化抓取多平台岗位与自动打招呼；<strong>未安装也不会阻塞使用</strong>，可直接进入下一步体验离线 JD 导入、9 赛道匹配、企业风控与 AI 助聊。</p>
           <div id="ob-preflight-summary" class="stack-sm">
             <div class="log-item">正在检测本机运行环境与 Ego 浏览器...</div>
           </div>
-          <div class="right-row">
-            <button type="button" id="btn-ob-probe-ego" class="btn btn-secondary btn-xs">🔄 检测 / 刷新 Ego 账号配置</button>
+          <div id="ob-probe-row" class="right-row">
+            <button type="button" id="btn-ob-probe-ego" class="btn btn-secondary btn-xs">🔄 刷新 Ego 账号配置</button>
           </div>
         </div>
 

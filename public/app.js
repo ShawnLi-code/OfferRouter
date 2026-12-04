@@ -2327,7 +2327,7 @@ function renderSettings() {
   form.auto_web_search.value = settings.auto_web_search || "true";
   form.auto_check_update.value = settings.auto_check_update || "true";
   if (form.ego_browser_path) form.ego_browser_path.value = settings.ego_browser_path || "";
-  form.github_repo.value = settings.github_repo || "ShawnLi-code/boss-ai-router";
+  form.github_repo.value = settings.github_repo || "ShawnLi-code/OfferRouter";
   const setFieldIfClean = (el, val) => {
     if (!el) return;
     if (document.activeElement === el || el.dataset.dirty === "1") return;
@@ -3349,7 +3349,7 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
   try {
     const info = await api("/api/update/check");
     state.latestUpdate = info;
-    els.updateReleaseLink.href = info.release_url || "https://github.com/ShawnLi-code/boss-ai-router/releases";
+    els.updateReleaseLink.href = info.release_url || "https://github.com/ShawnLi-code/OfferRouter/releases";
     if (info.has_update) {
       els.updateBannerTitle.textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`;
       els.updateBannerDesc.textContent = info.asset ? `可一键下载安装 (${info.asset.name})` : "点击查看更新说明";
@@ -3707,28 +3707,242 @@ document.addEventListener("click", async (e) => {
 });
 
 // Preflight Environment Check & 3-Step Onboarding Wizard
+function detectNormalizedOs(platform) {
+  const p = String(platform || "").toLowerCase();
+  if (p === "darwin" || p === "macos") return "macos";
+  if (p === "linux") return "linux";
+  return "windows";
+}
+
+async function openExternalHttpsUrl(url) {
+  const safe = String(url || "").trim();
+  if (!safe.startsWith("https://")) return;
+  try {
+    await api("/api/system/open-url", {
+      method: "POST",
+      body: JSON.stringify({ url: safe }),
+    });
+    return;
+  } catch {
+    window.open(safe, "_blank", "noopener,noreferrer");
+  }
+}
+
+function buildEgoSetupGuideHtml(info, uid, activeOs) {
+  const guide = info.ego?.setup_guide || {};
+  const officialUrl = guide.official_url || "https://lite.ego.app/";
+  const upgradeCmd = guide.upgrade_cmd || "ego-browser upgrade";
+  const currentPath = state.data?.settings?.ego_browser_path || (info.ego?.installed ? info.ego.bin : "");
+  const pathPlaceholder = activeOs === "windows"
+    ? "如：C:\\Users\\你\\.local\\share\\ego\\active_version_dir\\ego-browser.exe"
+    : activeOs === "macos"
+      ? "如：~/.local/bin/ego-browser 或 /Applications/ego lite.app/Contents/MacOS/ego-browser"
+      : "如：~/.local/bin/ego-browser 或 /usr/local/bin/ego-browser";
+  const shouldOpenDetails = Boolean(info.ego?.installed || state.data?.settings?.ego_browser_path);
+  const installedTip = info.ego?.installed
+    ? `<div class="ego-warn-banner">已检测到二进制 <code>${esc(info.ego.bin || "")}</code>，但暂未连上服务：请先打开 <strong>Ego Lite</strong> 客户端完成首次引导再点「重新检测」（旧版本可运行 <code>${esc(upgradeCmd)}</code>）。</div>`
+    : "";
+
+  const tabs = [
+    { key: "windows", label: "Windows" },
+    { key: "macos", label: "macOS" },
+    { key: "linux", label: "Linux / 其他环境" },
+  ];
+
+  const tabButtons = tabs.map((t) => {
+    const sel = t.key === activeOs;
+    return `<button type="button" role="tab" class="ego-os-tab" id="${uid}-tab-${t.key}" data-os-tab="${t.key}" aria-selected="${sel ? "true" : "false"}" tabindex="${sel ? "0" : "-1"}">${t.label}</button>`;
+  }).join("");
+
+  const winPanel = `
+    <div role="tabpanel" class="ego-os-panel" data-os-panel="windows" aria-labelledby="${uid}-tab-windows" ${activeOs === "windows" ? 'tabindex="0"' : 'hidden="until-found"'}>
+      <div class="ego-os-panel-body">
+        <ol class="ego-steps-list">
+          <li>点击上方按钮打开 <strong>lite.ego.app</strong>，下载并运行 Windows 安装程序（若触发 Defender 提示，点「更多信息 → 仍要运行」）。</li>
+          <li>打开 <strong>Ego Lite</strong> 并完成首次引导（会自动注册 <code>ego-browser</code>），在里面登录 Boss 等招聘平台。</li>
+          <li>回到此处点击「<strong>我装好了，重新检测</strong>」即可自动发现账号配置。</li>
+        </ol>
+      </div>
+    </div>`;
+
+  const macPanel = `
+    <div role="tabpanel" class="ego-os-panel" data-os-panel="macos" aria-labelledby="${uid}-tab-macos" ${activeOs === "macos" ? 'tabindex="0"' : 'hidden="until-found"'}>
+      <div class="ego-os-panel-body">
+        <ol class="ego-steps-list">
+          <li>前往 <strong>lite.ego.app</strong> 下载对应芯片（Apple Silicon / Intel）的 DMG，将 <code>ego lite.app</code> 拖入「应用程序」。</li>
+          <li>打开 <strong>Ego Lite</strong> 完成首次引导（自动注册 <code>~/.local/bin/ego-browser</code>）；若提示未验证开发者，在「系统设置 → 隐私与安全性」点「仍要打开」。</li>
+          <li>登录招聘平台后，回到此处点击「<strong>我装好了，重新检测</strong>」。</li>
+        </ol>
+      </div>
+    </div>`;
+
+  const linuxPanel = `
+    <div role="tabpanel" class="ego-os-panel" data-os-panel="linux" aria-labelledby="${uid}-tab-linux" ${activeOs === "linux" ? 'tabindex="0"' : 'hidden="until-found"'}>
+      <div class="ego-os-panel-body">
+        <ul class="ego-steps-list ego-steps-bullets">
+          <li><strong>官方支持说明</strong>：Ego Lite 目前官方安装包主推 Windows / macOS，Linux 暂未提供标准安装器（可前往 <strong>lite.ego.app</strong> 关注后续构建）。</li>
+          <li><strong>无 Ego 也能直接用</strong>：点下方「下一步」即可零门槛使用<strong>离线导入 JD、9 赛道 5 维匹配、3 档企业风控、简历编辑、AI 助聊、本地 Chrome 打开 JD 与 <code>--cli</code> 无头模式</strong>。</li>
+          <li><strong>自定义二进制</strong>：若本机已有自建或容器版 <code>ego-browser</code>，展开下方填入路径或设置环境变量 <code>EGO_BROWSER_BIN</code> 即可接通。</li>
+        </ul>
+      </div>
+    </div>`;
+
+  return `
+    <div class="ego-setup-box">
+      <div class="ego-setup-actions">
+        <button type="button" class="btn btn-primary btn-xs" data-open-https="${esc(officialUrl)}">↗ 打开 Ego Lite 官网 (lite.ego.app)</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-ego-recheck="1">🔄 我装好了，重新检测</button>
+        <span class="ego-offline-pill">✓ 不安装也可离线体验筛选与 AI 助聊</span>
+      </div>
+      ${installedTip}
+      <div class="ego-os-tablist" role="tablist" aria-label="按操作系统查看 Ego Lite 配置指引">
+        ${tabButtons}
+      </div>
+      <div class="ego-os-panels">
+        ${winPanel}
+        ${macPanel}
+        ${linuxPanel}
+      </div>
+      <details class="ego-custom-details" ${shouldOpenDetails ? "open" : ""}>
+        <summary>已有 ego-browser 但未自动识别？手动指定路径或环境变量</summary>
+        <div class="ego-custom-path-row">
+          <input type="text" class="input-compact" data-ego-path-input value="${esc(currentPath)}" placeholder="${esc(pathPlaceholder)}" aria-label="自定义 ego-browser 可执行文件路径">
+          <button type="button" class="btn btn-secondary btn-xs" data-ego-save-path="1">保存并重新检测</button>
+        </div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">留空保存可恢复自动探测；也支持启动前设置环境变量 <code>EGO_BROWSER_BIN</code>。</div>
+      </details>
+    </div>
+  `;
+}
+
+function bindPreflightGuideHandlers(targetEl, { isOnboarding = false } = {}) {
+  if (!targetEl) return;
+
+  targetEl.querySelectorAll("[data-open-https]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openExternalHttpsUrl(btn.dataset.openHttps);
+    });
+  });
+
+  targetEl.querySelectorAll("[data-ego-recheck]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      await runPreflightCheck({ probeProfiles: true, targetEl });
+      if (isOnboarding) populateOnboardingControls();
+    });
+  });
+
+  const saveBtn = targetEl.querySelector("[data-ego-save-path]");
+  const pathInput = targetEl.querySelector("[data-ego-path-input]");
+  if (saveBtn && pathInput) {
+    saveBtn.addEventListener("click", async () => {
+      saveBtn.disabled = true;
+      try {
+        const val = pathInput.value.trim();
+        const res = await api("/api/settings", {
+          method: "POST",
+          body: JSON.stringify({ ego_browser_path: val }),
+        });
+        if (res?.state) state.data = res.state;
+        const settingsInput = els.settingsForm?.ego_browser_path;
+        if (settingsInput) settingsInput.value = val;
+        await runPreflightCheck({ probeProfiles: true, targetEl });
+        if (isOnboarding) populateOnboardingControls();
+      } catch (err) {
+        alert(`保存路径失败：${err.message}`);
+        saveBtn.disabled = false;
+      }
+    });
+  }
+
+  const tablist = targetEl.querySelector('[role="tablist"]');
+  if (tablist) {
+    const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+    const panels = [...targetEl.querySelectorAll('[role="tabpanel"]')];
+
+    const activateTab = (key, { focus = false } = {}) => {
+      tabs.forEach((tab) => {
+        const selected = tab.dataset.osTab === key;
+        tab.setAttribute("aria-selected", selected ? "true" : "false");
+        tab.tabIndex = selected ? 0 : -1;
+        if (selected && focus) tab.focus();
+        if (selected) {
+          tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+        }
+      });
+      panels.forEach((panel) => {
+        const selected = panel.dataset.osPanel === key;
+        if (selected) {
+          panel.removeAttribute("hidden");
+          panel.tabIndex = 0;
+        } else {
+          panel.setAttribute("hidden", "until-found");
+          panel.removeAttribute("tabindex");
+        }
+      });
+    };
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener("click", () => activateTab(tab.dataset.osTab));
+      tab.addEventListener("keydown", (e) => {
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+        else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+        else if (e.key === "Home") nextIdx = 0;
+        else if (e.key === "End") nextIdx = tabs.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          activateTab(tabs[nextIdx].dataset.osTab, { focus: true });
+        }
+      });
+    });
+
+    panels.forEach((panel) => {
+      panel.addEventListener("beforematch", () => {
+        activateTab(panel.dataset.osPanel);
+      });
+    });
+  }
+}
+
 function renderPreflightCards(info, targetEl) {
   if (!targetEl) return;
-  const osLabel = info.os?.platform === "darwin" ? "macOS" : info.os?.platform === "linux" ? "Linux" : "Windows";
-  const egoStatusCls = info.ego?.ok ? "status-ok" : (info.ego?.installed ? "status-warn" : "status-fail");
+  const normOs = detectNormalizedOs(info.os?.platform);
+  const osLabel = normOs === "macos" ? "macOS" : normOs === "linux" ? "Linux" : "Windows";
+  const engineLabel = info.runtime?.engine === "rust-native"
+    ? "Rust Native"
+    : (info.node?.version ? `Node.js ${info.node.version}` : "Local Engine");
+  const egoOk = Boolean(info.ego?.ok);
+  const egoInstalled = Boolean(info.ego?.installed);
+  const egoStatusCls = egoOk ? "status-ok" : "status-warn";
+  const egoTagCls = egoOk ? "zone-GREEN" : "zone-YELLOW";
+  const egoTagLabel = egoOk
+    ? "已就绪"
+    : (egoInstalled ? "待唤醒" : (normOs === "linux" ? "离线可用" : "可选 / 未安装"));
   const profilesTxt = info.ego?.profiles?.length
-    ? info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")
-    : (info.ego?.installed ? "暂未读取到配置（可点下方按钮刷新或先启动 Ego 客户端）" : (info.ego?.install_hint || ""));
+    ? `已识别账号配置：${info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")}`
+    : (egoOk ? "Ego 已就绪（首次使用时会在 Ego 内保留登录态）" : "");
+  const uid = (targetEl.id || "pf").replace(/[^a-zA-Z0-9_-]/g, "");
+  const setupGuideHtml = egoOk ? "" : buildEgoSetupGuideHtml(info, uid, normOs);
+
   targetEl.innerHTML = `
     <div class="preflight-item status-ok">
       <div class="preflight-main">
         <strong>1. 系统与本地服务内核</strong>
-        <span class="muted">当前系统：${esc(osLabel)} (${esc(info.os?.arch || "")}) · 内核：Rust Native · 本机 Chrome ${info.chrome_detected ? "已检测到" : "未检测到（可选）"}</span>
+        <span class="muted">当前系统：${esc(osLabel)} (${esc(info.os?.arch || "")}) · 内核：${esc(engineLabel)} · 本机 Chrome ${info.chrome_detected ? "已检测到" : "未检测到（可选）"}</span>
       </div>
       <span class="zone-tag zone-GREEN">正常</span>
     </div>
-    <div class="preflight-item ${egoStatusCls}">
-      <div class="preflight-main">
-        <strong>2. Ego 浏览器核心引擎（抓岗 & 沟通必选）</strong>
-        <span class="muted">${esc(info.ego?.message || "")}</span>
-        <span class="muted" style="font-size:11.5px;">${esc(profilesTxt)}</span>
+    <div class="preflight-item preflight-item-col ${egoStatusCls}">
+      <div class="preflight-head-row">
+        <div class="preflight-main">
+          <strong>2. Ego Lite 浏览器引擎（自动抓岗 & 沟通）</strong>
+          <span class="muted">${esc(info.ego?.message || "")}</span>
+          ${profilesTxt ? `<span class="muted" style="font-size:11.5px;">${esc(profilesTxt)}</span>` : ""}
+        </div>
+        <span class="zone-tag ${egoTagCls}">${egoTagLabel}</span>
       </div>
-      <span class="zone-tag ${info.ego?.ok ? "zone-GREEN" : info.ego?.installed ? "zone-YELLOW" : "zone-RED"}">${info.ego?.ok ? "就绪" : info.ego?.installed ? "待就绪" : "未安装"}</span>
+      ${setupGuideHtml}
     </div>
     <div class="preflight-item ${info.llm?.configured ? "status-ok" : "status-warn"}">
       <div class="preflight-main">
@@ -3738,6 +3952,16 @@ function renderPreflightCards(info, targetEl) {
       <span class="zone-tag ${info.llm?.configured ? "zone-GREEN" : "zone-YELLOW"}">${info.llm?.configured ? "已启用" : "可选"}</span>
     </div>
   `;
+
+  const isOnboarding = targetEl.id === "ob-preflight-summary";
+  bindPreflightGuideHandlers(targetEl, { isOnboarding });
+
+  if (isOnboarding) {
+    obState.egoReady = egoOk;
+    const probeRow = document.getElementById("ob-probe-row");
+    if (probeRow) probeRow.hidden = !egoOk;
+    updateOnboardingNavLabels();
+  }
 }
 
 async function runPreflightCheck({ probeProfiles = false, targetEl = els.preflightCards } = {}) {
@@ -3776,7 +4000,17 @@ els.btnPreflightToOnboarding?.addEventListener("click", () => {
   openOnboardingModal(2);
 });
 
-const obState = { step: 1, presetKey: "general" };
+const obState = { step: 1, presetKey: "general", egoReady: false };
+
+function updateOnboardingNavLabels() {
+  const btnNext = document.getElementById("btn-ob-next");
+  if (!btnNext) return;
+  if (obState.step === 1) {
+    btnNext.textContent = obState.egoReady ? "下一步：选择职业赛道 →" : "暂不装 Ego，先用离线模式下一步 →";
+  } else if (obState.step === 2) {
+    btnNext.textContent = "下一步：账号与 AI 配置 →";
+  }
+}
 
 function setOnboardingStep(step) {
   obState.step = Math.max(1, Math.min(3, step));
@@ -3795,6 +4029,7 @@ function setOnboardingStep(step) {
   if (btnPrev) btnPrev.hidden = obState.step === 1;
   if (btnNext) btnNext.hidden = obState.step === 3;
   if (btnFinish) btnFinish.hidden = obState.step !== 3;
+  updateOnboardingNavLabels();
 }
 
 function selectOnboardingPreset(key) {

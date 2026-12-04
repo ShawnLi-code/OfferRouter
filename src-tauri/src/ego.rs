@@ -190,12 +190,29 @@ pub struct ResolvedEgo {
 
 pub fn get_ego_install_hint() -> &'static str {
     if cfg!(target_os = "windows") {
-        "未检测到 ego-browser，请安装后重启或配置路径（默认位于 %USERPROFILE%\\.local\\share\\ego\\active_version_dir\\ego-browser.exe）"
+        "未检测到 ego-browser：请前往 https://lite.ego.app/ 下载安装 Ego Lite，打开完成首次引导后点击「重新检测」（也可跳过先用离线模式）"
     } else if cfg!(target_os = "macos") {
-        "未检测到 ego-browser，请确保 ~/.local/bin/ego-browser 或 /Applications/Ego.app 已安装"
+        "未检测到 ego-browser：请前往 https://lite.ego.app/ 下载对应芯片的 Ego Lite DMG，拖入应用程序并完成首次引导后点击「重新检测」"
     } else {
-        "未检测到 ego-browser，请确保 ~/.local/bin/ego-browser 或 ~/.local/share/ego/active_version_dir/ego-browser 已安装"
+        "Linux 暂无官方 Ego Lite 安装包（可关注 https://lite.ego.app/）；如有自定义二进制请填路径或设 EGO_BROWSER_BIN，也可直接使用离线/CLI 模式"
     }
+}
+
+pub fn build_ego_setup_guide() -> Value {
+    let verify_cmd = if cfg!(target_os = "windows") {
+        "where ego-browser"
+    } else {
+        "which ego-browser"
+    };
+    json!({
+        "official_url": "https://lite.ego.app/",
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "official_installer_available": cfg!(any(target_os = "windows", target_os = "macos")),
+        "verify_cmd": verify_cmd,
+        "upgrade_cmd": "ego-browser upgrade",
+        "offline_ready": true,
+    })
 }
 
 pub fn resolve_ego_browser_binary(custom_path: &str) -> ResolvedEgo {
@@ -208,30 +225,37 @@ pub fn resolve_ego_browser_binary(custom_path: &str) -> ResolvedEgo {
             source: "custom",
         };
     }
-    if let Ok(env_bin) = std::env::var("EGO_BROWSER_BIN") {
-        let t = env_bin.trim();
-        if !t.is_empty() && Path::new(t).exists() {
-            return ResolvedEgo {
-                bin: t.to_string(),
-                exists: true,
-                source: "env",
-            };
+    for env_key in ["EGO_BROWSER_BIN", "EGO_BROWSER_PATH"] {
+        if let Ok(env_bin) = std::env::var(env_key) {
+            let t = env_bin.trim();
+            if !t.is_empty() && Path::new(t).exists() {
+                return ResolvedEgo {
+                    bin: t.to_string(),
+                    exists: true,
+                    source: "env",
+                };
+            }
         }
     }
 
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     let candidates: Vec<PathBuf> = if cfg!(target_os = "windows") {
         let local_app = dirs::data_local_dir().unwrap_or_else(|| home.join("AppData\\Local"));
+        let pf = std::env::var("PROGRAMFILES").unwrap_or_else(|_| "C:\\Program Files".into());
         vec![
             home.join(".local\\share\\ego\\active_version_dir\\ego-browser.exe"),
             home.join(".local\\bin\\ego-browser.exe"),
             local_app.join("Programs\\ego\\ego-browser.exe"),
             local_app.join("ego\\active_version_dir\\ego-browser.exe"),
+            local_app.join("Citro Labs\\ego lite\\Application\\ego-browser.exe"),
+            PathBuf::from(&pf).join("Citro Labs\\ego lite\\Application\\ego-browser.exe"),
         ]
     } else if cfg!(target_os = "macos") {
         vec![
             home.join(".local/bin/ego-browser"),
             home.join(".local/share/ego/active_version_dir/ego-browser"),
+            PathBuf::from("/Applications/ego lite.app/Contents/MacOS/ego-browser"),
+            home.join("Applications/ego lite.app/Contents/MacOS/ego-browser"),
             PathBuf::from("/Applications/Ego.app/Contents/MacOS/ego-browser"),
             PathBuf::from("/usr/local/bin/ego-browser"),
             PathBuf::from("/opt/homebrew/bin/ego-browser"),
@@ -242,6 +266,8 @@ pub fn resolve_ego_browser_binary(custom_path: &str) -> ResolvedEgo {
             home.join(".local/share/ego/active_version_dir/ego-browser"),
             PathBuf::from("/usr/local/bin/ego-browser"),
             PathBuf::from("/usr/bin/ego-browser"),
+            PathBuf::from("/opt/ego/ego-browser"),
+            PathBuf::from("/opt/ego-lite/ego-browser"),
         ]
     };
 
@@ -478,6 +504,7 @@ pub async fn check_ego_environment(
 ) -> Value {
     let resolved = resolve_ego_browser_binary(custom_path);
     let hint = get_ego_install_hint();
+    let setup_guide = build_ego_setup_guide();
     if !resolved.exists {
         return json!({
             "ok": false,
@@ -487,7 +514,8 @@ pub async fn check_ego_environment(
             "profiles": [],
             "platform": std::env::consts::OS,
             "install_hint": hint,
-            "message": "未在本机检测到 ego-browser 可执行文件",
+            "setup_guide": setup_guide,
+            "message": "未在本机检测到 ego-browser 可执行文件（离线筛选与 AI 助聊仍可正常使用）",
         });
     }
     if !probe_profiles {
@@ -499,6 +527,7 @@ pub async fn check_ego_environment(
             "profiles": [],
             "platform": std::env::consts::OS,
             "install_hint": hint,
+            "setup_guide": setup_guide,
             "message": format!("已检测到 ego-browser ({})", resolved.bin),
         });
     }
@@ -526,6 +555,7 @@ pub async fn check_ego_environment(
                     "profiles": profiles,
                     "platform": std::env::consts::OS,
                     "install_hint": hint,
+                    "setup_guide": setup_guide,
                     "message": "Ego 环境与浏览器配置就绪",
                 })
             } else {
@@ -537,7 +567,8 @@ pub async fn check_ego_environment(
                     "profiles": [],
                     "platform": std::env::consts::OS,
                     "install_hint": hint,
-                    "message": "检测到 ego-browser，但配置探测返回异常",
+                    "setup_guide": setup_guide,
+                    "message": "检测到 ego-browser，但配置探测返回异常（请先打开 Ego Lite 完成首次引导后再重试）",
                 })
             }
         }
@@ -549,6 +580,7 @@ pub async fn check_ego_environment(
             "profiles": [],
             "platform": std::env::consts::OS,
             "install_hint": hint,
+            "setup_guide": setup_guide,
             "message": e,
         }),
     }

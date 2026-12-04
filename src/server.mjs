@@ -549,6 +549,34 @@ function findChromeExecutable() {
   return "";
 }
 
+function openExternalHttpsUrl(targetUrl) {
+  const raw = String(targetUrl || "").trim();
+  if (!raw || raw.length > 2048 || /[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error("仅允许打开合法的 https:// 外部链接");
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("无效的 URL 格式");
+  }
+  if (parsed.protocol !== "https:" || !parsed.hostname) {
+    throw new Error("仅允许打开合法的 https:// 外部链接");
+  }
+  const safeUrl = parsed.toString();
+  if (process.platform === "win32") {
+    const child = spawn("explorer.exe", [safeUrl], { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+  } else if (process.platform === "darwin") {
+    const child = spawn("open", [safeUrl], { detached: true, stdio: "ignore" });
+    child.unref();
+  } else {
+    const child = spawn("xdg-open", [safeUrl], { detached: true, stdio: "ignore" });
+    child.unref();
+  }
+  return { ok: true, url: safeUrl };
+}
+
 function openUrlInGoogleChrome(targetUrl) {
   const safeUrl = String(targetUrl || "").trim();
   if (!/^https?:\/\//i.test(safeUrl)) {
@@ -784,6 +812,16 @@ const server = http.createServer(async (req, res) => {
           risk_mode: settings.company_risk_mode || "balanced",
         },
       });
+    }
+
+    if (req.method === "POST" && pathname === "/api/system/open-url") {
+      const body = await readBody(req).catch(() => ({}));
+      try {
+        const opened = openExternalHttpsUrl(body.url);
+        return sendJson(res, 200, opened);
+      } catch (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
     }
 
     if (req.method === "POST" && pathname === "/api/profile/apply-preset") {
