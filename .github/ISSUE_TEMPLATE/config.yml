@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 📦 下载最新版本 (GitHub Releases)
+    url: https://github.com/ShawnLi-code/boss-ai-router/releases
+    about: 查看 Windows / macOS / Linux 最新原生安装包与更新日志
+  - name: 🔒 安全漏洞私密反馈
+    url: https://github.com/ShawnLi-code/boss-ai-router/security/advisories/new
+    about: 涉及隐私或安全隐患请通过私密通道反馈，切勿在公开 Issue 中粘贴敏感信息

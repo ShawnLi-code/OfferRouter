@@ -282,8 +282,8 @@ test("5. 各平台分类器与 163 招聘邮件识别准确性", () => {
   assert.equal(classifyJob51Stage("简历已被查看", "", 0).mapped_status, "DELIVERED");
   assert.equal(classifyNowcoderStage("笔试", "", 0).mapped_status, "INTERVIEW");
 
-  const tracked = [{ job_id: 77, external_id: "email163:abc", company_name: "比特鹰 Biteagle", job_title: "测试开发", to_email: "join@biteagle.xyz", subject: "应聘测试开发" }];
-  const hit = classifyRecruitEmail({ sender: "hr@biteagle.xyz", subject: "Re: 应聘测试开发 - 面试邀请", snippet: "约周三下午线上视频面试", unread: true }, tracked);
+  const tracked = [{ job_id: 77, external_id: "email163:abc", company_name: "示例科技 ExampleTech", job_title: "测试开发", to_email: "jobs@example-tech.test", subject: "应聘测试开发" }];
+  const hit = classifyRecruitEmail({ sender: "hr@example-tech.test", subject: "Re: 应聘测试开发 - 面试邀请", snippet: "约周三下午线上视频面试", unread: true }, tracked);
   assert.equal(hit?.mapped_status, "INTERVIEW");
   assert.equal(hit?.matched_job_id, 77);
 
@@ -291,14 +291,14 @@ test("5. 各平台分类器与 163 招聘邮件识别准确性", () => {
   assert.equal(noise, null);
 });
 
-test("6. 34 条基线导入脚本：dry-run + 首次导入 + 二次幂等 + 分平台漏斗统计", () => {
-  const sourceFile = "C:\\Users\\Shawn\\.gemini\\antigravity-cli\\brain\\cc737733-1782-4aa9-8333-eafc44faf50f\\scratch\\apply_3platforms_log.json";
-  if (!fs.existsSync(sourceFile)) return;
+test("6. 基线导入脚本（如提供本地 fixture）：dry-run + 首次导入 + 二次幂等 + 分平台漏斗统计", () => {
+  const sourceFile = (process.env.OFFERROUTER_BASELINE_FIXTURE || "").trim();
+  const scriptPath = path.join(PROJECT_ROOT, "scripts", "import-baseline-fixture.mjs");
+  if (!sourceFile || !fs.existsSync(sourceFile) || !fs.existsSync(scriptPath)) return;
 
   const importDbPath = path.join(tmpDir, "import-test.db");
   if (fs.existsSync(liveDbPath)) fs.copyFileSync(liveDbPath, importDbPath);
 
-  const scriptPath = path.join(PROJECT_ROOT, "scripts", "import-baseline-20261203.mjs");
   const dryOut = JSON.parse(execFileSync(process.execPath, [scriptPath, "--dry-run", `--db=${importDbPath}`], { encoding: "utf8" }));
   assert.equal(dryOut.dry_run, true);
   assert.equal(dryOut.total_records, 34);

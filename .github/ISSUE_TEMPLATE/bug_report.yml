@@ -1,0 +1,74 @@
+name: 🐛 Bug 反馈 (Bug Report)
+description: 反馈软件异常、崩溃、数据兼容问题或平台同步失败
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先脱敏，**切勿粘贴真实简历内容、手机号、个人邮箱、API Key 或真实 `router.db` 文件**。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统
+      options:
+        - Windows 11 / 10 (x64)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux (AppImage / deb / 二进制)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: OfferRouter 版本
+      placeholder: 例如：v1.0.0（或源码 commit hash）
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ego_status
+    attributes:
+      label: 运行环境自检（Ego Lite 状态）
+      options:
+        - 自检全部绿色正常
+        - Ego 未探测到或登录态异常
+        - 仅涉及离线功能（与浏览器无关）
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开 ...
+        2. 点击 ...
+        3. 出现错误 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: 预期行为 vs 实际结果
+      placeholder: 简要说明你期望看到什么、实际发生了什么。
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的日志或报错信息（可选）
+      render: text
+      placeholder: 可粘贴界面日志或 `--self-test` 输出（请先隐藏个人隐私信息）
+
+  - type: checkboxes
+    id: privacy_check
+    attributes:
+      label: 隐私脱敏确认
+      options:
+        - label: 我已确认提交内容不包含真实姓名、手机号、邮箱、API Key 或个人简历原文
+          required: true

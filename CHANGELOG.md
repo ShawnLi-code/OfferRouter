@@ -1,0 +1,52 @@
+# Changelog
+
+All notable changes to **OfferRouter** (`ShawnLi-code/boss-ai-router`) are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [1.0.0] - 2026-12-04
+
+### Added
+- **Pure Rust + Tauri 2 原生单文件引擎**：完整将 SQLite 存储、岗位匹配评分、企业风控评估、通勤测算、LLM 助聊、多平台状态归档与 Ego 调度重写为纯 Rust 后端，彻底移除运行期 Node.js 依赖与本地 HTTP 监听端口。
+- **9 大职业赛道预设与 3 步冷启动向导**：新增通用、软件测试/AI评测、后端、前端、AI大模型/算法、产品、运营增长、UI/UX设计与完全自定义画像，零个人偏好硬编码。
+- **3 档企业风控策略**：支持按需切换大众平衡模式（默认）、大厂/稳健优先模式与严背调避险模式。
+- **无头自检与纯 Rust CLI 模式**：新增 `--self-test`、`--verify-db-smoke` 与 `--cli <health|precheck|dispatch>`，支持在无桌面环境的 Linux/Windows 命令行完成全链路验证与自动化脚本集成。
+- **多平台同步台账基础架构**：统一纳入 Boss 直聘、智联招聘、51job、牛客网与 163 邮箱/ATS 状态归档与事件去重。
+
+### Fixed
+- 修复旧库迁移时 `migrate_single_account_v1` 误覆盖 `jobs.manual_track` 为推荐文案的问题，并对齐 `job_profile_key` 与 `job_profile_preset`。
+- 修复纯 Rust 引擎未读取/回写 `resume-assets/meta.json` 导致图片简历元信息（源文件名、分辨率、更新时间、PDF 状态）缺失的问题。
+- 修复后端状态筛选 `CONTACTED_ALL` 遗漏 `DELIVERED` 与 `PREPARED` 状态岗位的问题。
+- 统一旧过渡脚本数据目录解析逻辑，优先收敛至系统本地应用数据目录（`OfferRouter/data`），杜绝多库分裂。
+- 清理公开测试与脚本中的本机路径和示例耦合，确保开源仓库零个人隐私残留。
+
+## [0.7.2] - 2026-11-24
+
+### Fixed
+- 修复 Windows 桌面端单实例跨桌面焦点劫持，并将窗口激活调度回主线程执行。
+
+## [0.7.1] - 2026-11-24
+
+### Fixed
+- 修复单实例窗口聚焦与 WebView2 用户数据目录锁冲突 fallback，避免 `0x800700AA` 启动崩溃。
+
+## [0.7.0] - 2026-11-24
+
+### Added
+- 全新 Boss 风格在线简历管理视图与弹窗编辑体验。
+- 支持上传 PDF 简历自动渲染为高清图片简历，并在沟通打招呼时自动附带图片简历。
+
+## [0.6.2] - 2026-11-23
+
+### Fixed
+- 优化流式抓岗断线恢复与长任务超时处理，完善巡检留存遥测统计。
+
+## [0.6.1] - 2026-11-23
+
+### Added
+- 支持 Boss 原生筛选参数拼接与分段深度巡检。
+
+## [0.6.0] - 2026-11-23
+
+### Added
+- 增量去重抓岗（跳过已入库职位）、防封号频控预算与企业口碑避坑探测。

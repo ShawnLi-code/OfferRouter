@@ -1,14 +1,36 @@
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getJobProfilePreset, parseKeywordList } from "./profiles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(__dirname, "..");
-export const DATA_DIR = process.env.BOSS_ROUTER_DATA_DIR
-  ? path.resolve(process.env.BOSS_ROUTER_DATA_DIR)
-  : path.join(PROJECT_ROOT, "data");
+
+function resolveLocalAppDataDir() {
+  if (process.platform === "win32") {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    return path.join(base, "OfferRouter", "data");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "OfferRouter", "data");
+  }
+  const base = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  return path.join(base, "OfferRouter", "data");
+}
+
+function resolveDataDir() {
+  const envDir = (process.env.OFFERROUTER_DATA_DIR || process.env.BOSS_ROUTER_DATA_DIR || "").trim();
+  if (envDir) return path.resolve(envDir);
+  const projectData = path.join(PROJECT_ROOT, "data");
+  if (fs.existsSync(path.join(projectData, "router.db"))) return projectData;
+  const appData = resolveLocalAppDataDir();
+  if (fs.existsSync(path.join(appData, "router.db"))) return appData;
+  return projectData;
+}
+
+export const DATA_DIR = resolveDataDir();
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 export const PDF_DIR = path.join(DATA_DIR, "pdfs");

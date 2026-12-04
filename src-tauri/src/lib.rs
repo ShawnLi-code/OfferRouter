@@ -315,6 +315,166 @@ pub fn run_verify_db_smoke() -> Result<(), String> {
     })
 }
 
+/// Pure-Rust headless CLI mode (zero HTTP ports / zero Node runtime) for local automation & scripting.
+///
+/// Supported subcommands:
+/// - `--cli health [--out <file>]`
+/// - `--cli precheck [--platforms boss,zhaopin,job51,nowcoder,email163] [--no-skip-broken] [--out <file>]`
+///   Exit code: 0 when new/unnotified events exist (or error), 10 when healthy & unchanged.
+/// - `--cli dispatch <METHOD> <PATH> [JSON_BODY] [--out <file>]`
+pub fn run_cli(cli_args: &[String]) -> i32 {
+    let mut out_file: Option<String> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut platforms_arg: Option<String> = None;
+    let mut skip_broken = true;
+
+    let mut i = 0;
+    while i < cli_args.len() {
+        let a = &cli_args[i];
+        if a == "--out" && i + 1 < cli_args.len() {
+            out_file = Some(cli_args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--out=") {
+            out_file = Some(val.to_string());
+            i += 1;
+        } else if a == "--platforms" && i + 1 < cli_args.len() {
+            platforms_arg = Some(cli_args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = a.strip_prefix("--platforms=") {
+            platforms_arg = Some(val.to_string());
+            i += 1;
+        } else if a == "--no-skip-broken" {
+            skip_broken = false;
+            i += 1;
+        } else if a == "--json" {
+            i += 1;
+        } else {
+            positional.push(a.clone());
+            i += 1;
+        }
+    }
+
+    let emit_out = |payload: &Value, code: i32| -> i32 {
+        let text = serde_json::to_string(payload).unwrap_or_else(|_| "{}".to_string());
+        if let Some(ref fp) = out_file {
+            let _ = fs::write(fp, &text);
+        }
+        println!("{text}");
+        code
+    };
+
+    let subcmd = positional.first().map(|s| s.as_str()).unwrap_or("health");
+    let db = match Database::open_default() {
+        Ok(d) => Arc::new(d),
+        Err(e) => return emit_out(&json!({ "ok": false, "error": e }), 1),
+    };
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => return emit_out(&json!({ "ok": false, "error": format!("tokio init failed: {e}") }), 1),
+    };
+
+    rt.block_on(async {
+        match subcmd {
+            "health" => {
+                let res = dispatch(state.clone(), "GET", "/api/health", "").await;
+                emit_out(&res.body, if res.status < 400 { 0 } else { 1 })
+            }
+            "precheck" => {
+                let platforms: Vec<String> = platforms_arg
+                    .unwrap_or_else(|| "boss,zhaopin,job51,nowcoder,email163".to_string())
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let sync_body = json!({
+                    "platforms": platforms,
+                    "mode": "scheduled",
+                    "skipBroken": skip_broken,
+                    "lightweight": true,
+                });
+                let sync_res = dispatch(
+                    state.clone(),
+                    "POST",
+                    "/api/deliveries/sync-platforms",
+                    &sync_body.to_string(),
+                )
+                .await;
+                if sync_res.status >= 400 {
+                    return emit_out(
+                        &json!({
+                            "ok": false,
+                            "changed": true,
+                            "reason": "SYNC_ERROR",
+                            "status": sync_res.status,
+                            "error": sync_res.body.get("error").cloned().unwrap_or(sync_res.body),
+                        }),
+                        0,
+                    );
+                }
+                let new_events = sync_res
+                    .body
+                    .get("new_events")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut changed = sync_res
+                    .body
+                    .get("changed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || !new_events.is_empty();
+                let mut merged = new_events.clone();
+                if !changed {
+                    let pending = state.db.list_sync_events_filtered(true, None, 50);
+                    if !pending.is_empty() {
+                        changed = true;
+                        for p in pending {
+                            let pid = p.get("id").and_then(|v| v.as_i64());
+                            if !merged.iter().any(|e| e.get("id").and_then(|v| v.as_i64()) == pid) {
+                                merged.push(p);
+                            }
+                        }
+                    }
+                }
+                let payload = json!({
+                    "ok": true,
+                    "runtime": "rust-tauri-native",
+                    "changed": changed,
+                    "reason": if !new_events.is_empty() { "NEW_EVENTS" } else if changed { "UNNOTIFIED_EVENTS" } else { "NO_CHANGE" },
+                    "checked_platforms": platforms,
+                    "skipped_broken": sync_res.body.get("skipped_broken").cloned().unwrap_or_else(|| json!([])),
+                    "new_events_count": merged.len(),
+                    "new_events": merged,
+                    "platform_results": sync_res.body.get("platform_results").cloned().unwrap_or_else(|| json!({})),
+                });
+                emit_out(&payload, if changed { 0 } else { 10 })
+            }
+            "dispatch" => {
+                let method = positional.get(1).map(|s| s.as_str()).unwrap_or("GET");
+                let path = positional.get(2).map(|s| s.as_str()).unwrap_or("/api/health");
+                let body = positional.get(3).map(|s| s.as_str()).unwrap_or("");
+                let res = dispatch(state.clone(), method, path, body).await;
+                emit_out(
+                    &json!({
+                        "status": res.status,
+                        "ok": res.status < 400,
+                        "data": res.body,
+                    }),
+                    if res.status < 400 { 0 } else { 1 },
+                )
+            }
+            other => emit_out(
+                &json!({
+                    "ok": false,
+                    "error": format!("Unknown --cli subcommand: {other}. Expected: health | precheck | dispatch"),
+                }),
+                2,
+            ),
+        }
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db = Arc::new(Database::open_default().expect("failed to initialize OfferRouter SQLite DB"));

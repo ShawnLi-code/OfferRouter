@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Orca 持久化定时任务轻量预检脚本：
+ * 定时任务轻量预检脚本：
  * - --mode=precheck（默认）：
- *     * 服务不可达 (SERVER_DOWN) 或检测到新动态/回复/异常熔断 (changed=true) -> exit 0（放行唤醒小章鱼）
+ *     * 服务不可达 (SERVER_DOWN) 或检测到新动态/回复/异常熔断 (changed=true) -> exit 0（放行唤醒自动化调度）
  *     * 服务健康且全平台零新变化 (changed=false) -> exit 10（静默跳过本轮 skipped_precheck，0 打扰）
- * - --json：输出结构化 JSON 供小章鱼直接汇报
+ * - --json：输出结构化 JSON 供自动化工具直接解析
  */
 
 const DEFAULT_PLATFORMS = ["boss", "zhaopin", "job51", "nowcoder", "email163"];
@@ -64,7 +64,7 @@ function outputAndExit(payload, exitCode, asJson) {
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
 
-  // 1) 健康探测：服务未启动 -> SERVER_DOWN -> exit 0 唤醒小章鱼拉起服务
+  // 1) 健康探测：服务未启动 -> SERVER_DOWN -> exit 0 唤醒调度器处理
   try {
     const health = await fetchJsonWithTimeout(`${opts.baseUrl}/api/health`, { method: "GET" }, 3500);
     if (!health.ok || !health.data?.ok) {
@@ -75,7 +75,7 @@ async function main() {
           reason: "SERVER_DOWN",
           base_url: opts.baseUrl,
           http_status: health.status,
-          message: `Boss AI Router (${opts.baseUrl}) 健康检查异常（HTTP ${health.status}）`,
+          message: `OfferRouter (${opts.baseUrl}) 健康检查异常（HTTP ${health.status}）`,
         },
         0,
         opts.json
@@ -89,7 +89,7 @@ async function main() {
         reason: "SERVER_DOWN",
         base_url: opts.baseUrl,
         error: err.message || String(err),
-        message: `Boss AI Router (${opts.baseUrl}) 未运行或无响应，需唤醒拉起服务`,
+        message: `OfferRouter (${opts.baseUrl}) 未运行或无响应，需唤醒拉起服务`,
       },
       0,
       opts.json

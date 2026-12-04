@@ -20,6 +20,11 @@ fn main() {
             }
         }
     }
+    if let Some(pos) = args.iter().position(|a| a == "--cli") {
+        let cli_args = &args[pos + 1..];
+        let code = boss_ai_router_lib::run_cli(cli_args);
+        std::process::exit(code);
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("OfferRouter v{}", env!("CARGO_PKG_VERSION"));
         return;

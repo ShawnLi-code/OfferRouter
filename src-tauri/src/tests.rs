@@ -546,3 +546,63 @@ fn test_api_dispatch_full_integration_on_temp_db() {
 fn test_headless_self_test_entrypoint() {
     crate::run_self_test().expect("headless self-test should succeed");
 }
+
+#[test]
+fn test_migration_preserves_manual_track_reads_meta_json_and_contacted_all() {
+    let tmp = make_temp_dir("compat_regressions");
+    let resume_dir = tmp.join("resume-assets");
+    fs::create_dir_all(&resume_dir).unwrap();
+    fs::write(resume_dir.join("resume-image.png"), b"\x89PNG\r\n\x1a\nfake").unwrap();
+    fs::write(resume_dir.join("resume-source.pdf"), b"%PDF-1.4 fake").unwrap();
+    fs::write(
+        resume_dir.join("meta.json"),
+        r#"{"source_name":"sample_resume.pdf","image_file":"resume-image.png","bytes":12,"width":1588,"height":2246,"updated_at":"2026-12-03T09:53:54.671Z"}"#,
+    )
+    .unwrap();
+
+    // First open initializes schema & migrations
+    {
+        let db = Database::open_in_dir(&tmp).unwrap();
+        let meta = db.get_resume_image_meta();
+        assert_eq!(meta["exists"], true);
+        assert_eq!(meta["source_name"], "sample_resume.pdf");
+        assert_eq!(meta["filename"], "sample_resume.pdf");
+        assert_eq!(meta["width"], 1588);
+        assert_eq!(meta["height"], 2246);
+        assert_eq!(meta["has_pdf"], true);
+        assert_eq!(meta["updated_at"], "2026-12-03T09:53:54.671Z");
+
+        // Insert a job with manual_track = NULL and status = DELIVERED
+        let (job_id, _is_new) = db
+            .upsert_job(&json!({
+                "external_id": "compat-job-1",
+                "job_title": "Rust 工程师",
+                "company_name": "示例科技",
+                "recommended_track": "常规直投",
+                "status": "DELIVERED",
+            }))
+            .unwrap();
+        let saved = db.get_job_by_id(job_id).unwrap();
+        assert!(saved["manual_track"].is_null());
+
+        // Simulate legacy preset drift and re-run open_in_dir
+        let _ = db.set_setting("job_profile_preset", "qa_ai");
+        let _ = db.set_setting("job_profile_key", "general");
+        let _ = db.set_setting("single_account_migration_v1", "");
+    }
+
+    // Re-open DB: manual_track must remain NULL and job_profile_key must align with job_profile_preset
+    let db2 = Database::open_in_dir(&tmp).unwrap();
+    assert_eq!(db2.get_setting("job_profile_key").as_deref(), Some("qa_ai"));
+    let all = db2.get_jobs(&crate::db::JobFilter {
+        status: "CONTACTED_ALL".to_string(),
+        ..Default::default()
+    });
+    assert_eq!(all.len(), 1, "CONTACTED_ALL must include DELIVERED jobs");
+    assert!(
+        all[0]["manual_track"].is_null(),
+        "migrate_single_account_v1 must not overwrite NULL manual_track with recommended_track"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

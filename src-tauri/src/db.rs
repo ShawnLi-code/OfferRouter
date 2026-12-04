@@ -539,15 +539,44 @@ impl Database {
             )
             .optional()
             .map_err(|e| e.to_string())?;
+        let legacy_done: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'single_account_180_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let now = now_iso();
+        // Keep job_profile_key aligned with job_profile_preset on upgraded legacy DBs
+        if let Ok(Some(preset)) = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'job_profile_preset'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if !preset.trim().is_empty() {
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('job_profile_key', ?1, ?2)",
+                    params![preset, now],
+                )
+                .ok();
+            }
+        }
         if done.as_deref() == Some("done") {
             return Ok(());
         }
-        let now = now_iso();
-        conn.execute(
-            "UPDATE jobs SET manual_track = COALESCE(manual_track, recommended_track) WHERE manual_track IS NULL",
-            [],
-        )
-        .ok();
+        // Never overwrite manual_track with recommended_track routing advice strings;
+        // preserve explicit user overrides ('A'/'B') and NULL defaults.
+        if legacy_done.as_deref() != Some("true") {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('single_account_180_v1', 'true', ?1)",
+                params![now],
+            )
+            .ok();
+        }
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('single_account_migration_v1', 'done', ?1)",
             params![now],
@@ -1220,7 +1249,7 @@ impl Database {
             if !status_f.is_empty() && status_f != "ALL" {
                 let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("");
                 if status_f == "CONTACTED_ALL" {
-                    if !matches!(st, "CONTACTED" | "REPLIED" | "INTERVIEW") {
+                    if !matches!(st, "PREPARED" | "DELIVERED" | "CONTACTED" | "REPLIED" | "INTERVIEW") {
                         return false;
                     }
                 } else if st != status_f {
@@ -2352,24 +2381,97 @@ impl Database {
 
     pub fn get_resume_image_meta(&self) -> Value {
         let s = self.get_settings();
-        let rel = s.get("resume_image_path").map(|v| v.trim()).unwrap_or("");
-        let source_name = s.get("resume_image_source").map(|v| v.as_str()).unwrap_or("");
-        let updated_at = s.get("resume_image_updated_at").map(|v| v.as_str()).unwrap_or("");
-        let file_path = if !rel.is_empty() {
-            let p = PathBuf::from(rel);
-            if p.is_absolute() { p } else { self.resume_assets_dir.join(rel) }
+        let meta_path = self.resume_assets_dir.join("meta.json");
+        let meta_json: Value = fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_else(|| json!({}));
+
+        let meta_img_file = meta_json
+            .get("image_file")
+            .and_then(|v| v.as_str())
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let setting_rel = s
+            .get("resume_image_path")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let rel = if !setting_rel.is_empty() {
+            setting_rel
+        } else if !meta_img_file.is_empty() {
+            meta_img_file
         } else {
-            self.resume_assets_dir.join("resume-image.png")
+            "resume-image.png"
+        };
+
+        let file_path = {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() {
+                p
+            } else {
+                self.resume_assets_dir.join(rel)
+            }
         };
         let exists = file_path.exists();
-        let bytes = if exists { fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0) } else { 0 };
+        let fs_meta = if exists { fs::metadata(&file_path).ok() } else { None };
+        let bytes = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime_iso = fs_meta
+            .and_then(|m| m.modified().ok())
+            .map(|t| chrono::DateTime::<Utc>::from(t).to_rfc3339_opts(SecondsFormat::Millis, true))
+            .unwrap_or_default();
+
+        let source_name = s
+            .get("resume_image_source")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                meta_json
+                    .get("source_name")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or("");
+        let updated_at = s
+            .get("resume_image_updated_at")
+            .map(|v| v.trim())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                meta_json
+                    .get("updated_at")
+                    .and_then(|v| v.as_str())
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or(mtime_iso.as_str());
+        let width = meta_json.get("width").and_then(|v| v.as_u64());
+        let height = meta_json.get("height").and_then(|v| v.as_u64());
+        let image_file = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("resume-image.png");
+        let filename = if !source_name.is_empty() {
+            source_name
+        } else {
+            image_file
+        };
+        let has_pdf = self.resume_assets_dir.join("resume-source.pdf").exists();
+
         json!({
             "exists": exists,
+            "filename": filename,
+            "image_file": image_file,
             "filePath": file_path.to_string_lossy().to_string(),
             "source_name": source_name,
             "updated_at": updated_at,
             "bytes": bytes,
+            "width": width,
+            "height": height,
+            "has_pdf": has_pdf,
             "url": if exists { "/api/resume-image" } else { "" },
+            "pdf_url": if has_pdf { Value::String("/api/resume-assets/source-pdf".to_string()) } else { Value::Null },
         })
     }
 
@@ -2385,16 +2487,18 @@ impl Database {
         let _ = self.set_setting("resume_image_path", image_file);
         let _ = self.set_setting("resume_image_source", source_name);
         let _ = self.set_setting("resume_image_updated_at", &now);
-        let full = self.resume_assets_dir.join(image_file);
-        json!({
-            "exists": full.exists(),
-            "filePath": full.to_string_lossy().to_string(),
+        let meta_path = self.resume_assets_dir.join("meta.json");
+        let meta_doc = json!({
             "source_name": source_name,
-            "updated_at": now,
+            "image_file": image_file,
             "bytes": bytes,
-            "width": width,
-            "height": height,
-            "url": "/api/resume-image",
-        })
+            "width": if width > 0 { Value::Number(width.into()) } else { Value::Null },
+            "height": if height > 0 { Value::Number(height.into()) } else { Value::Null },
+            "updated_at": now,
+        });
+        if let Ok(serialized) = serde_json::to_string_pretty(&meta_doc) {
+            let _ = fs::write(&meta_path, serialized);
+        }
+        self.get_resume_image_meta()
     }
 }
