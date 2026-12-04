@@ -1043,6 +1043,12 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
   background: var(--bg-panel);
   border: 1px solid var(--border-line);
 }
+.chat-bubble-system {
+  align-self: center;
+  background: transparent;
+  border: 1px dashed var(--border-line);
+  color: var(--text-muted);
+}
 .chat-bubble-meta {
   font-size: 11px;
   color: var(--text-muted);

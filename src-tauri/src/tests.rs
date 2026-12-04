@@ -313,6 +313,39 @@ fn test_platform_sync_normalization_and_reconcile() {
     }));
     assert_eq!(zp_item["mapped_status"], "INTERVIEW");
 
+    // My own last message must never be attributed to HR.
+    let zp_mine = normalize_zhaopin_item(&json!({
+        "company_name": "智联公司B",
+        "job_title": "前端开发",
+        "last_msg": "您好，我已同意发送最新简历",
+        "unread_count": 0,
+        "last_sender": "ME"
+    }));
+    assert_eq!(zp_mine["last_sender"], "ME");
+    assert_eq!(zp_mine["hr_replied"], false);
+    assert_eq!(zp_mine["mapped_status"], "DELIVERED");
+
+    // Unread messages are definitively from the other side.
+    let zp_unread = normalize_zhaopin_item(&json!({
+        "company_name": "智联公司B",
+        "job_title": "前端开发",
+        "last_msg": "方便发个附件简历吗？",
+        "unread_count": 2,
+        "last_sender": "HR"
+    }));
+    assert_eq!(zp_unread["last_sender"], "HR");
+    assert_eq!(zp_unread["mapped_status"], "REPLIED");
+
+    // Unknown sender must stay unknown rather than defaulting to HR.
+    let zp_unknown = normalize_zhaopin_item(&json!({
+        "company_name": "智联公司B",
+        "job_title": "前端开发",
+        "last_msg": "在吗",
+        "unread_count": 0
+    }));
+    assert_eq!(zp_unknown["last_sender"], "UNKNOWN");
+    assert_eq!(zp_unknown["hr_replied"], false);
+
     let j51_item = normalize_job51_item(&json!({
         "company_name": "无忧公司C",
         "job_title": "Java工程师",
@@ -344,6 +377,69 @@ fn test_platform_sync_normalization_and_reconcile() {
     let rec2 = reconcile_platform_items(&db, "zhaopin", &[zp_item], "Profile 1");
     assert_eq!(rec2["newEvents"].as_array().unwrap().len(), 0);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_only_hr_sender_emits_new_reply_and_sender_is_preserved() {
+    let tmp = make_temp_dir("sender_events");
+    let db = Database::open_in_dir(&tmp).unwrap();
+
+    // SYSTEM / UNKNOWN / ME must not raise NEW_REPLY; only a real HR message may.
+    for sender in ["SYSTEM", "UNKNOWN", "ME"] {
+        let item = json!({
+            "platform": "zhaopin",
+            "external_id": format!("zhaopin:evt-{sender}"),
+            "company_name": format!("公司{sender}"),
+            "job_title": "测试工程师",
+            "last_msg": "已发送附件简历",
+            "unread_count": 0,
+            "last_sender": sender,
+            "mapped_status": "DELIVERED"
+        });
+        let rec = reconcile_platform_items(&db, "zhaopin", &[item], "Profile 1");
+        let evts = rec["newEvents"].as_array().unwrap();
+        assert!(
+            !evts.iter().any(|e| e["event_type"] == "NEW_REPLY"),
+            "sender {sender} must not emit NEW_REPLY"
+        );
+        // The stored message keeps the real sender instead of collapsing to HR.
+        let job = db
+            .pick_best_matched_job_for_chat(&format!("公司{sender}"), "测试工程师")
+            .expect("job should exist");
+        let msgs = job["chat_messages"].as_array().unwrap();
+        assert_eq!(msgs.last().unwrap()["sender"], sender, "sender must be preserved");
+    }
+
+    let hr_item = json!({
+        "platform": "zhaopin",
+        "external_id": "zhaopin:evt-HR",
+        "company_name": "公司HR",
+        "job_title": "测试工程师",
+        "last_msg": "方便发个附件简历吗？",
+        "unread_count": 0,
+        "last_sender": "HR",
+        "mapped_status": "REPLIED"
+    });
+    let rec = reconcile_platform_items(&db, "zhaopin", &[hr_item], "Profile 1");
+    let evts = rec["newEvents"].as_array().unwrap();
+    assert!(
+        evts.iter().any(|e| e["event_type"] == "NEW_REPLY"),
+        "a real HR message must emit NEW_REPLY"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_sync_status_breaker_classification() {
+    // Only real auth/verification failures may trip the daily breaker.
+    assert_eq!(crate::platform_sync::classify_sync_status("AUTH_EXPIRED"), "BREAKER");
+    assert_eq!(crate::platform_sync::classify_sync_status("VERIFICATION_REQUIRED"), "BREAKER");
+    // A page that is still loading or a busy browser must never trip it.
+    assert_eq!(crate::platform_sync::classify_sync_status("NOT_READY"), "SKIP");
+    assert_eq!(crate::platform_sync::classify_sync_status("OK"), "OK");
+    assert_eq!(crate::platform_sync::classify_sync_status("ERROR"), "ERROR");
+    assert_eq!(crate::platform_sync::classify_sync_status("whatever"), "ERROR");
 }
 
 #[test]

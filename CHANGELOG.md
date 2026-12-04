@@ -4,6 +4,18 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-04
+
+### Fixed
+- **163 邮箱同步不再误熔断**：只有命中登录页正向特征（登录表单或登录 URL）才判「登录态失效」并触发当日熔断；页面未就绪时返回新状态 `NOT_READY`，只跳过本轮、不熔断、下一轮照常同步。
+- **智联招聘发送方判定**：未读为 0 时进入会话读取最后一条真实消息（己方气泡带 `im-message__bubble--me`），自己发出的回复不再被标成 HR。
+- **系统模板与未知会话不再误报「新回复」**：仅 `last_sender == "HR"` 才产生 `NEW_REPLY` 事件；Rust 与 Node 双端均原样保留 `ME / HR / SYSTEM / UNKNOWN`，不再把非己方一律折算为 HR。
+- **对话气泡按真实发送方渲染**：己方显示「我」、对方显示「HR」、系统模板与未知显示「系统」，不再把系统消息画成 HR 气泡。
+- **Rust 引擎熔断补写 `BREAKER_TRIPPED` 事件**（dedup_key `breaker:{platform}:{date}:{status}`），与 Node 侧对齐。
+
+### Changed
+- 智联同步切换会话后校验会话标题，避免极端卡顿时串读上一会话；单轮深查上限 25 条，避免大账号逼近脚本超时。
+
 ## [1.0.2] - 2026-12-04
 
 ### Fixed

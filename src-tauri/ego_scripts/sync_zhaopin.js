@@ -62,13 +62,58 @@ try {
         last_msg: lastMsg.slice(0, 200),
         last_msg_at: timeStr || "最新",
         unread_count: unreadCount,
-        hr_replied: unreadCount > 0 || (!isSystem && Boolean(lastMsg)),
+        // unread > 0 is definitive: the other side wrote it. A zero-unread preview cannot tell
+        // who wrote it, so the sender stays unknown until read from the conversation below.
+        last_sender: unreadCount > 0 ? "HR" : (isSystem || !lastMsg ? "SYSTEM" : "UNKNOWN"),
+        hr_replied: unreadCount > 0,
         stage_text: "",
         job_url: location.href,
       });
     }
     return out;
   });
+
+  // The list preview cannot distinguish my own message from the recruiter's, so open each
+  // conversation with unread 0 and read the last real bubble: `im-message__bubble--me` marks mine.
+  // Cap the deep dive so a large inbox cannot run into the 75s script timeout.
+  const MAX_DEEP_DIVE = 25;
+  let deepDived = 0;
+  for (const item of imItems) {
+    if (item.last_sender !== "UNKNOWN") continue;
+    if (deepDived >= MAX_DEEP_DIVE) continue;
+    const ok = await page.evaluate((target) => {
+      const el = [...document.querySelectorAll(".im-session-item")].find((node) => {
+        const q = (sel) => (node.querySelector(sel)?.innerText || "").replace(/\s+/g, " ").trim();
+        return (q(".im-session-item__company-name") + "|" + q(".im-session-item__job") + "|" + q(".im-session-item__name")).toLowerCase() === target;
+      });
+      if (!el) return false;
+      el.click();
+      return true;
+    }, (item.company_name + "|" + item.job_title + "|" + item.recruiter_name).toLowerCase());
+    if (!ok) continue;
+    deepDived += 1;
+    await page.waitForTimeout(randDelay(700, 1100));
+    const detail = await page.evaluate((expectedName) => {
+      const timeline = document.querySelector(".im-main-panel__timeline-inner");
+      if (!timeline) return null;
+      // Guard against reading the previous conversation when the panel has not switched yet.
+      const headerName = (document.querySelector(".im-chat-header__name")?.innerText || "").replace(/\s+/g, " ").trim();
+      if (expectedName && headerName && headerName !== expectedName) return { mismatch: true };
+      const msgs = [...timeline.querySelectorAll(":scope > .im-message:not(.im-message--tip)")];
+      const last = msgs[msgs.length - 1];
+      if (!last) return null;
+      const bubble = last.querySelector(".im-message__bubble");
+      return {
+        isMine: Boolean(bubble && bubble.classList.contains("im-message__bubble--me")),
+        text: (last.querySelector(".im-message__bubble-inner")?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 200),
+      };
+    }, item.recruiter_name);
+    // Leave the sender UNKNOWN rather than risk attributing another conversation's message.
+    if (!detail || detail.mismatch) continue;
+    item.last_sender = detail.isMine ? "ME" : "HR";
+    item.hr_replied = !detail.isMine;
+    if (detail.text) item.last_msg = detail.text;
+  }
 
   await task.finish({ keep: [] });
   console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", items: imItems }));

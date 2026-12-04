@@ -155,7 +155,7 @@ export function reconcilePlatformItems(platform, items = [], { profileId = DEFAU
     const hasLastInThread = lastText && prevMsgs.some((m) => m.text === lastText);
     const nextSender = item.last_sender || (item.hr_replied ? "HR" : "ME");
     const nextMsgs = lastText && !hasLastInThread
-      ? [...prevMsgs, { sender: nextSender === "ME" ? "ME" : "HR", time: item.last_msg_at || "最新", text: lastText, ...(isImgMsg ? { kind: "image" } : {}) }]
+      ? [...prevMsgs, { sender: nextSender, time: item.last_msg_at || "最新", text: lastText, ...(isImgMsg ? { kind: "image" } : {}) }]
       : prevMsgs;
 
     const nextUnread = Number(item.unread_count || 0);
@@ -265,7 +265,7 @@ export function reconcilePlatformItems(platform, items = [], { profileId = DEFAU
       emit("EMAIL_SENT", `draft->delivered:${mj.external_id}`, `【${platformLabel(plat)}】${mj.company_name} 冷邮件已从草稿箱发出`);
     } else if (nextStatus === "INTERVIEW" && prevStatus !== "INTERVIEW") {
       emit("INTERVIEW_INVITE", `${nextPlatformStage}:${lastText.slice(0, 40)}`, `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 收到面试/笔试进展（${nextPlatformStage}）${lastText ? `：${lastText.slice(0, 60)}` : ""}`);
-    } else if (nextMsgs.length > prevMsgs.length && nextSender !== "ME") {
+    } else if (nextMsgs.length > prevMsgs.length && nextSender === "HR") {
       emit("NEW_REPLY", lastText.slice(0, 80), `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 收到新回复：${lastText.slice(0, 70)}`);
     } else if (isNewRecord && (item.hr_replied || nextUnread > 0)) {
       emit("NEW_REPLY", lastText.slice(0, 80) || `${nextPlatformStage}:${nextUnread}`, `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 有待处理回复/未读（${nextUnread}）${lastText ? `：${lastText.slice(0, 70)}` : ""}`);
@@ -355,6 +355,20 @@ export async function syncPlatforms({
         onLog(`↻ 【${platformLabel(plat)}】Ego 浏览器空间刚被关闭，1.5 秒后自动重试一次...`, "warn");
         await new Promise((r) => setTimeout(r, 1500));
         res = await runAdapter();
+      }
+
+      // A page that is merely not ready (still loading, or the browser was busy) is not an auth
+      // failure: skip this round without tripping the daily breaker.
+      if (res.status === "NOT_READY") {
+        const reason = res.message || `${platformLabel(plat)} 页面未就绪，本轮跳过`;
+        updatePlatformSyncState(plat, {
+          status: "NOT_READY",
+          last_sync_at: syncStart,
+          last_summary: { skipped: reason },
+        });
+        platformResults[plat] = { status: "NOT_READY", message: reason, new_events: 0 };
+        onLog(`⏭️ 【${platformLabel(plat)}】${reason}`, "warn");
+        continue;
       }
 
       if (res.status === "VERIFICATION_REQUIRED" || res.status === "AUTH_EXPIRED") {

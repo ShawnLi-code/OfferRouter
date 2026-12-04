@@ -1,6 +1,6 @@
 {
   "name": "offerrouter",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": false,
   "type": "module",
   "description": "OfferRouter · 通用 AI 求职选岗、企业风控评估与智能沟通桌面应用 (Tauri 2)",

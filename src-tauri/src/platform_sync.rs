@@ -28,6 +28,17 @@ pub fn platform_label(plat: &str) -> &'static str {
     "Boss直聘"
 }
 
+/// What a sync script's `status` means for the daily breaker.
+/// Only a real auth/verification failure may trip it; a page that is merely not ready is a skip.
+pub fn classify_sync_status(status: &str) -> &'static str {
+    match status {
+        "AUTH_EXPIRED" | "VERIFICATION_REQUIRED" => "BREAKER",
+        "NOT_READY" => "SKIP",
+        "OK" => "OK",
+        _ => "ERROR",
+    }
+}
+
 fn status_rank(st: &str) -> i32 {
     match st {
         "NEW" | "SKIPPED" => 0,
@@ -118,14 +129,15 @@ pub fn normalize_zhaopin_item(it: &Value) -> Value {
     let stage_text = it.get("stage_text").and_then(|v| v.as_str()).unwrap_or("").trim();
     let last_msg = it.get("last_msg").and_then(|v| v.as_str()).unwrap_or("").trim();
     let unread = it.get("unread_count").and_then(|v| v.as_i64()).unwrap_or(0);
-    let hr_replied = it.get("hr_replied").and_then(|v| v.as_bool()).unwrap_or(false);
+    // The script reports who wrote the last message; never assume HR when it is unknown.
+    let last_sender = it.get("last_sender").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
 
     let hay = format!("{stage_text} {last_msg}");
     let (mapped_status, plat_stage, boss_stage) = if Regex::new(r"面试邀约|邀请面试|安排面试|约面|视频面试|现场面试").unwrap().is_match(&hay) {
         ("INTERVIEW", if stage_text.is_empty() { "面试邀约" } else { stage_text }, "INTERVIEW")
     } else if Regex::new(r"不合适|已结束|停止招聘|暂不匹配|已招满").unwrap().is_match(&hay) {
         ("REJECTED", if stage_text.is_empty() { "不合适" } else { stage_text }, "NOT_INTERESTED")
-    } else if hr_replied || unread > 0 || Regex::new(r"HR回复|有意向|沟通中|发来消息").unwrap().is_match(&hay) {
+    } else if last_sender == "HR" || unread > 0 || Regex::new(r"HR回复|有意向|沟通中|发来消息").unwrap().is_match(&hay) {
         ("REPLIED", if stage_text.is_empty() { "HR已回复" } else { stage_text }, "CHATTING")
     } else if Regex::new(r"被查看|已查看").unwrap().is_match(&hay) {
         ("DELIVERED", if stage_text.is_empty() { "简历被查看" } else { stage_text }, "CHATTING")
@@ -150,10 +162,10 @@ pub fn normalize_zhaopin_item(it: &Value) -> Value {
         "boss_stage": boss_stage,
         "mapped_status": mapped_status,
         "unread_count": unread,
-        "hr_replied": hr_replied || mapped_status == "REPLIED" || mapped_status == "INTERVIEW",
+        "hr_replied": last_sender == "HR" || mapped_status == "REPLIED" || mapped_status == "INTERVIEW",
         "last_msg": last_msg,
         "last_msg_at": it.get("last_msg_at").and_then(|v| v.as_str()).unwrap_or("最新"),
-        "last_sender": if hr_replied { "HR" } else { "ME" },
+        "last_sender": last_sender,
         "external_meta": { "source": it.get("source").and_then(|v| v.as_str()).unwrap_or("im") }
     })
 }
@@ -481,7 +493,7 @@ pub fn reconcile_platform_items(
                 &format!("{next_plat_stage}:{}", last_msg.chars().take(40).collect::<String>()),
                 format!("【{}】{} · {} 收到面试/笔试进展（{}）", platform_label(&plat), mj_cname, mj_jtitle, next_plat_stage),
             );
-        } else if next_msgs.len() > prev_msgs.len() && last_sender != "ME" {
+        } else if next_msgs.len() > prev_msgs.len() && last_sender == "HR" {
             emit_evt(
                 "NEW_REPLY",
                 &last_msg.chars().take(80).collect::<String>(),
@@ -625,7 +637,21 @@ where
         match parsed {
             Ok(res) => {
                 let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");
-                if status == "VERIFICATION_REQUIRED" || status == "AUTH_EXPIRED" {
+                // A page that is merely not ready (still loading, or the browser was busy) is not
+                // an auth failure: skip this round without tripping the daily breaker.
+                if classify_sync_status(status) == "SKIP" {
+                    let msg = res
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("页面未就绪，本轮跳过");
+                    let _ = db.update_platform_sync_state(
+                        &plat,
+                        &json!({ "status": status, "last_sync_at": sync_start, "last_summary": { "skipped": msg } }),
+                    );
+                    platform_results.insert(plat.clone(), json!({ "status": status, "message": msg }));
+                    continue;
+                }
+                if classify_sync_status(status) == "BREAKER" {
                     let msg = res
                         .get("message")
                         .and_then(|v| v.as_str())
@@ -639,6 +665,25 @@ where
                             "last_sync_at": sync_start,
                         }),
                     );
+                    // Record the trip once per platform/day/status, matching the Node engine.
+                    let brk_evt = json!({
+                        "platform": plat,
+                        "job_id": Value::Null,
+                        "event_type": "BREAKER_TRIPPED",
+                        "dedup_key": format!("breaker:{plat}:{today}:{status}"),
+                        "company_name": platform_label(&plat),
+                        "job_title": if status == "AUTH_EXPIRED" { "登录态失效" } else { "安全验证触发" },
+                        "summary": format!("【{}】{}（已单平台熔断，不影响其他平台）", platform_label(&plat), msg),
+                        "payload": {
+                            "platform": plat,
+                            "status": status,
+                            "url": res.get("url").cloned().unwrap_or(json!("")),
+                            "taskSpaceId": res.get("taskSpaceId").cloned().unwrap_or(Value::Null),
+                        }
+                    });
+                    if db.insert_sync_event(&brk_evt).unwrap_or(false) {
+                        all_new_events.push(brk_evt);
+                    }
                     platform_results.insert(
                         plat.clone(),
                         json!({

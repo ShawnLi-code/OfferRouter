@@ -22,7 +22,7 @@ process.env.ROUTER_DB_PATH = tmpDbPath;
 
 const dbMod = await import("../src/db.mjs");
 const { selectTopBatchJobIds } = await import("../src/matcher.mjs");
-const { syncPlatforms } = await import("../src/platform-sync.mjs");
+const { syncPlatforms, reconcilePlatformItems } = await import("../src/platform-sync.mjs");
 const { classifyRecruitEmail } = await import("../src/adapters/email163-adapter.mjs");
 const { classifyZhaopinStage } = await import("../src/adapters/zhaopin-adapter.mjs");
 const { classifyJob51Stage } = await import("../src/adapters/job51-adapter.mjs");
@@ -289,6 +289,83 @@ test("5. 各平台分类器与 163 招聘邮件识别准确性", () => {
 
   const noise = classifyRecruitEmail({ sender: "promo@shop.com", subject: "双十二会员促销活动", snippet: "限时五折" }, tracked);
   assert.equal(noise, null);
+});
+
+test("5b. 页面未就绪（NOT_READY）只跳过本轮，绝不触发单平台熔断", async () => {
+  dbMod.clearPlatformBreaker("email163");
+  const r = await syncPlatforms({
+    platforms: ["email163"],
+    mode: "scheduled",
+    adaptersOverride: {
+      email163: {
+        platform: "email163",
+        label: "163邮箱 / ATS",
+        async syncReadOnly() {
+          return { status: "NOT_READY", message: "163 邮箱页面未就绪，本轮跳过，不熔断", items: [], nextCursor: {} };
+        },
+      },
+    },
+  });
+  assert.equal(r.platform_results.email163.status, "NOT_READY");
+  assert.equal(dbMod.isPlatformBreakerActive("email163"), null, "NOT_READY 不得熔断");
+  assert.equal(r.new_events.length, 0, "NOT_READY 不得产生 BREAKER_TRIPPED 事件");
+  // 下一轮仍可正常同步
+  const r2 = await syncPlatforms({
+    platforms: ["email163"],
+    mode: "scheduled",
+    adaptersOverride: {
+      email163: {
+        platform: "email163",
+        label: "163邮箱 / ATS",
+        async syncReadOnly() {
+          return { status: "OK", items: [], nextCursor: {} };
+        },
+      },
+    },
+  });
+  assert.equal(r2.platform_results.email163.status, "OK");
+});
+
+test("5c. 只有真实 HR 消息才产生 NEW_REPLY，且持久化保留真实 sender", () => {
+  // SYSTEM / UNKNOWN / ME 都不得报 NEW_REPLY，且写入 chat_messages 的 sender 不得被折算成 HR
+  for (const sender of ["SYSTEM", "UNKNOWN", "ME"]) {
+    const company = `发送方校验${sender}`;
+    const rec = reconcilePlatformItems("zhaopin", [
+      {
+        platform: "zhaopin",
+        external_id: `zhaopin:sender-${sender}`,
+        company_name: company,
+        job_title: "测试工程师",
+        last_msg: "已发送附件简历",
+        unread_count: 0,
+        last_sender: sender,
+        mapped_status: "DELIVERED",
+      },
+    ]);
+    assert.ok(
+      !rec.newEvents.some((e) => e.event_type === "NEW_REPLY"),
+      `sender=${sender} 不得产生 NEW_REPLY`
+    );
+    const job = dbMod.listJobs().find((j) => j.company_name === company);
+    assert.ok(job, `sender=${sender} 的岗位应已写入`);
+    const last = job.chat_messages[job.chat_messages.length - 1];
+    assert.equal(last.sender, sender, `sender=${sender} 必须原样保留，不得折算为 HR`);
+  }
+
+  const hrCompany = "发送方校验HR";
+  const hrRec = reconcilePlatformItems("zhaopin", [
+    {
+      platform: "zhaopin",
+      external_id: "zhaopin:sender-HR",
+      company_name: hrCompany,
+      job_title: "测试工程师",
+      last_msg: "方便发个附件简历吗？",
+      unread_count: 0,
+      last_sender: "HR",
+      mapped_status: "REPLIED",
+    },
+  ]);
+  assert.ok(hrRec.newEvents.some((e) => e.event_type === "NEW_REPLY"), "真实 HR 消息必须产生 NEW_REPLY");
 });
 
 test("6. 基线导入脚本（如提供本地 fixture）：dry-run + 首次导入 + 二次幂等 + 分平台漏斗统计", () => {

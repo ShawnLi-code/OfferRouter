@@ -2417,7 +2417,8 @@ function buildConversationLedger() {
     let lastText = "";
     if (msgs.length > 0) {
       const lastMsg = msgs[msgs.length - 1];
-      lastSender = lastMsg.sender === "HR" ? "HR" : "ME";
+      // Keep the real sender: only an explicit HR message counts as HR, not "not ME".
+      lastSender = lastMsg.sender === "HR" ? "HR" : (lastMsg.sender === "ME" ? "ME" : "SYSTEM");
       lastText = lastMsg.text;
     } else {
       lastSender = latest.action === "FOLLOWUP_REPLY" || latest.action === "AUTO_SEND" || isDraft ? "ME" : (hasHrMsg ? "HR" : "ME");
@@ -2878,6 +2879,9 @@ function renderFollowupModalBody() {
         const cleanBody = String(m.text || "").trim();
         const isImgPlaceholder = /^\[图片(?:消息|简历)?\]$/.test(cleanBody);
         const isImg = Boolean(m.imageUrl || m.kind === "image" || isImgPlaceholder);
+        // ME = 我, HR = 对方, anything else (SYSTEM / UNKNOWN) is shown as 系统/待确认, never as HR.
+        const senderLabel = m.sender === "ME" ? "我" : (m.sender === "HR" ? "HR" : "系统");
+        const bubbleCls = m.sender === "ME" ? "chat-bubble-me" : (m.sender === "HR" ? "chat-bubble-hr" : "chat-bubble-system");
         const resumeUrl = hasImgAsset ? (_resumeImgCache.dataUrl || (!isTauriRuntime() ? state.data.resume_image.url : "")) : "";
         const needsLocalImg = isImg && (m.imageUrl === "/api/resume-image" || (!m.imageUrl && m.sender === "ME"));
         const primaryImgSrc = needsLocalImg ? resumeUrl : (m.imageUrl || (m.sender === "ME" ? resumeUrl : ""));
@@ -2892,8 +2896,8 @@ function renderFollowupModalBody() {
             : "";
         const showText = cleanBody && !(isImg && isImgPlaceholder);
         return `
-          <div class="chat-bubble ${m.sender === "ME" ? "chat-bubble-me" : "chat-bubble-hr"}">
-            <div class="chat-bubble-meta">${m.sender === "ME" ? "我" : "HR"}${m.time ? ` · ${esc(m.time)}` : ""}</div>
+          <div class="chat-bubble ${bubbleCls}">
+            <div class="chat-bubble-meta">${senderLabel}${m.time ? ` · ${esc(m.time)}` : ""}</div>
             ${showText ? `<div>${esc(cleanBody)}</div>` : ""}${imgHtml}
           </div>
         `;

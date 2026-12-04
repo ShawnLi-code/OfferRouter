@@ -99,13 +99,23 @@ try {
     const body = (document.body?.innerText || "").slice(0, 900);
     const hasMainNav = /收件箱/.test(body) && (/草稿箱/.test(body) || /已发送/.test(body));
     const isVerify = /请完成安全验证|滑动验证|拖动滑块|安全校验/.test(body);
-    const isLogin = !hasMainNav && (/扫码登录|密码登录|账号登录|手机验证码登录|注册新账号/.test(body) || !/mail\\.163\\.com\\/js6\\/main\\.jsp/i.test(url));
-    return { isLogin, isVerify, url, hasMainNav };
+    // Only positive proof of a logged-out page counts. "URL is not main.jsp" alone also
+    // happens while the page is still loading, which used to trip a false breaker.
+    const loginForm = /扫码登录|密码登录|账号登录|手机验证码登录|注册新账号/.test(body);
+    const loginUrl = /passport\\.163\\.com|\\/login/i.test(url);
+    const isLogin = !hasMainNav && (loginForm || loginUrl);
+    const notReady = !hasMainNav && !isLogin && !isVerify;
+    return { isLogin, isVerify, notReady, url, hasMainNav };
   });
 
-  if (authCheck.isLogin || authCheck.isVerify) {
-    const status = authCheck.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED";
-    if (${Boolean(handOffOnVerify)}) {
+  if (authCheck.isVerify || authCheck.isLogin || authCheck.notReady) {
+    const status = authCheck.isVerify
+      ? "VERIFICATION_REQUIRED"
+      : authCheck.isLogin
+        ? "AUTH_EXPIRED"
+        : "NOT_READY";
+    const handOff = ${Boolean(handOffOnVerify)} && status !== "NOT_READY";
+    if (handOff) {
       handedOff = true;
       await task.handOff();
     } else {
@@ -113,12 +123,16 @@ try {
     }
     console.log("RESULT_JSON:" + JSON.stringify({
       status,
-      taskSpaceId: ${Boolean(handOffOnVerify)} ? task.spaceId : null,
+      taskSpaceId: handOff ? task.spaceId : null,
       url: authCheck.url,
       inbox: [],
       sentSubjects: [],
       draftSubjects: [],
-      message: authCheck.isVerify ? "163 邮箱触发安全验证，已单平台熔断" : "163 邮箱登录态失效，请重新登录 Ego Profile 1",
+      message: status === "VERIFICATION_REQUIRED"
+        ? "163 邮箱触发安全验证，已单平台熔断"
+        : status === "AUTH_EXPIRED"
+          ? "163 邮箱登录态失效，请重新登录 Ego Profile 1"
+          : "163 邮箱页面未就绪（未检测到登录页也未检测到邮箱主界面），本轮跳过，不熔断",
     }));
     process.exit(0);
   }
