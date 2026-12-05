@@ -4,6 +4,14 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.4] - 2026-12-05
+
+### Fixed
+- **两页 PDF 简历长图预览被拉伸压扁**（社区 Issue #1）：`.image-lightbox-body` 补上 `align-items: flex-start`，避免 flex 默认的 `stretch` 把长图压到容器高度而变形且无法滚动。保留 `max-width: 100%; height: auto`，窄图不会被放大变糊。实测 1428×4058 长图渲染为 807×2294、宽高比与原图一致、可滚动到底。
+
+### Added
+- **岗位详情新增「公司评价与背景」标签页**（社区 PR #2）：公司画像、按公司维度统计、四组分类筛选、8 条评价要点、10 条背调提示词库（一键复制自动代入上下文）与 6 个背调入口；默认仍停在第一栏，不影响存量用户。
+
 ## [1.0.3] - 2026-12-04
 
 ### Fixed

@@ -1424,6 +1424,9 @@ dialog:has(.modal-shell-lg) { max-width: min(860px, 94vw); }
   background: var(--bg-subtle);
   display: flex;
   justify-content: center;
+  /* Without this the flex default `stretch` squashes a tall image to the capped
+     container height, so `height: auto` never applies and there is nothing to scroll. */
+  align-items: flex-start;
 }
 .image-lightbox-body img {
   max-width: 100%;
