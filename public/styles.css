@@ -573,6 +573,8 @@ html, body {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+  /* Keep each label on one line; the narrow-window rules below shrink it to fit. */
+  white-space: nowrap;
 }
 .inspector-tabs [role="tab"]:hover { color: var(--text-main); }
 .inspector-tabs [role="tab"][aria-selected="true"] { color: var(--text-main); }
@@ -1856,6 +1858,13 @@ dialog:has(.modal-shell-lg) { max-width: min(860px, 94vw); }
   padding: 3px 8px;
   border-radius: 6px;
   backdrop-filter: blur(6px);
+}
+
+/* Three inspector tabs need 417.5px at the default 12.5px/12px; the pane is only ~343px at the
+   960px minimum window, so shrink them to 11px/6px (341px) instead of wrapping or overflowing. */
+@media (max-width: 1100px) {
+  .inspector-tabs { gap: 2px; }
+  .inspector-tabs [role="tab"] { font-size: 11px; padding: 8px 6px; }
 }
 
 @media (max-width: 960px) {

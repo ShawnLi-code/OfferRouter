@@ -1280,9 +1280,9 @@ function buildCompanyEvaluationPoints(job, intel, settings, scale, industry, str
 
   let overtimeStatus = "unknown";
   let overtimeText = "岗位记录未提及作息，面试时确认是否双休、是否有大小周。";
-  // Check the positive branch first: "不加班 / 无需加班" contains "加班" and would otherwise
-  // always fall into the warn branch below.
-  if (hit(/双休|弹性工作|不加班|无需加班|965|work.?life/i)) {
+  // Check the positive branch first: negated phrases like "不加班 / 禁止加班" contain "加班" and
+  // would otherwise always fall into the warn branch below.
+  if (hit(/双休|弹性工作|不加班|无需加班|禁止加班|杜绝加班|严禁加班|不提倡加班|拒绝加班|965|work.?life/i)) {
     overtimeStatus = "good";
     overtimeText = "JD 提及双休 / 弹性作息，但仍建议向在职员工核实真实下班时间。";
   } else if (hit(/大小周|单休|996|995|007|加班|轮班|排班|值班|倒班/)) {
@@ -2124,6 +2124,7 @@ async function renderInspector(fetchFresh = false) {
   document.getElementById("insp-preview-img-btn")?.addEventListener("click", () => {
     els.imagePreviewFull.src = resumeImg.url;
     els.imagePreviewModal.showModal();
+    els.imagePreviewModal.querySelector(".image-lightbox-body")?.scrollTo(0, 0);
   });
 
   document.getElementById("insp-goto-resume-upload")?.addEventListener("click", () => {
@@ -2523,6 +2524,7 @@ function renderResumes() {
     if (!src) return;
     els.imagePreviewFull.src = src;
     els.imagePreviewModal.showModal();
+    els.imagePreviewModal.querySelector(".image-lightbox-body")?.scrollTo(0, 0);
   });
 
   const fileInp = document.getElementById("resume-asset-file-input");
@@ -3626,6 +3628,7 @@ function renderFollowupModalBody() {
         if (!els.imagePreviewModal || !els.imagePreviewFull) return;
         els.imagePreviewFull.src = img.currentSrc || img.src;
         els.imagePreviewModal.showModal();
+        els.imagePreviewModal.querySelector(".image-lightbox-body")?.scrollTo(0, 0);
       });
     });
     els.followupChatThread.scrollTop = els.followupChatThread.scrollHeight;
@@ -3794,6 +3797,7 @@ els.followupPreviewImgBtn?.addEventListener("click", async () => {
   if (!src) return;
   els.imagePreviewFull.src = src;
   els.imagePreviewModal.showModal();
+  els.imagePreviewModal.querySelector(".image-lightbox-body")?.scrollTo(0, 0);
 });
 
 els.followupSendBtn?.addEventListener("click", async () => {
