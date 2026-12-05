@@ -1183,7 +1183,7 @@ function classifyCompanyIndustry(industryText) {
   if (!raw) return { bucket: "未知", label: "未知", detail: "岗位记录未提供行业，建议查工商经营范围" };
   const low = raw.toLowerCase();
   if (COMPANY_INDUSTRY_CORE.some((k) => low.includes(k))) {
-    return { bucket: "同行业", label: `${raw} · 同行业`, detail: "与软件 / AI 测试方向同赛道，行业经验可复用" };
+    return { bucket: "同行业", label: `${raw} · 同行业`, detail: "与你的目标方向同赛道，行业经验可复用" };
   }
   if (COMPANY_INDUSTRY_RELATED.some((k) => low.includes(k))) {
     return { bucket: "相关行业", label: `${raw} · 相关行业`, detail: "相邻行业，业务逻辑可迁移，需确认岗位实际内容" };
@@ -1231,20 +1231,26 @@ function classifyCompanyReputation(job, intel) {
   const riskScore = Number(job.risk_score || 0);
   const rep = intel?.reputation || {};
   const negatives = Array.isArray(rep.negative_tags) ? rep.negative_tags.filter(Boolean) : [];
-  if (negatives.length || intel?.hit_background_check || riskScore >= 70) {
+  const hasIntel = Boolean(intel && Object.keys(intel).length);
+  // Thresholds mirror the app's own risk zones (RED >= 60, YELLOW >= 30) so this tab never
+  // contradicts the risk badge on the job. hit_background_check is informational only
+  // ("仅提示不扣分" in scoring) and must not count as a risk signal here.
+  if (negatives.length || riskScore >= 60) {
     return {
       bucket: "注意",
       label: `风险分 ${riskScore} · 注意`,
-      detail: negatives.length ? `舆情预警：${negatives.join("、")}` : "命中背调 / 风险信号，入职前需重点核实",
+      detail: negatives.length ? `舆情预警：${negatives.join("、")}` : "风险分已进入红区，入职前需重点核实",
     };
   }
-  if (riskScore >= 40) {
+  if (riskScore >= 30) {
     return { bucket: "一般", label: `风险分 ${riskScore} · 一般`, detail: "存在少量风险信号，建议面试时确认加班与社保" };
   }
-  if (riskScore > 0) {
-    return { bucket: "良好", label: `风险分 ${riskScore} · 良好`, detail: "暂未发现明显负面信号，仍建议查员工口碑" };
+  // risk_score is NOT NULL with a baseline of 10, so a bare 10 with no intel means "not looked
+  // at yet"; a real 0 is an evaluated low-risk company and must not read as unknown.
+  if (riskScore > 0 && riskScore <= 10 && !hasIntel && !negatives.length) {
+    return { bucket: "未知", label: "未知", detail: "尚无风险数据，建议点「联网深查」或下方入口核实" };
   }
-  return { bucket: "未知", label: "未知", detail: "尚无风险数据，建议点「联网深查」或下方入口核实" };
+  return { bucket: "良好", label: `风险分 ${riskScore} · 良好`, detail: "暂未发现明显负面信号，仍建议查员工口碑" };
 }
 
 function describeCompanyNature(job) {
@@ -1274,12 +1280,14 @@ function buildCompanyEvaluationPoints(job, intel, settings, scale, industry, str
 
   let overtimeStatus = "unknown";
   let overtimeText = "岗位记录未提及作息，面试时确认是否双休、是否有大小周。";
-  if (hit(/大小周|单休|996|995|007|加班|轮班|排班|值班|倒班/)) {
-    overtimeStatus = "warn";
-    overtimeText = "JD / 公司简介出现「加班、大小周、单休、轮班」等字样，面试务必确认实际作息与调休。";
-  } else if (hit(/双休|弹性工作|不加班|965|work.?life/i)) {
+  // Check the positive branch first: "不加班 / 无需加班" contains "加班" and would otherwise
+  // always fall into the warn branch below.
+  if (hit(/双休|弹性工作|不加班|无需加班|965|work.?life/i)) {
     overtimeStatus = "good";
     overtimeText = "JD 提及双休 / 弹性作息，但仍建议向在职员工核实真实下班时间。";
+  } else if (hit(/大小周|单休|996|995|007|加班|轮班|排班|值班|倒班/)) {
+    overtimeStatus = "warn";
+    overtimeText = "JD / 公司简介出现「加班、大小周、单休、轮班」等字样，面试务必确认实际作息与调休。";
   }
 
   let salaryStatus = "unknown";
@@ -1469,7 +1477,7 @@ function buildCompanyTabPayload(job, settings, intel, allJobs) {
     {
       label: "招聘人",
       value: `${job.recruiter_title || "HR"}${job.recruiter_name ? ` · ${job.recruiter_name}` : ""}`,
-      note: `${job.recruiter_active || "活跃度未知"} · 可直接在 Boss 上沟通，留意是否为猎头或外包`,
+      note: `${job.recruiter_active || "活跃度未知"} · 可直接在${platformShortLabel(job.platform)}上沟通，留意是否为猎头或外包`,
     },
     {
       label: "经营口碑",
@@ -1665,7 +1673,7 @@ function renderCompanyTabHtml(payload) {
       <div class="company-links">
         ${payload.links
           .map(
-            (l) => `<a class="company-link-tile" href="${esc(l.url)}" target="_blank" rel="noreferrer">
+            (l) => `<a class="company-link-tile" href="${esc(l.url)}" data-open-https="${esc(l.url)}" rel="noopener noreferrer">
               <span class="company-link-name">${esc(l.name)}<span class="company-link-arrow">↗</span></span>
               <span class="company-link-desc">${esc(l.desc)}</span>
             </a>`
@@ -1713,6 +1721,14 @@ function wireCompanyTab(payload) {
     if (promptsCount) promptsCount.textContent = String(prompts.length);
     bindCopyButtons();
   };
+
+  // Tauri WebView does not open `target="_blank"` itself, so route these through the backend.
+  pane.querySelectorAll(".company-link-tile[data-open-https]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      openExternalHttpsUrl(link.dataset.openHttps);
+    });
+  });
 
   pane.querySelectorAll(".company-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
