@@ -4,6 +4,16 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-07
+
+### Added
+- **精准搜索与实时命中计数**：搜索框默认聚焦「标题/公司」并一键切换「含JD全文」，对短英文词（如 `AI / Go / QA / UI`）启用词边界匹配彻底消除 `email/detail/main` 误命中；列表标题/公司名高亮命中关键词；顶部各分类标签计数与结果微条实时联动（`命中 X / Y 岗`），搜索/筛选后右侧详情自动同步至首条命中岗位。
+- **一键快捷切片胶囊**：分类栏右侧新增「今日新抓」「高分 ≥85」「理想薪资」三个轻量切口与一键重置，秒从上千条岗位聚焦当下最值得看的精选池。
+- **经典分页器（每页 50 条）与单手键盘速刷**：替代无底洞下滑，底部固定展示页码进度、上下翻页与页码直跳；支持 `↑/↓`（或 `J/K`）逐条速览、`←/→`（或 `[/]`）翻页、`S` 收藏、`X` 即时乐观移入杂岗、`/` 聚焦搜索。
+
+### Changed
+- **纯净「待看」分类**：`待看` 仅展示真正未沟通的新岗，已打招呼 / HR 已回复岗位收敛在 `已沟通` 标签，不再混杂干扰。
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed

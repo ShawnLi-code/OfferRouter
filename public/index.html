@@ -113,7 +113,10 @@
               <span id="patrol-summary-pill" class="patrol-summary-pill">待配置</span>
               <span class="caret" aria-hidden="true">▾</span>
             </button>
-            <input type="search" id="job-search-input" placeholder="搜岗位 / 公司 / 关键词" aria-label="搜索岗位" class="input-compact toolbar-search">
+            <div class="toolbar-search-wrap">
+              <input type="search" id="job-search-input" placeholder="搜岗位 / 公司（按 / 快捷聚焦）" aria-label="搜索岗位" class="input-compact toolbar-search">
+              <button type="button" id="btn-search-scope" class="search-scope-btn" title="当前仅匹配岗位标题与公司名，点击切换含 JD 全文搜索">标题/公司</button>
+            </div>
           </div>
           <div class="toolbar-actions">
             <span id="live-log-latest" class="live-log-inline" aria-live="polite">就绪 · 选定岗位即可查看匹配、打招呼与企业背调</span>
@@ -220,6 +223,13 @@
             <button type="button" class="seg-btn" data-filter="CONTACTED">已沟通 <span id="cnt-contacted">0</span></button>
             <button type="button" class="seg-btn" data-filter="FILTERED">已过滤 <span id="cnt-filtered">0</span></button>
           </div>
+          <div class="subbar-tools" aria-label="快捷切片与结果统计">
+            <button type="button" class="slice-pill" data-quick-slice="today" aria-pressed="false">今日新抓</button>
+            <button type="button" class="slice-pill" data-quick-slice="high" aria-pressed="false">高分 ≥85</button>
+            <button type="button" class="slice-pill" data-quick-slice="salary" aria-pressed="false">理想薪资</button>
+            <span class="list-result-count" id="list-result-count">共 0 岗</span>
+            <button type="button" id="btn-reset-list-filters" class="reset-filter-link" hidden>重置</button>
+          </div>
         </div>
 
         <div id="batch-deliver-bar" class="batch-bar" hidden>
@@ -263,9 +273,12 @@
         </div>
 
         <div class="split-workspace">
-          <!-- Left List -->
-          <div class="job-list-pane" id="job-list-pane" role="listbox" aria-label="岗位列表">
-            <div class="empty-state">暂无岗位，点击左上角「巡检新岗」开始采集。</div>
+          <!-- Left List Column (Paginated 50/page + Keyboard Triage) -->
+          <div class="job-list-col">
+            <div class="job-list-pane" id="job-list-pane" role="listbox" aria-label="岗位列表">
+              <div class="empty-state">暂无岗位，点击左上角「巡检新岗」开始采集。</div>
+            </div>
+            <div id="job-pagination" class="job-pagination" hidden></div>
           </div>
 
           <!-- Right Inspector -->
