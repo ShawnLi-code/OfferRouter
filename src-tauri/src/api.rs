@@ -33,12 +33,13 @@ use crate::profiles::{
 use crate::reply_advisor::generate_contextual_replies;
 use crate::scoring::{evaluate_job_risk, should_trigger_web_search};
 use crate::updater::{
-    check_github_update, download_and_prepare_update, get_current_version, launch_update_installer,
-    DEFAULT_GITHUB_REPO,
+    check_github_update, download_and_prepare_update_with_sha256, get_current_version,
+    launch_update_installer, DEFAULT_GITHUB_REPO,
 };
 
 pub trait EventSink: Send + Sync {
     fn emit(&self, event_name: &str, payload: Value);
+    fn request_exit(&self) {}
 }
 
 pub struct NoopEventSink;
@@ -920,8 +921,13 @@ pub async fn dispatch(
     if m == "POST" && pathname == "/api/update/apply" {
         let direct_url = body.get("download_url").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
         let direct_name = body.get("file_name").and_then(|v| v.as_str()).unwrap_or("OfferRouter-update").trim().to_string();
-        let (dl_url, fname) = if !direct_url.is_empty() {
-            (direct_url, direct_name)
+        let direct_sha = body.get("sha256").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+        let (dl_url, fname, expected_sha) = if !direct_url.is_empty() {
+            (
+                direct_url,
+                direct_name,
+                if direct_sha.is_empty() { None } else { Some(direct_sha) },
+            )
         } else {
             let settings = state.db.get_settings();
             let repo = settings
@@ -936,26 +942,44 @@ pub async fn dispatch(
             let Some(asset) = info.get("asset").filter(|v| v.is_object()) else {
                 return ApiResponse::err(404, "未找到适配当前操作系统的安装包");
             };
+            let sha = asset
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
             (
                 asset.get("download_url").or_else(|| asset.get("browser_download_url")).and_then(|v| v.as_str()).unwrap_or("").to_string(),
                 asset.get("name").and_then(|v| v.as_str()).unwrap_or("OfferRouter-update").to_string(),
+                sha,
             )
         };
         if dl_url.is_empty() {
             return ApiResponse::err(400, "安装包下载地址为空");
         }
         let state_ev = state.clone();
-        match download_and_prepare_update(&dl_url, &fname, &state.db.data_dir, |dl, total| {
-            let pct = if total > 0 { ((dl as f64 / total as f64) * 100.0).round() as u64 } else { 0 };
-            state_ev.emit_event(
-                "update-progress",
-                json!({ "downloaded": dl, "total": total, "percent": pct }),
-            );
-        })
+        match download_and_prepare_update_with_sha256(
+            &dl_url,
+            &fname,
+            &state.db.data_dir,
+            expected_sha.as_deref(),
+            |dl, total| {
+                let pct = if total > 0 { ((dl as f64 / total as f64) * 100.0).round() as u64 } else { 0 };
+                state_ev.emit_event(
+                    "update-progress",
+                    json!({ "downloaded": dl, "total": total, "percent": pct }),
+                );
+            },
+        )
         .await
         {
             Ok(path) => match launch_update_installer(&path) {
-                Ok(res) => return ApiResponse::ok(res),
+                Ok(res) => {
+                    if res.get("should_exit").and_then(|v| v.as_bool()) == Some(true) {
+                        state.event_sink.request_exit();
+                    }
+                    return ApiResponse::ok(res);
+                }
                 Err(e) => return ApiResponse::err(500, e),
             },
             Err(e) => return ApiResponse::err(500, e),

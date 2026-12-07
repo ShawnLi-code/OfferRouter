@@ -4061,7 +4061,11 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
   try {
     const info = await api("/api/update/check");
     state.latestUpdate = info;
-    els.updateReleaseLink.href = info.release_url || "https://github.com/ShawnLi-code/OfferRouter/releases";
+    const safeReleaseUrl =
+      typeof info.release_url === "string" && info.release_url.startsWith("https://")
+        ? info.release_url
+        : "https://github.com/ShawnLi-code/OfferRouter/releases";
+    els.updateReleaseLink.href = safeReleaseUrl;
     if (info.has_update) {
       els.updateBannerTitle.textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`;
       els.updateBannerDesc.textContent = info.asset ? `可一键下载安装 (${info.asset.name})` : "点击查看更新说明";
@@ -4073,7 +4077,19 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         els.updateNotesBox.textContent = info.release_notes;
         els.updateNotesBox.hidden = false;
       }
-      els.btnApplyUpdate.hidden = !(info.has_update && info.asset?.download_url);
+      const canApply = Boolean(info.has_update && info.asset?.download_url);
+      els.btnApplyUpdate.hidden = !canApply;
+      if (canApply) {
+        const mode = info.install_mode || "";
+        els.btnApplyUpdate.textContent =
+          mode === "portable"
+            ? "立即下载并原地替换重启"
+            : mode === "installer"
+              ? "立即下载并启动安装升级"
+              : mode === "dmg"
+                ? "下载并打开新版 DMG"
+                : "下载新版更新包";
+      }
       if (!els.updateModal.open && !silent) els.updateModal.showModal();
     }
   } catch (err) {
@@ -4084,6 +4100,13 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
 els.btnCheckUpdate.addEventListener("click", () => checkUpdates({ openModal: true }));
 els.btnOpenUpdateModal.addEventListener("click", () => checkUpdates({ openModal: true }));
 els.btnDismissUpdateBanner.addEventListener("click", () => { els.updateBanner.hidden = true; });
+els.updateReleaseLink?.addEventListener("click", (e) => {
+  const href = els.updateReleaseLink.getAttribute("href") || "";
+  if (href.startsWith("https://")) {
+    e.preventDefault();
+    openExternalHttpsUrl(href);
+  }
+});
 
 els.btnApplyUpdate.addEventListener("click", async () => {
   const info = state.latestUpdate;
@@ -4092,13 +4115,26 @@ els.btnApplyUpdate.addEventListener("click", async () => {
   els.updateProgressWrap.hidden = false;
   els.updateProgress.value = 0;
   els.updateProgressLabel.textContent = `正在下载 ${info.asset.name}...`;
-  els.updateStatusText.textContent = "正在下载安装包，完成后自动安装并重启...";
+  els.updateStatusText.textContent =
+    info.install_mode === "portable"
+      ? "正在下载新版便携程序，完成后自动退出、原地替换并重启（数据目录不受影响）..."
+      : "正在下载更新包，完成后将自动启动安装...";
   try {
     const res = await api("/api/update/apply", {
       method: "POST",
-      body: JSON.stringify({ download_url: info.asset.download_url, file_name: info.asset.name }),
+      body: JSON.stringify({
+        download_url: info.asset.download_url,
+        file_name: info.asset.name,
+        sha256: info.asset.sha256 || "",
+      }),
     });
-    els.updateStatusText.textContent = `更新包已就绪（${res.mode}），即将重启...`;
+    els.updateProgress.value = 100;
+    els.updateProgressLabel.textContent = "下载完成 100%";
+    els.updateStatusText.textContent =
+      res.message || (res.should_exit ? "更新包已就绪，正在退出并启动新版..." : "更新包已下载并打开。");
+    if (!res.should_exit) {
+      els.btnApplyUpdate.disabled = false;
+    }
   } catch (err) {
     els.updateStatusText.textContent = `更新失败：${err.message}`;
     els.btnApplyUpdate.disabled = false;
@@ -4380,7 +4416,11 @@ function handleServerEvent(kind, p) {
     showVerifyBanner(p);
   } else if (kind === "update-progress" && p) {
     els.updateProgress.value = p.percent || 0;
-    els.updateProgressLabel.textContent = `已下载 ${p.percent || 0}%`;
+    const dlMb = p.downloaded ? (p.downloaded / 1048576).toFixed(1) : "";
+    const totalMb = p.total ? (p.total / 1048576).toFixed(1) : "";
+    els.updateProgressLabel.textContent = totalMb
+      ? `已下载 ${p.percent || 0}%（${dlMb} / ${totalMb} MB）`
+      : `已下载 ${p.percent || 0}%`;
   }
 }
 

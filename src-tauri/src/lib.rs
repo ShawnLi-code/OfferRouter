@@ -39,6 +39,14 @@ impl EventSink for TauriEventSink {
             }),
         );
     }
+
+    fn request_exit(&self) {
+        let handle = self.0.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            handle.exit(0);
+        });
+    }
 }
 
 #[tauri::command]

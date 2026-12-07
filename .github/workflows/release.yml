@@ -141,3 +141,52 @@ jobs:
             chmod +x OfferRouter-linux-x64
             gh release upload "$TAG" OfferRouter-linux-x64 --clobber
           fi
+
+  publish-manifest:
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate and upload latest.json release manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if [[ ! "$TAG" == v* ]]; then
+            VER=$(node -p "require('./package.json').version")
+            TAG="v${VER}"
+          fi
+          gh release view "$TAG" --json tagName,name,publishedAt,url,body,assets > raw_release.json
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const raw = JSON.parse(fs.readFileSync("raw_release.json", "utf8"));
+          const tag = raw.tagName;
+          const version = String(tag || "").replace(/^v/i, "");
+          const assets = (raw.assets || [])
+            .filter((a) => a && a.name && a.name !== "latest.json")
+            .map((a) => {
+              const digest = String(a.digest || "");
+              const sha256 = digest.startsWith("sha256:") ? digest.slice(7) : "";
+              return {
+                name: a.name,
+                size: Number(a.size || 0),
+                url: a.url,
+                browser_download_url: a.url,
+                ...(sha256 ? { sha256 } : {}),
+              };
+            });
+          const manifest = {
+            repo: process.env.GITHUB_REPOSITORY || "ShawnLi-code/OfferRouter",
+            tag,
+            version,
+            name: raw.name || `OfferRouter ${tag}`,
+            published_at: raw.publishedAt || "",
+            html_url: raw.url || "",
+            body: String(raw.body || "").slice(0, 4000),
+            assets,
+          };
+          fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
+          EOF
+          gh release upload "$TAG" latest.json --clobber

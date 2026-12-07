@@ -279,13 +279,149 @@ fn test_updater_semver_and_assets() {
     assert_eq!(compare_semver("0.9.5", "1.0.0"), -1);
 
     let assets = vec![
-        json!({ "name": "OfferRouter_1.0.0_x64-setup.exe", "browser_download_url": "https://example.com/win.exe" }),
-        json!({ "name": "OfferRouter_1.0.0_aarch64.dmg", "browser_download_url": "https://example.com/mac.dmg" }),
-        json!({ "name": "OfferRouter_1.0.0_amd64.AppImage", "browser_download_url": "https://example.com/linux.AppImage" }),
+        json!({ "name": "OfferRouter_1.0.0_x64-setup.exe", "browser_download_url": "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.0/OfferRouter_1.0.0_x64-setup.exe" }),
+        json!({ "name": "OfferRouter-portable-x64.exe", "browser_download_url": "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.0/OfferRouter-portable-x64.exe" }),
+        json!({ "name": "OfferRouter_1.0.0_aarch64.dmg", "browser_download_url": "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.0/OfferRouter_1.0.0_aarch64.dmg" }),
+        json!({ "name": "OfferRouter_1.0.0_x64.dmg", "browser_download_url": "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.0/OfferRouter_1.0.0_x64.dmg" }),
+        json!({ "name": "OfferRouter_1.0.0_amd64.AppImage", "browser_download_url": "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.0/OfferRouter_1.0.0_amd64.AppImage" }),
     ];
-    assert!(select_release_asset_for_platform(&assets, "windows").unwrap()["name"].as_str().unwrap().ends_with(".exe"));
-    assert!(select_release_asset_for_platform(&assets, "macos").unwrap()["name"].as_str().unwrap().ends_with(".dmg"));
+    assert!(select_release_asset_for_platform(&assets, "windows").unwrap()["name"].as_str().unwrap().ends_with("-setup.exe"));
+    assert_eq!(
+        crate::updater::select_release_asset_for_platform_and_arch(&assets, "windows", "x86_64", true).unwrap()["name"],
+        "OfferRouter-portable-x64.exe"
+    );
+    assert_eq!(
+        crate::updater::select_release_asset_for_platform_and_arch(&assets, "macos", "aarch64", false).unwrap()["name"],
+        "OfferRouter_1.0.0_aarch64.dmg"
+    );
+    assert_eq!(
+        crate::updater::select_release_asset_for_platform_and_arch(&assets, "macos", "x86_64", false).unwrap()["name"],
+        "OfferRouter_1.0.0_x64.dmg"
+    );
     assert!(select_release_asset_for_platform(&assets, "linux").unwrap()["name"].as_str().unwrap().ends_with(".AppImage"));
+
+    // Install mode detection (portable vs NSIS installer)
+    let tmp = make_temp_dir("install_mode");
+    let portable_exe = tmp.join("OfferRouter.exe");
+    assert_eq!(crate::updater::detect_install_mode_for_exe(&portable_exe, "windows"), "portable");
+    fs::write(tmp.join("uninstall.exe"), b"fake").unwrap();
+    assert_eq!(crate::updater::detect_install_mode_for_exe(&portable_exe, "windows"), "installer");
+    assert_eq!(
+        crate::updater::detect_install_mode_for_exe(std::path::Path::new(r"C:\Program Files\OfferRouter\OfferRouter.exe"), "windows"),
+        "installer"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Redirect tag parser & manifest parser (rate-limit-proof paths)
+    assert_eq!(
+        crate::updater::parse_redirect_location_tag("https://github.com/ShawnLi-code/OfferRouter/releases/tag/v1.0.4").as_deref(),
+        Some("v1.0.4")
+    );
+    assert!(crate::updater::parse_redirect_location_tag("https://github.com/ShawnLi-code/OfferRouter/releases").is_none());
+
+    let manifest = json!({
+        "tag": "v9.9.9",
+        "html_url": "https://github.com/ShawnLi-code/OfferRouter/releases/tag/v9.9.9",
+        "body": "Test release notes",
+        "assets": assets
+    });
+    let parsed = crate::updater::parse_manifest_release_payload(
+        &manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.0.5",
+        "site-manifest",
+        "portable",
+    )
+    .unwrap();
+    assert_eq!(parsed["has_update"], true);
+    assert_eq!(parsed["latest_version"], "9.9.9");
+    assert_eq!(parsed["source"], "site-manifest");
+    assert_eq!(parsed["install_mode"], "portable");
+
+    // Download host whitelist & portable self-replace script sanity
+    assert!(crate::updater::validate_update_download_url(
+        "https://github.com/ShawnLi-code/OfferRouter/releases/download/v1.0.4/OfferRouter-portable-x64.exe"
+    ).is_ok());
+    assert!(crate::updater::validate_update_download_url(
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123"
+    ).is_ok());
+    assert!(crate::updater::validate_update_download_url("http://github.com/a/b").is_err());
+    assert!(crate::updater::validate_update_download_url("https://evil.example.com/a.exe").is_err());
+
+    let ps1 = crate::updater::build_portable_replace_ps1();
+    assert!(ps1.contains("$ParentPid"));
+    assert!(ps1.contains("-LiteralPath"));
+    assert!(ps1.contains("Start-Process"));
+    assert!(ps1.contains("$staged"));
+    assert!(ps1.contains("$backupCreated"));
+    assert!(ps1.contains("Copy-Item -LiteralPath $backup -Destination $TargetExe -Force"));
+    assert!(
+        !ps1.contains("Copy-Item -LiteralPath $TargetExe -Destination $backup -Force -ErrorAction SilentlyContinue"),
+        "backup must NOT ignore errors silently"
+    );
+
+    // FIPS 180-4 SHA-256 test vectors (P3-4)
+    assert_eq!(
+        crate::updater::sha256_hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        crate::updater::sha256_hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn test_portable_replace_ps1_source_locked_no_brick() {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = make_temp_dir("ps1_srclock_nobrick");
+    let target = tmp.join("OfferRouter.exe");
+    let source = tmp.join("OfferRouter-new.exe");
+    let bak = tmp.join("OfferRouter.exe.bak");
+    let ps1 = tmp.join("apply.ps1");
+
+    fs::write(&target, b"MZ_OLD_VERSION_CONTENT").unwrap();
+    fs::write(&source, b"MZ_NEW_VERSION_CONTENT").unwrap();
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(crate::updater::build_portable_replace_ps1().as_bytes());
+    fs::write(&ps1, &bytes).unwrap();
+
+    // Hold an exclusive lock (share_mode = 0) on $SourceExe to simulate AV scanner lock
+    let _source_lock = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&source)
+        .unwrap();
+
+    let status = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            &ps1.to_string_lossy(),
+            "-ParentPid",
+            "999999",
+            "-SourceExe",
+            &source.to_string_lossy(),
+            "-TargetExe",
+            &target.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+
+    assert!(!status.success(), "script should exit non-zero when source is locked");
+    assert!(target.exists(), "target exe MUST remain intact (no brick!)");
+    assert_eq!(fs::read(&target).unwrap(), b"MZ_OLD_VERSION_CONTENT");
+    assert!(bak.exists(), ".bak should have been written");
+    assert_eq!(fs::read(&bak).unwrap(), b"MZ_OLD_VERSION_CONTENT");
+    assert!(!tmp.join("OfferRouter.exe.new").exists(), "staged .new file must be cleaned up");
+
+    drop(_source_lock);
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]

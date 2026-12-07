@@ -4,6 +4,18 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.5] - 2026-12-07
+
+### Fixed
+- **彻底解决软件内检查更新 `GitHub API HTTP 403` 匿名限流报错**：`check_github_update` 升级为三层免限流探测链路——优先读取 Release 附件 `latest.json` 与官网同源 `release.json`，降级解析 `github.com/.../releases/latest` 的 `302 Location` 重定向，最后才回退 GitHub REST API 并提供清晰中文提示。
+- **修复软件内一键热更新无法落地重启的问题**：
+  - Windows 自动区分单文件便携版与 NSIS 安装版：便携版自动拉取 `OfferRouter-portable-x64.exe`，通过 **HTTPS 域名白名单（含 302 跳转后最终域名复核）+ PE `MZ` 头 + 纯 Rust 流式 SHA-256 强校验**，再由无窗口 PowerShell 脚本执行**强制备份校验 → 先暂存 `.new`（重试防杀软占用）→ 原位替换并自动重启**；任意失败路径自动从 `.bak` 回滚并写 `update-error.log`，零影响本地 `data/` 且绝不变砖。安装版拉起安装向导后自动退出当前进程释放文件锁。
+  - 修复 macOS 更新包选择未区分 `aarch64`（Apple Silicon）与 `x64`（Intel）芯片的问题。
+  - 更新弹窗内「前往 GitHub」链接统一校验 `https://`、补全 `rel="noopener noreferrer"` 并通过 `/api/system/open-url` 唤起系统浏览器，同时展示实时下载 MB 体积与进度。
+
+### Changed
+- CI 发布流水线新增 `publish-manifest` 步骤，每次发布 Release 自动生成并上传 `latest.json` 清单。
+
 ## [1.0.4] - 2026-12-05
 
 ### Fixed

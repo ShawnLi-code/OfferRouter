@@ -58,14 +58,73 @@ export function selectReleaseAssetForPlatform(assets = [], platform = process.pl
   return assets[0];
 }
 
+const OFFICIAL_SITE_MANIFEST_URL = "https://shawnli-code.github.io/offerrouter-site/release.json";
+
+function buildCheckedResponse(cleanRepo, currentVersion, rel, source) {
+  const latestVersion = String(rel.tag || rel.tag_name || rel.name || currentVersion).replace(/^v/i, "");
+  const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const preferredAsset = selectReleaseAssetForPlatform(assets, process.platform, process.arch);
+
+  return {
+    ok: true,
+    repo: cleanRepo,
+    source,
+    platform: process.platform,
+    arch: process.arch,
+    can_auto_install: ["win32", "darwin", "linux"].includes(process.platform),
+    current_version: currentVersion,
+    latest_version: latestVersion,
+    has_update: hasUpdate,
+    no_release_yet: false,
+    release_name: rel.name || `v${latestVersion}`,
+    release_notes: String(rel.body || "").slice(0, 1500),
+    published_at: rel.published_at || "",
+    release_url: rel.html_url || `https://github.com/${cleanRepo}/releases`,
+    asset: preferredAsset
+      ? {
+          name: preferredAsset.name,
+          size: preferredAsset.size || 0,
+          download_url: preferredAsset.browser_download_url || preferredAsset.url || preferredAsset.download_url,
+        }
+      : null,
+    message: hasUpdate
+      ? `发现新版本 v${latestVersion}（当前 v${currentVersion}）`
+      : `当前已是最新版本 v${currentVersion}`,
+  };
+}
+
 export async function checkGithubUpdate(repo = "ShawnLi-code/OfferRouter") {
   const currentVersion = getCurrentVersion();
   const cleanRepo = String(repo || "ShawnLi-code/OfferRouter").trim();
-  const apiUrl = `https://api.github.com/repos/${cleanRepo}/releases/latest`;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), 12000);
 
   try {
+    // 1. Zero-rate-limit manifests (release latest.json -> official site release.json)
+    const manifestUrls = [
+      { url: `https://github.com/${cleanRepo}/releases/latest/download/latest.json`, source: "release-manifest" },
+      ...(cleanRepo.toLowerCase() === "shawnli-code/offerrouter"
+        ? [{ url: OFFICIAL_SITE_MANIFEST_URL, source: "site-manifest" }]
+        : []),
+    ];
+    for (const entry of manifestUrls) {
+      try {
+        const mRes = await fetch(entry.url, {
+          signal: controller.signal,
+          headers: { Accept: "application/json", "User-Agent": `offerrouter/${currentVersion}` },
+        });
+        if (mRes.ok) {
+          const data = await mRes.json();
+          if (data && (data.tag || data.tag_name)) {
+            return buildCheckedResponse(cleanRepo, currentVersion, data, entry.source);
+          }
+        }
+      } catch {}
+    }
+
+    // 2. Fallback to GitHub REST API
+    const apiUrl = `https://api.github.com/repos/${cleanRepo}/releases/latest`;
     const res = await fetch(apiUrl, {
       signal: controller.signal,
       headers: {
@@ -90,42 +149,16 @@ export async function checkGithubUpdate(repo = "ShawnLi-code/OfferRouter") {
       };
     }
 
+    if (res.status === 403) {
+      throw new Error("GitHub API 暂时触发匿名访问限流（HTTP 403），请稍后重试或前往 GitHub Releases 手动下载");
+    }
+
     if (!res.ok) {
       throw new Error(`GitHub API HTTP ${res.status}`);
     }
 
     const rel = await res.json();
-    const latestVersion = String(rel.tag_name || rel.name || currentVersion).replace(/^v/i, "");
-    const hasUpdate = compareSemver(latestVersion, currentVersion) > 0;
-    const assets = Array.isArray(rel.assets) ? rel.assets : [];
-
-    const preferredAsset = selectReleaseAssetForPlatform(assets, process.platform, process.arch);
-
-    return {
-      ok: true,
-      repo: cleanRepo,
-      platform: process.platform,
-      arch: process.arch,
-      can_auto_install: ["win32", "darwin", "linux"].includes(process.platform),
-      current_version: currentVersion,
-      latest_version: latestVersion,
-      has_update: hasUpdate,
-      no_release_yet: false,
-      release_name: rel.name || `v${latestVersion}`,
-      release_notes: (rel.body || "").slice(0, 1500),
-      published_at: rel.published_at || "",
-      release_url: rel.html_url || `https://github.com/${cleanRepo}/releases`,
-      asset: preferredAsset
-        ? {
-            name: preferredAsset.name,
-            size: preferredAsset.size,
-            download_url: preferredAsset.browser_download_url,
-          }
-        : null,
-      message: hasUpdate
-        ? `发现新版本 v${latestVersion}（当前 v${currentVersion}）`
-        : `当前已是最新版本 v${currentVersion}`,
-    };
+    return buildCheckedResponse(cleanRepo, currentVersion, rel, "github-api");
   } catch (err) {
     return {
       ok: false,
@@ -141,7 +174,7 @@ export async function checkGithubUpdate(repo = "ShawnLi-code/OfferRouter") {
 }
 
 export async function downloadAndPrepareUpdate(downloadUrl, fileName, onProgress = () => {}) {
-  if (!downloadUrl || !/^https:\/\/(github\.com|objects\.githubusercontent\.com)\//i.test(downloadUrl)) {
+  if (!downloadUrl || !/^https:\/\/(github\.com|([a-z0-9-]+\.)?githubusercontent\.com)\//i.test(downloadUrl)) {
     throw new Error("仅允许从 GitHub Releases 官方域名下载更新包");
   }
   const safeName = path.basename(String(fileName || "offerrouter-update.bin")).replace(/[^a-zA-Z0-9._-]/g, "_");
