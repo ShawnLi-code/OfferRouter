@@ -28,8 +28,8 @@
   --red-bg: light-dark(rgba(168, 50, 42, 0.08), rgba(240, 162, 155, 0.12));
   --yellow-fg: light-dark(#8a5a12, #e8c07a);
   --yellow-bg: light-dark(rgba(138, 90, 18, 0.08), rgba(232, 192, 122, 0.12));
-  --green-fg: light-dark(#0f766e, #5eead4);
-  --green-bg: light-dark(rgba(15, 118, 110, 0.08), rgba(94, 234, 212, 0.12));
+  --green-fg: light-dark(#15803d, #4ade80);
+  --green-bg: light-dark(rgba(21, 128, 61, 0.08), rgba(74, 222, 128, 0.12));
 
   accent-color: var(--cta-bg);
 }
@@ -58,8 +58,8 @@
     --red-bg: rgba(240, 162, 155, 0.12);
     --yellow-fg: #e8c07a;
     --yellow-bg: rgba(232, 192, 122, 0.12);
-    --green-fg: #5eead4;
-    --green-bg: rgba(94, 234, 212, 0.12);
+    --green-fg: #4ade80;
+    --green-bg: rgba(74, 222, 128, 0.12);
   }
 }
 
@@ -574,11 +574,27 @@ html, body {
 }
 
 .job-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.job-row-welfare {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.job-row-welfare-tag {
+  font-size: 11px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-active);
+  color: var(--text-muted);
 }
 
 .job-row-meta {
@@ -886,7 +902,8 @@ html, body {
 .section-head .muted { margin: 0; }
 .inline-note { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12.5px; color: var(--text-muted); }
 .inline-note .btn-text { color: var(--accent-teal); }
-.quick-greetings { display: flex; flex-wrap: wrap; gap: 6px; }
+.quick-greetings { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+.quick-greetings .btn { text-align: left; justify-content: flex-start; white-space: normal; line-height: 1.35; }
 
 .meta-pill {
   font-size: 11.5px;
@@ -989,6 +1006,13 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 }
 .view-header h2 { margin: 0; font-size: 17px; }
 .muted { margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted); }
+
+.settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 980px;
+}
 
 .two-col-grid {
   display: grid;
@@ -1464,8 +1488,8 @@ dialog:has(.modal-shell-lg) { max-width: min(860px, 94vw); }
     background: var(--bg-canvas);
   }
   .check-label input[type="checkbox"]:checked + span::before {
-    background: #0f766e;
-    border-color: #0f766e;
+    background: var(--cta-bg);
+    border-color: var(--cta-bg);
   }
   .check-label input[type="checkbox"]:checked + span::after {
     content: "✓";

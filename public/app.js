@@ -900,7 +900,7 @@ function renderJobList() {
       const isFav = Boolean(j.is_favorite);
       const isFiltered = j.filter_status === "FILTERED";
       const adv = j.apply_advice || j.match?.apply_advice || "REVISE_FIRST";
-      const welfare = getWelfareTags(j).slice(0, 2).map((t) => `<span class="job-row-tag">${esc(t)}</span>`).join("");
+      const welfare = getWelfareTags(j).slice(0, 2).map((t) => `<span class="job-row-welfare-tag">${esc(t)}</span>`).join("");
       const city = String(j.city || "").replace(/市$/, "").trim();
       const commute = hasHome ? commuteText(j) : "";
       const delivery = deliveryBadgeHtml(j);
@@ -913,7 +913,7 @@ function renderJobList() {
             </div>
             <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
           </div>
-          <div class="job-row-sub">${esc([j.company_name, j.scale, city].filter(Boolean).join(" · "))}${welfare}</div>
+          <div class="job-row-sub"><span>${esc([j.company_name, j.scale, city].filter(Boolean).join(" · "))}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
           <div class="job-row-meta">
             ${isFiltered
               ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
@@ -1027,12 +1027,18 @@ function renderIntelTabHtml(job, intel, llmConfigured) {
     .map((x) => String(x || "").trim()).filter(Boolean);
   const schedule = [report.work_schedule, job.work_time_hint].map((x) => String(x || "").trim()).find(Boolean) || "";
   const welfare = String(report.welfare || "").trim();
-  const highlights = Array.isArray(report.highlights) ? report.highlights : [];
+  const positiveTags = [
+    ...(Array.isArray(reputation.positive_tags) ? reputation.positive_tags : []),
+    ...(Array.isArray(report.highlights) ? report.highlights : []),
+  ]
+    .map((v) => String(v || "").trim())
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
   const redFlags = [
     ...(Array.isArray(report.red_flags) ? report.red_flags : []),
     ...(Array.isArray(reputation.negative_tags) ? reputation.negative_tags : []),
-  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
-  const positives = Array.isArray(reputation.positive_tags) ? reputation.positive_tags : [];
+  ]
+    .map((v) => String(v || "").trim())
+    .filter((v, i, arr) => v && arr.indexOf(v) === i);
   const lookup = registered || job.company_name || "";
   const intro = String(job.company_intro || "").trim();
 
@@ -1075,8 +1081,7 @@ function renderIntelTabHtml(job, intel, llmConfigured) {
           ${redFlags.length
             ? intelTagsHtml(redFlags, "intel-tag-bad")
             : `<span class="intel-value is-unknown">暂未发现负面信号</span>`}
-          ${positives.length ? intelTagsHtml(positives, "intel-tag-good") : ""}
-          ${highlights.length ? intelTagsHtml(highlights, "intel-tag-good") : ""}
+          ${positiveTags.length ? intelTagsHtml(positiveTags, "intel-tag-good") : ""}
         </div>
       </div>
 
@@ -1174,7 +1179,7 @@ async function renderInspector(fetchFresh = false) {
   const greetingText = llmConfigured ? (job.custom_greeting || "") : "";
   const greetingPlaceholder = llmConfigured
     ? "点击「AI 生成」按 JD 生成专属招呼语，也可直接手写"
-    : "输入打招呼内容，或点击下方你的个人常用语；配置 AI 模型后可按 JD 自动生成";
+    : "输入打招呼内容，或点击上方你的个人常用语；配置 AI 模型后可按 JD 自动生成";
 
   els.jobInspectorPane.innerHTML = `
     <div class="inspector-head">

@@ -1774,3 +1774,69 @@ fn test_fit_window_size_never_overflows_the_monitor() {
     let (w2, h2) = crate::fit_window_size(1024.0, 600.0);
     assert!(w2 + 16.0 <= 1024.0 && h2 + 48.0 <= 600.0);
 }
+
+#[test]
+fn test_fetch_models_accepts_llm_prefixed_fields_before_save_and_overrides_saved() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let spawn_models_server = |model_id: &'static str| -> (String, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = format!(r#"{{"data":[{{"id":"{model_id}"}},{{"id":"alpha-model"}}]}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{}/v1", addr.port()), handle)
+    };
+
+    let tmp = make_temp_dir("fetch_models_llm_prefix_contract");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    let state = Arc::new(AppState::new(db.clone(), Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+
+    // Case 1: Fresh unsaved DB -> form sends llm_base_url & llm_api_key directly before save
+    let (url_a, th_a) = spawn_models_server("unsaved-provider-a-model");
+    rt.block_on(async {
+        let res = dispatch(
+            state.clone(),
+            "POST",
+            "/api/settings/fetch-models",
+            &json!({ "llm_base_url": url_a, "llm_api_key": "mock_key_unsaved" }).to_string(),
+        )
+        .await;
+        assert_eq!(res.status, 200, "fetch-models must accept llm_base_url + llm_api_key before save: {:?}", res.body);
+        let models = res.body["models"].as_array().unwrap();
+        assert!(models.iter().any(|v| v.as_str() == Some("unsaved-provider-a-model")));
+    });
+    let _ = th_a.join();
+
+    // Case 2: DB already has saved provider A -> switching form to provider B before save must query B, not stale A
+    let _ = db.set_setting("llm_base_url", "http://127.0.0.1:9/v1");
+    let _ = db.set_setting("llm_api_key", "mock_old_key_a");
+    let (url_b, th_b) = spawn_models_server("switched-provider-b-model");
+    rt.block_on(async {
+        let res = dispatch(
+            state.clone(),
+            "POST",
+            "/api/settings/fetch-models",
+            &json!({ "llm_base_url": url_b, "llm_api_key": "mock_new_key_b" }).to_string(),
+        )
+        .await;
+        assert_eq!(res.status, 200, "fetch-models must prefer form llm_base_url/llm_api_key over stale saved DB: {:?}", res.body);
+        let models = res.body["models"].as_array().unwrap();
+        assert!(models.iter().any(|v| v.as_str() == Some("switched-provider-b-model")));
+    });
+    let _ = th_b.join();
+
+    let _ = fs::remove_dir_all(&tmp);
+}

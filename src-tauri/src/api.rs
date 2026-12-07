@@ -1548,7 +1548,8 @@ pub async fn dispatch(
     if m == "POST" && pathname == "/api/settings/fetch-models" {
         let settings = state.db.get_settings();
         let base_url = body
-            .get("base_url")
+            .get("llm_base_url")
+            .or_else(|| body.get("base_url"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1559,7 +1560,8 @@ pub async fn dispatch(
             return ApiResponse::err(400, "请先填写 Base URL");
         }
         let api_key = body
-            .get("api_key")
+            .get("llm_api_key")
+            .or_else(|| body.get("api_key"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "******")
@@ -2354,7 +2356,13 @@ pub async fn dispatch(
                 state.emit_event("state-updated", json!({ "reason": "reply-sync", "summary": summary }));
                 ApiResponse::ok(result)
             }
-            Err(e) => ApiResponse::err(500, e),
+            Err(e) => {
+                let now_err = now_iso();
+                let summary = format!("同步失败：{e}");
+                let _ = state.db.set_setting("last_reply_sync_at", &now_err);
+                let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                ApiResponse::err(500, e)
+            }
         };
     }
 
