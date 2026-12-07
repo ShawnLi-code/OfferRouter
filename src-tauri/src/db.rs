@@ -59,6 +59,14 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+pub fn is_timestamp_fresh(timestamp: &str, max_age_secs: i64) -> bool {
+    let Ok(ts) = chrono::DateTime::parse_from_rfc3339(timestamp.trim()) else {
+        return false;
+    };
+    let age = Utc::now().signed_duration_since(ts.with_timezone(&Utc));
+    age.num_seconds() >= 0 && age.num_seconds() <= max_age_secs
+}
+
 pub fn today_date_str() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
@@ -134,6 +142,34 @@ pub fn parse_json_str_ref(raw: &str, fallback: Value) -> Value {
     } else {
         serde_json::from_str(raw).unwrap_or(fallback)
     }
+}
+
+fn merged_external_meta(job: &Value) -> Value {
+    let mut meta = job
+        .get("external_meta")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(tags) = job.get("welfare_tags").and_then(|v| v.as_array()) {
+        let cleaned: Vec<Value> = tags
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim))
+            .filter(|s| !s.is_empty())
+            .map(|s| json!(s))
+            .collect();
+        if !cleaned.is_empty() {
+            meta.insert("welfare_tags".to_string(), Value::Array(cleaned));
+        }
+    }
+    if let Some(hint) = job
+        .get("work_time_hint")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        meta.insert("work_time_hint".to_string(), json!(hint));
+    }
+    Value::Object(meta)
 }
 
 pub struct Database {
@@ -244,6 +280,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS company_intel (
               company_name TEXT PRIMARY KEY,
+              normalized_company TEXT NOT NULL DEFAULT '',
               query TEXT NOT NULL,
               search_status TEXT NOT NULL,
               hit_background_check INTEGER NOT NULL DEFAULT 0,
@@ -254,6 +291,7 @@ impl Database {
               credit_json TEXT NOT NULL DEFAULT '{}',
               reputation_json TEXT NOT NULL DEFAULT '{}',
               summary TEXT NOT NULL DEFAULT '',
+              company_report_json TEXT NOT NULL DEFAULT '{}',
               searched_at TEXT NOT NULL
             );
 
@@ -295,6 +333,7 @@ impl Database {
               intel_summary TEXT NOT NULL DEFAULT '',
               match_score INTEGER NOT NULL DEFAULT 0,
               match_json TEXT NOT NULL DEFAULT '{}',
+              intel_json TEXT NOT NULL DEFAULT '{}',
               tailored_resume_json TEXT NOT NULL DEFAULT '{}',
               matched_query TEXT NOT NULL DEFAULT '',
               apply_advice TEXT NOT NULL DEFAULT 'REVISE_FIRST',
@@ -386,8 +425,10 @@ impl Database {
             ("jobs", "matched_query", "TEXT NOT NULL DEFAULT ''"),
             ("jobs", "apply_advice", "TEXT NOT NULL DEFAULT 'REVISE_FIRST'"),
             ("company_intel", "registered_name", "TEXT NOT NULL DEFAULT ''"),
+            ("company_intel", "normalized_company", "TEXT NOT NULL DEFAULT ''"),
             ("company_intel", "credit_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("company_intel", "reputation_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("company_intel", "company_report_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("jobs", "filter_status", "TEXT NOT NULL DEFAULT 'PASS'"),
             ("jobs", "filter_reason", "TEXT NOT NULL DEFAULT ''"),
             ("jobs", "work_address", "TEXT NOT NULL DEFAULT ''"),
@@ -404,6 +445,7 @@ impl Database {
             ("jobs", "platform_stage", "TEXT NOT NULL DEFAULT ''"),
             ("jobs", "external_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("jobs", "last_synced_at", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "intel_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("delivery_logs", "normalized_company", "TEXT NOT NULL DEFAULT ''"),
             ("delivery_logs", "job_title", "TEXT NOT NULL DEFAULT ''"),
             ("delivery_logs", "text_sent", "INTEGER NOT NULL DEFAULT 0"),
@@ -421,6 +463,7 @@ impl Database {
             r#"
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
             CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(normalized_company);
+            CREATE INDEX IF NOT EXISTS idx_company_intel_norm ON company_intel(normalized_company);
             CREATE INDEX IF NOT EXISTS idx_delivery_logs_platform_status ON delivery_logs(platform, status);
             CREATE INDEX IF NOT EXISTS idx_sync_events_notified ON sync_events(notified, created_at);
             "#,
@@ -464,6 +507,7 @@ impl Database {
             ("custom_include_keywords", ""),
             ("custom_exclude_keywords", ""),
             ("custom_smart_tags", "[]"),
+            ("user_quick_greetings", "[]"),
             ("ego_browser_path", ""),
             ("search_query", ""),
             ("search_city", "100010000"),
@@ -474,6 +518,8 @@ impl Database {
             ("delay_min_ms", "4500"),
             ("delay_max_ms", "8500"),
             ("auto_web_search", "true"),
+            ("auto_ai_enrich_on_scrape", "true"),
+            ("commute_mode", "transit"),
             ("auto_check_update", "true"),
             ("github_repo", "ShawnLi-code/OfferRouter"),
             ("llm_base_url", "https://api.deepseek.com/v1"),
@@ -500,6 +546,12 @@ impl Database {
             ("daily_check_time", "09:30"),
             ("last_daily_check_date", ""),
             ("last_daily_check_summary", ""),
+            ("reply_sync_enabled", "false"),
+            ("reply_sync_interval_min", "15"),
+            ("reply_sync_mode", "incremental"),
+            ("reply_sync_active_hours", "09:00-21:30"),
+            ("last_reply_sync_at", ""),
+            ("last_reply_sync_summary", ""),
             ("watchlist_keywords", "[]"),
             ("app_version", env!("CARGO_PKG_VERSION")),
         ];
@@ -515,6 +567,11 @@ impl Database {
         // Auto-migrate legacy repository slug to renamed ShawnLi-code/OfferRouter
         conn.execute(
             "UPDATE settings SET value = 'ShawnLi-code/OfferRouter', updated_at = ?1 WHERE key = 'github_repo' AND value = 'ShawnLi-code/boss-ai-router'",
+            params![now],
+        )
+        .ok();
+        conn.execute(
+            "UPDATE settings SET value = 'balanced', updated_at = ?1 WHERE key = 'company_risk_mode' AND value = 'strict_bgcheck'",
             params![now],
         )
         .ok();
@@ -981,7 +1038,7 @@ impl Database {
     pub fn get_company_intel(&self, company_name: &str) -> Option<Value> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at
+            "SELECT company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at, normalized_company, company_report_json
              FROM company_intel WHERE company_name = ?1",
             params![company_name],
             |row| {
@@ -997,7 +1054,9 @@ impl Database {
                     "credit": parse_json_str(row.get(8).ok(), json!({})),
                     "reputation": parse_json_str(row.get(9).ok(), json!({})),
                     "summary": row.get::<_, String>(10)?,
-                    "searched_at": row.get::<_, String>(11)?
+                    "searched_at": row.get::<_, String>(11)?,
+                    "normalized_company": row.get::<_, String>(12)?,
+                    "company_report": parse_json_str(row.get(13).ok(), json!({}))
                 }))
             },
         )
@@ -1009,7 +1068,7 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut map = HashMap::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at FROM company_intel",
+            "SELECT company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at, normalized_company, company_report_json FROM company_intel",
         ) else {
             return map;
         };
@@ -1027,7 +1086,9 @@ impl Database {
                 "credit": parse_json_str(row.get(8).ok(), json!({})),
                 "reputation": parse_json_str(row.get(9).ok(), json!({})),
                 "summary": row.get::<_, String>(10)?,
-                "searched_at": row.get::<_, String>(11)?
+                "searched_at": row.get::<_, String>(11)?,
+                "normalized_company": row.get::<_, String>(12)?,
+                "company_report": parse_json_str(row.get(13).ok(), json!({}))
             });
             Ok((cname, val))
         }) {
@@ -1049,9 +1110,30 @@ impl Database {
         if cname.is_empty() {
             return Ok(());
         }
+        let normalized = data
+            .get("normalized_company")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| normalize_company_name(cname));
         conn.execute(
-            "INSERT OR REPLACE INTO company_intel (company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO company_intel (company_name, query, search_status, hit_background_check, matched_vendors_json, matched_signals_json, snippets_json, registered_name, credit_json, reputation_json, summary, searched_at, normalized_company, company_report_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(company_name) DO UPDATE SET
+               query = excluded.query,
+               search_status = excluded.search_status,
+               hit_background_check = excluded.hit_background_check,
+               matched_vendors_json = excluded.matched_vendors_json,
+               matched_signals_json = excluded.matched_signals_json,
+               snippets_json = excluded.snippets_json,
+               registered_name = excluded.registered_name,
+               credit_json = excluded.credit_json,
+               reputation_json = excluded.reputation_json,
+               summary = excluded.summary,
+               searched_at = excluded.searched_at,
+               normalized_company = CASE WHEN excluded.normalized_company != '' THEN excluded.normalized_company ELSE company_intel.normalized_company END,
+               company_report_json = CASE WHEN excluded.company_report_json NOT IN ('{}', '') THEN excluded.company_report_json ELSE company_intel.company_report_json END",
             params![
                 cname,
                 data.get("query").and_then(|v| v.as_str()).unwrap_or(cname),
@@ -1065,10 +1147,42 @@ impl Database {
                 serde_json::to_string(data.get("reputation").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string()),
                 data.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
                 data.get("searched_at").and_then(|v| v.as_str()).unwrap_or(&now),
+                normalized,
+                serde_json::to_string(data.get("company_report").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string()),
             ],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    pub fn get_fresh_company_report(&self, normalized_company: &str, max_age_secs: i64) -> Option<Value> {
+        let key = normalized_company.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let conn = self.conn.lock().unwrap();
+        let found: Option<(String, String)> = conn
+            .query_row(
+                "SELECT company_report_json, searched_at
+                 FROM company_intel
+                 WHERE normalized_company = ?1 AND company_report_json NOT IN ('{}', '')
+                 ORDER BY searched_at DESC LIMIT 1",
+                params![key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        found.and_then(|(raw, searched_at)| {
+            if !is_timestamp_fresh(&searched_at, max_age_secs) {
+                return None;
+            }
+            let report = parse_json_str(Some(raw), json!({}));
+            if report.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                None
+            } else {
+                Some(report)
+            }
+        })
     }
 
     pub fn list_blacklist(&self) -> Vec<Value> {
@@ -1144,6 +1258,15 @@ impl Database {
         let commute = parse_json_str(row.get(38).ok(), json!({}));
         let chat_messages = parse_json_str(row.get(43).ok(), json!([]));
         let external_meta = parse_json_str(row.get(48).ok(), json!({}));
+        let intel_json = parse_json_str(row.get(53).ok(), json!({}));
+        let welfare_tags = external_meta
+            .get("welfare_tags")
+            .cloned()
+            .unwrap_or(json!([]));
+        let work_time_hint = external_meta
+            .get("work_time_hint")
+            .cloned()
+            .unwrap_or(json!(""));
 
         Ok(json!({
             "id": row.get::<_, i64>(0)?,
@@ -1196,9 +1319,12 @@ impl Database {
             "platform": row.get::<_, String>(47)?,
             "platform_stage": row.get::<_, String>(49)?,
             "external_meta": external_meta,
+            "welfare_tags": welfare_tags,
+            "work_time_hint": work_time_hint,
             "last_synced_at": row.get::<_, String>(50)?,
             "created_at": row.get::<_, String>(51)?,
             "updated_at": row.get::<_, String>(52)?,
+            "intel_json": intel_json,
         }))
     }
 
@@ -1210,7 +1336,7 @@ impl Database {
         apply_advice, filter_status, filter_reason, work_address, area_district, longitude, latitude,
         customer_brand, commute_json, custom_greeting, status, notes, assigned_profile_id,
         chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
-        platform_stage, last_synced_at, created_at, updated_at
+        platform_stage, last_synced_at, created_at, updated_at, intel_json
     ";
 
     pub fn get_job_by_id(&self, id: i64) -> Option<Value> {
@@ -1396,7 +1522,13 @@ impl Database {
         let match_json = serde_json::to_string(job.get("match").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string());
         let tailored_json = serde_json::to_string(job.get("tailored_resume").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string());
         let commute_json = serde_json::to_string(job.get("commute").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string());
-        let external_meta_json = serde_json::to_string(job.get("external_meta").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".to_string());
+        let external_meta_json = serde_json::to_string(&merged_external_meta(job)).unwrap_or_else(|_| "{}".to_string());
+        let intel_json = serde_json::to_string(
+            job.get("intel_json")
+                .or_else(|| job.get("intel"))
+                .unwrap_or(&json!({})),
+        )
+        .unwrap_or_else(|_| "{}".to_string());
 
         let s = |k: &str| job.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
 
@@ -1442,9 +1574,10 @@ impl Database {
                     platform = ?37,
                     platform_stage = CASE WHEN ?38 != '' THEN ?38 ELSE platform_stage END,
                     external_meta_json = CASE WHEN ?39 != '{}' THEN ?39 ELSE external_meta_json END,
+                    intel_json = CASE WHEN ?42 != '{}' THEN ?42 ELSE intel_json END,
                     last_synced_at = CASE WHEN ?40 != '' THEN ?40 ELSE last_synced_at END,
                     updated_at = ?41
-                 WHERE id = ?42",
+                 WHERE id = ?43",
                 params![
                     ext_id,
                     job_title,
@@ -1487,6 +1620,7 @@ impl Database {
                     external_meta_json,
                     s("last_synced_at"),
                     now,
+                    intel_json,
                     id,
                 ],
             )
@@ -1502,6 +1636,7 @@ impl Database {
                     tailored_resume_json, matched_query, apply_advice, filter_status, filter_reason, work_address,
                     area_district, longitude, latitude, customer_brand, commute_json, custom_greeting, status, notes,
                     is_favorite, platform, platform_stage, external_meta_json, last_synced_at, created_at, updated_at
+                    , intel_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                     ?9, ?10, ?11, ?12, ?13, ?14,
@@ -1509,7 +1644,7 @@ impl Database {
                     ?23, ?24, ?25, ?26, ?27, ?28,
                     ?29, ?30, ?31, ?32, ?33, ?34,
                     ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                    ?43, ?44, ?45, ?46, ?47, ?48, ?49
+                    ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50
                 )",
                 params![
                     ext_id,
@@ -1561,6 +1696,7 @@ impl Database {
                     s("last_synced_at"),
                     now,
                     now,
+                    intel_json,
                 ],
             )
             .map_err(|e| format!("insert job failed: {e}"))?;
@@ -1624,6 +1760,9 @@ impl Database {
                     vals.push(SqlValue::Text(serde_json::to_string(v).unwrap_or_else(|_| "[]".into())));
                 } else if k == "match" {
                     sets.push("match_json = ?".to_string());
+                    vals.push(SqlValue::Text(serde_json::to_string(v).unwrap_or_else(|_| "{}".into())));
+                } else if k == "intel" || k == "intel_json" {
+                    sets.push("intel_json = ?".to_string());
                     vals.push(SqlValue::Text(serde_json::to_string(v).unwrap_or_else(|_| "{}".into())));
                 } else if k == "tailored_resume" {
                     sets.push("tailored_resume_json = ?".to_string());

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::db::{
-    now_iso, today_date_str, Database, JobFilter, DEFAULT_DAILY_LIMIT,
+    now_iso, normalize_company_name, today_date_str, Database, JobFilter, DEFAULT_DAILY_LIMIT,
     DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
 };
 use crate::ego::{
@@ -20,18 +20,22 @@ use crate::ego::{
     OPEN_BOSS_JOB_JS, RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML,
     SCRAPE_BOSS_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
 };
-use crate::llm::{is_llm_configured, refine_match_with_llm, test_llm_connection};
+use crate::llm::{enrich_job_with_llm, fetch_models, is_llm_configured, test_llm_connection};
 use crate::matcher::{
     is_voice_outbound_job, match_resume_to_job, pick_greeting_by_template_style,
 };
 use crate::platform_sync::{platform_label, reconcile_platform_items, sync_platforms};
 use crate::profiles::{
     company_risk_modes, experience_mode_options, find_boss_city_by_code, find_boss_city_by_name,
-    get_job_profile_preset, llm_provider_presets, parse_keyword_list, parse_smart_tags,
-    matches_smart_tag, serialize_profile_presets, BOSS_CITY_OPTIONS,
+    get_job_profile_preset, llm_provider_presets, matches_smart_tag, normalize_company_risk_mode,
+    normalize_quick_greetings, parse_keyword_list, parse_smart_tags, serialize_profile_presets,
+    BOSS_CITY_OPTIONS,
 };
 use crate::reply_advisor::generate_contextual_replies;
-use crate::scoring::{evaluate_job_risk, should_trigger_web_search};
+use crate::scoring::{
+    build_raw_company_report, evaluate_job_risk, normalize_company_report,
+    should_trigger_web_search,
+};
 use crate::updater::{
     check_github_update, download_and_prepare_update_with_sha256, get_current_version,
     launch_update_installer, DEFAULT_GITHUB_REPO,
@@ -198,6 +202,228 @@ fn pick_match_payload(m: &Value) -> Value {
     })
 }
 
+fn intel_payload_with_raw_report(job: &Value, intel: Option<&Value>) -> Value {
+    let mut payload = intel.cloned().unwrap_or_else(|| json!({}));
+    let existing_llm_report = job
+        .pointer("/intel_json/company_report")
+        .filter(|r| r.get("generated_by").and_then(|v| v.as_str()) == Some("llm"))
+        .cloned();
+    payload["company_report"] = existing_llm_report
+        .unwrap_or_else(|| build_raw_company_report(job, intel));
+    payload
+}
+
+async fn enrich_stored_job(
+    state: &AppState,
+    job: &Value,
+    run_web_search: bool,
+    force_intel_refresh: bool,
+) -> Result<Value, String> {
+    let settings = state.db.get_settings();
+    if !is_llm_configured(&settings) {
+        return Err("请先在设置中配置 AI 模型".to_string());
+    }
+    let resume = state.db.get_primary_resume();
+    let company_name = job
+        .get("company_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let normalized = job
+        .get("normalized_company")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| normalize_company_name(&company_name));
+
+    let cached_fresh = if force_intel_refresh {
+        None
+    } else {
+        state.db.get_fresh_company_report(&normalized, 7 * 24 * 60 * 60)
+    };
+    // 只有带真实检索来源的 LLM 报告才算有效背调缓存；仅用 Boss 原生信息生成的报告
+    // 不能阻止用户下次勾选联网检索。
+    let cache_is_llm = cached_fresh
+        .as_ref()
+        .map(|r| {
+            r.get("generated_by").and_then(|v| v.as_str()) == Some("llm")
+                && r.get("sources")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let should_fetch_web = run_web_search && (force_intel_refresh || !cache_is_llm);
+
+    let mut intel = job
+        .get("intel_json")
+        .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+        .cloned()
+        .or_else(|| state.db.get_company_intel(&company_name))
+        .unwrap_or_else(|| {
+            crate::ego::make_search_intel_placeholder(&company_name)
+        });
+    let mut fetched_web = false;
+    if should_fetch_web && !company_name.is_empty() {
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let pid = get_active_profile_id(&state.db);
+        state.log_event(
+            &format!("正在为「{company_name}」抓取企业背景与真实口碑片段..."),
+            "info",
+        );
+        let intel_map = search_companies_intel_via_ego(
+            &state.slots,
+            custom_bin,
+            &[company_name.clone()],
+            &pid,
+            |line| state.log_event(line, "info"),
+        )
+        .await;
+        if let Some(found) = intel_map.get(&company_name) {
+            let _ = state.db.upsert_company_intel(found);
+            intel = found.clone();
+            fetched_web = true;
+        } else {
+            intel["search_status"] = json!("SKIPPED");
+        }
+    }
+    if let Some(report) = cached_fresh {
+        let current_ready = intel
+            .pointer("/company_report/generated_by")
+            .and_then(|v| v.as_str())
+            == Some("llm");
+        if !current_ready {
+            intel["company_report"] = report;
+        }
+    }
+
+    let llm_res = enrich_job_with_llm(job, &resume, Some(&intel), &settings).await;
+    if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(llm_res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("AI 深度分析失败")
+            .to_string());
+    }
+
+    let mut report = normalize_company_report(llm_res.get("company_report"), "llm");
+    let allowed_urls: std::collections::HashSet<String> = intel
+        .get("snippets")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .chain(
+            intel
+                .pointer("/company_report/sources")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|item| item.get("url").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(String::from)
+        .collect();
+    if !allowed_urls.is_empty() {
+        if let Some(sources) = report.get_mut("sources").and_then(|v| v.as_array_mut()) {
+            sources.retain(|item| {
+                item.get("url")
+                    .and_then(|v| v.as_str())
+                    .map(|url| allowed_urls.contains(url))
+                    .unwrap_or(false)
+            });
+        }
+    } else {
+        report["sources"] = json!([]);
+    }
+    if report
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|a| a.is_empty())
+        .unwrap_or(true)
+    {
+        report["sources"] = build_raw_company_report(job, Some(&intel))["sources"].clone();
+    }
+    intel["company_report"] = report.clone();
+    intel["company_name"] = json!(company_name);
+    intel["normalized_company"] = json!(normalized);
+    intel["searched_at"] = json!(if fetched_web {
+        now_iso()
+    } else {
+        state
+            .db
+            .get_company_intel(&company_name)
+            .and_then(|v| v.get("searched_at").and_then(|s| s.as_str()).map(String::from))
+            .unwrap_or_else(now_iso)
+    });
+    let _ = state.db.upsert_company_intel(&intel);
+
+    let mut match_obj = job
+        .get("match")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    match_obj.insert("ai_enriched".to_string(), json!(true));
+    match_obj.insert(
+        "ai_match_reason".to_string(),
+        llm_res.get("match_reason").cloned().unwrap_or(json!("")),
+    );
+    match_obj.insert(
+        "ai_verdict".to_string(),
+        llm_res.get("match_verdict").cloned().unwrap_or(json!("")),
+    );
+    match_obj.insert(
+        "ai_probe_questions".to_string(),
+        llm_res.get("probe_questions").cloned().unwrap_or(json!([])),
+    );
+    match_obj.insert(
+        "matched_points".to_string(),
+        llm_res.get("matched_points").cloned().unwrap_or(json!([])),
+    );
+    match_obj.insert(
+        "gap_points".to_string(),
+        llm_res.get("gap_points").cloned().unwrap_or(json!([])),
+    );
+    match_obj.insert(
+        "ai_rubric".to_string(),
+        llm_res.get("rubric").cloned().unwrap_or(json!({})),
+    );
+    match_obj.insert(
+        "ai_greeting_fact_guard".to_string(),
+        llm_res
+            .get("greeting_fact_guard")
+            .cloned()
+            .unwrap_or_else(|| json!({})),
+    );
+    match_obj.insert("used_llm".to_string(), json!(true));
+    match_obj.insert("llm_refined".to_string(), json!(true));
+
+    let mut patch = Map::new();
+    patch.insert(
+        "match_score".into(),
+        llm_res.get("match_score").cloned().unwrap_or(json!(job.get("match_score").cloned().unwrap_or(json!(0)))),
+    );
+    patch.insert(
+        "custom_greeting".into(),
+        llm_res.get("greeting").cloned().unwrap_or(json!("")),
+    );
+    patch.insert("match".into(), Value::Object(match_obj));
+    patch.insert(
+        "intel_summary".into(),
+        json!(report
+            .get("business")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")),
+    );
+    patch.insert("intel_json".into(), intel);
+    state
+        .db
+        .update_job_fields(job.get("id").and_then(|v| v.as_i64()).unwrap_or(0), &patch)
+        .map(|updated| updated.unwrap_or_else(|| job.clone()))
+}
+
 async fn score_and_store_job(
     state: &AppState,
     raw_job: &Value,
@@ -236,10 +462,12 @@ async fn score_and_store_job(
         }
     }
 
-    let risk_mode = settings
-        .get("company_risk_mode")
-        .map(|s| s.as_str())
-        .unwrap_or("balanced");
+    let risk_mode = normalize_company_risk_mode(
+        settings
+            .get("company_risk_mode")
+            .map(|s| s.as_str())
+            .unwrap_or("balanced"),
+    );
     let risk = evaluate_job_risk(raw_job, intel.as_ref(), blacklisted.as_ref(), risk_mode);
 
     let mut merged = raw_job.clone();
@@ -249,27 +477,7 @@ async fn score_and_store_job(
         }
     }
 
-    let mut match_res = match_resume_to_job(&merged, &resume, &settings);
-    if use_llm && is_llm_configured(&settings) {
-        let elig_ok = match_res
-            .pointer("/eligibility/eligible")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if elig_ok {
-            let llm_res = refine_match_with_llm(&merged, &resume, &match_res, &settings).await;
-            if llm_res.get("used_llm").and_then(|v| v.as_bool()).unwrap_or(false) {
-                if let Some(sc) = llm_res.get("score").and_then(|v| v.as_i64()) {
-                    match_res["match_score"] = json!(sc);
-                }
-                if let Some(gr) = llm_res.get("greeting").and_then(|v| v.as_str()) {
-                    if !gr.trim().is_empty() {
-                        match_res["custom_greeting"] = json!(gr.trim());
-                    }
-                }
-                match_res["llm_refined"] = json!(true);
-            }
-        }
-    }
+    let match_res = match_resume_to_job(&merged, &resume, &settings);
 
     let manual_restored = raw_job.get("filter_reason").and_then(|v| v.as_str()) == Some("人工放行");
     let filter_status = if manual_restored {
@@ -306,15 +514,62 @@ async fn score_and_store_job(
     to_save["apply_advice"] = json!(apply_advice);
     to_save["filter_status"] = json!(filter_status);
     to_save["filter_reason"] = json!(filter_reason);
-    to_save["match"] = pick_match_payload(&match_res);
+    let mut picked_match = pick_match_payload(&match_res);
+    if raw_job
+        .pointer("/match/ai_enriched")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        for key in [
+            "ai_enriched",
+            "ai_match_reason",
+            "ai_verdict",
+            "ai_probe_questions",
+            "matched_points",
+            "gap_points",
+            "ai_rubric",
+            "ai_greeting_fact_guard",
+        ] {
+            if let Some(value) = raw_job.pointer(&format!("/match/{key}")) {
+                picked_match[key] = value.clone();
+            }
+        }
+    }
+    to_save["match"] = picked_match;
     to_save["tailored_resume"] = match_res.get("tailored_resume").cloned().unwrap_or(json!({}));
     to_save["custom_greeting"] = match_res.get("custom_greeting").cloned().unwrap_or(json!(""));
     if let Some(sum) = intel.as_ref().and_then(|i| i.get("summary")).and_then(|v| v.as_str()) {
         to_save["intel_summary"] = json!(sum);
     }
+    let intel_payload = intel_payload_with_raw_report(&to_save, intel.as_ref());
+    let has_llm_report = intel_payload
+        .pointer("/company_report/generated_by")
+        .and_then(|v| v.as_str())
+        == Some("llm");
+    if intel.is_some() && !company_name.trim().is_empty() && !has_llm_report {
+        let mut cache_payload = intel_payload.clone();
+        cache_payload["company_name"] = json!(company_name);
+        cache_payload["normalized_company"] = json!(normalize_company_name(company_name));
+        cache_payload["searched_at"] = json!(now_iso());
+        let _ = state.db.upsert_company_intel(&cache_payload);
+    }
+    to_save["intel_json"] = intel_payload;
 
-    let (id, _) = state.db.upsert_job(&to_save)?;
-    Ok(state.db.get_job_by_id(id).unwrap_or(to_save))
+    let (id, is_new) = state.db.upsert_job(&to_save)?;
+    let mut stored = state.db.get_job_by_id(id).unwrap_or(to_save);
+    let is_pass = stored.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS";
+    let llm_ready = is_llm_configured(&settings);
+    let auto_enrich = settings
+        .get("auto_ai_enrich_on_scrape")
+        .map(|s| s != "false")
+        .unwrap_or(true);
+    if is_pass && llm_ready && (use_llm || (is_new && auto_enrich)) {
+        match enrich_stored_job(state, &stored, false, false).await {
+            Ok(enriched) => stored = enriched,
+            Err(e) => state.log_event(&format!("AI 深度分析未完成：{e}"), "warn"),
+        }
+    }
+    Ok(stored)
 }
 
 pub fn build_state_payload(state: &AppState) -> Value {
@@ -384,6 +639,33 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().take(8).cloned().collect())
                 .unwrap_or_default();
+            let welfare_tags = j.get("welfare_tags").cloned().unwrap_or_else(|| {
+                j.pointer("/external_meta/welfare_tags")
+                    .cloned()
+                    .unwrap_or(json!([]))
+            });
+            let work_time_hint = j
+                .get("work_time_hint")
+                .cloned()
+                .or_else(|| j.pointer("/external_meta/work_time_hint").cloned())
+                .unwrap_or(json!(""));
+            let ai_enriched = j
+                .pointer("/match/ai_enriched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ai_match_reason = j
+                .pointer("/match/ai_match_reason")
+                .cloned()
+                .unwrap_or(json!(""));
+            let ai_verdict = j
+                .pointer("/match/ai_verdict")
+                .cloned()
+                .unwrap_or(json!(""));
+            let company_report_ready = j
+                .pointer("/intel_json/company_report")
+                .and_then(|v| v.as_object())
+                .map(|o| !o.is_empty())
+                .unwrap_or(false);
 
             json!({
                 "id": j.get("id").cloned().unwrap_or(json!(0)),
@@ -421,6 +703,12 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 "platform_stage": j.get("platform_stage").cloned().unwrap_or(json!("")),
                 "last_synced_at": j.get("last_synced_at").cloned().unwrap_or(json!("")),
                 "external_meta": j.get("external_meta").cloned().unwrap_or(json!({})),
+                "welfare_tags": welfare_tags,
+                "work_time_hint": work_time_hint,
+                "ai_enriched": ai_enriched,
+                "ai_match_reason": ai_match_reason,
+                "ai_verdict": ai_verdict,
+                "company_report_ready": company_report_ready,
                 "boss_unread_count": j.get("boss_unread_count").cloned().unwrap_or(json!(0)),
                 "boss_stage": j.get("boss_stage").cloned().unwrap_or(json!("")),
                 "is_favorite": j.get("is_favorite").cloned().unwrap_or(json!(false)),
@@ -482,6 +770,70 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "smart_tags": smart_tags_json,
         "os_info": { "platform": std::env::consts::OS, "arch": std::env::consts::ARCH },
     })
+}
+
+pub async fn sync_boss_chats_once(
+    state: &AppState,
+    profile_id: &str,
+    mode: &str,
+) -> Result<Value, String> {
+    let mode = if mode == "full" { "full" } else { "incremental" };
+    let settings = state.db.get_settings();
+    let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+    // 全量模式尽量覆盖历史沟通会话；增量模式只触达最近活跃/未读，降低风控概率。
+    let max_items = if mode == "full" { 300 } else { 30 };
+    let label = if mode == "full" {
+        "全量同步 Boss 沟通记录"
+    } else {
+        "增量同步 Boss 最近活跃/未读会话"
+    };
+    let timeout_secs = if mode == "full" { 150 } else { 75 };
+    let run_res = run_ego_script_in_slot(
+        &state.slots,
+        profile_id,
+        &format!("{label} ({profile_id})"),
+        "INTERACTIVE",
+        custom_bin,
+        SYNC_BOSS_CHATS_JS,
+        json!({
+            "profileId": profile_id,
+            "maxItems": max_items,
+            "mode": mode,
+            "handOffOnVerify": true
+        }),
+        timeout_secs,
+        |line| state.log_event(line, "info"),
+    )
+    .await;
+    let (combined, _, _) = run_res?;
+    let parsed = parse_marked_json(&combined)
+        .unwrap_or_else(|_| json!({ "status": "OK", "chats": [] }));
+    if parsed.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+        let mut out = parsed;
+        out["mode"] = json!(mode);
+        return Ok(out);
+    }
+    let chats = parsed
+        .get("chats")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let norm_items: Vec<Value> = chats
+        .iter()
+        .map(crate::platform_sync::normalize_boss_chat_item)
+        .collect();
+    let rec = reconcile_platform_items(&state.db, "boss", &norm_items, profile_id);
+    Ok(json!({
+        "ok": true,
+        "status": "OK",
+        "mode": mode,
+        "fetchedCount": chats.len(),
+        "syncedCount": rec["syncedCount"],
+        "updatedCount": rec["updatedCount"],
+        "matchedCompanies": rec["matchedCompanies"],
+        "newEvents": rec["newEvents"],
+        "newEventsCount": rec["newEvents"].as_array().map(|a| a.len()).unwrap_or(0),
+    }))
 }
 
 pub fn find_chrome_executable() -> Option<String> {
@@ -994,10 +1346,11 @@ pub async fn dispatch(
             .unwrap_or("general")
             .trim();
         let preset = get_job_profile_preset(preset_key);
-        let risk_mode = match body.get("company_risk_mode").and_then(|v| v.as_str()) {
-            Some(r @ ("balanced" | "big_tech" | "strict_bgcheck")) => r,
-            _ => "balanced",
-        };
+        let risk_mode = normalize_company_risk_mode(
+            body.get("company_risk_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("balanced"),
+        );
         let watch_arr: Vec<String> = match body.get("watchlist_keywords") {
             Some(Value::String(s)) => parse_keyword_list(s),
             Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
@@ -1072,6 +1425,9 @@ pub async fn dispatch(
         patch.insert("custom_include_keywords".into(), json!(body.get("custom_include_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
         patch.insert("custom_exclude_keywords".into(), json!(body.get("custom_exclude_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
         patch.insert("custom_smart_tags".into(), json!(smart_tags_val));
+        if let Some(quick) = body.get("user_quick_greetings") {
+            patch.insert("user_quick_greetings".into(), json!(normalize_quick_greetings(quick)));
+        }
 
         if let Some(u) = body.get("llm_base_url").and_then(|v| v.as_str()) {
             patch.insert("llm_base_url".into(), json!(u.trim()));
@@ -1143,10 +1499,75 @@ pub async fn dispatch(
                     patch.remove("llm_api_key");
                 }
             }
+            if let Some(quick) = patch.get("user_quick_greetings").cloned() {
+                patch.insert(
+                    "user_quick_greetings".into(),
+                    json!(normalize_quick_greetings(&quick)),
+                );
+            }
+            if let Some(risk) = patch.get("company_risk_mode").and_then(|v| v.as_str()) {
+                patch.insert(
+                    "company_risk_mode".into(),
+                    json!(normalize_company_risk_mode(risk)),
+                );
+            }
+            if let Some(mode) = patch.get("commute_mode").and_then(|v| v.as_str()) {
+                let mode = match mode {
+                    "bike" => "bike",
+                    "drive" => "drive",
+                    _ => "transit",
+                };
+                patch.insert("commute_mode".into(), json!(mode));
+            }
+            if let Some(mode) = patch.get("reply_sync_mode").and_then(|v| v.as_str()) {
+                patch.insert(
+                    "reply_sync_mode".into(),
+                    json!(if mode == "full" { "full" } else { "incremental" }),
+                );
+            }
+            if let Some(interval) = patch.get("reply_sync_interval_min") {
+                let minutes = interval
+                    .as_i64()
+                    .or_else(|| interval.as_str().and_then(|s| s.parse::<i64>().ok()))
+                    .unwrap_or(15)
+                    .max(5);
+                patch.insert("reply_sync_interval_min".into(), json!(minutes.to_string()));
+            }
             let _ = state.db.set_settings_map(&patch);
         }
         state.log_event("已保存设置", "info");
         return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
+    }
+
+    // POST /api/settings/fetch-models
+    if m == "POST" && pathname == "/api/settings/fetch-models" {
+        let settings = state.db.get_settings();
+        let base_url = body
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| settings.get("llm_base_url").cloned())
+            .unwrap_or_default();
+        if base_url.trim().is_empty() {
+            return ApiResponse::err(400, "请先填写 Base URL");
+        }
+        let api_key = body
+            .get("api_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "******")
+            .map(String::from)
+            .or_else(|| settings.get("llm_api_key").cloned())
+            .unwrap_or_default();
+        if api_key.trim().is_empty() {
+            return ApiResponse::err(400, "请先填写 API Key");
+        }
+        return match fetch_models(&base_url, &api_key).await {
+            Ok(models) => ApiResponse::ok(json!({ "ok": true, "models": models })),
+            Err(e) => ApiResponse::err(502, format!("拉取模型列表失败：{e}")),
+        };
     }
 
     // POST /api/settings/test-llm
@@ -1752,10 +2173,25 @@ pub async fn dispatch(
         }
         let pid = get_active_profile_id(&state.db);
         let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let commute_mode = body
+            .get("commuteMode")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("commute_mode").map(|s| s.as_str()))
+            .unwrap_or("transit");
+        let commute_mode = match commute_mode {
+            "bike" => "bike",
+            "drive" => "drive",
+            _ => "transit",
+        };
+        let mode_label = match commute_mode {
+            "bike" => "骑行",
+            "drive" => "驾车",
+            _ => "地铁/公交",
+        };
         let run_res = run_ego_script_in_slot(
             &state.slots,
             &pid,
-            &format!("测算单车+地铁通勤（{} 个岗位）", candidates.len()),
+            &format!("测算{mode_label}通勤（{} 个岗位）", candidates.len()),
             "PATROL",
             custom_bin,
             ENRICH_COMMUTE_JS,
@@ -1765,6 +2201,7 @@ pub async fn dispatch(
                 "homeAddress": home_address,
                 "homeCity": eff_home_city,
                 "defaultCityCode": baidu_city_code(&eff_home_city),
+                "commuteMode": commute_mode,
                 "fetchMissing": body.get("fetchMissingAddress").and_then(|v| v.as_bool()).unwrap_or(true),
             }),
             (90u64).max((candidates.len() as u64) * 12),
@@ -1781,7 +2218,7 @@ pub async fn dispatch(
             .and_then(|v| v.as_str())
             .unwrap_or(home_address);
         let raw_items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let enriched = build_commute_payload_and_calc(&raw_items, home_address, home_resolved);
+        let enriched = build_commute_payload_and_calc(&raw_items, home_address, home_resolved, commute_mode);
         for item in &enriched {
             let jid = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let mut patch = Map::new();
@@ -1881,37 +2318,39 @@ pub async fn dispatch(
             .map(String::from)
             .unwrap_or_else(|| get_active_profile_id(&state.db));
         let settings = state.db.get_settings();
-        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
-        let run_res = run_ego_script_in_slot(
-            &state.slots,
-            &pid,
-            &format!("同步 Boss 历史沟通记录 ({pid})"),
-            "INTERACTIVE",
-            custom_bin,
-            SYNC_BOSS_CHATS_JS,
-            json!({ "profileId": pid, "maxItems": 60, "handOffOnVerify": true }),
-            75,
-            |l| state.log_event(l, "info"),
-        ).await;
-        let Ok((combined, _, _)) = run_res else {
-            return ApiResponse::err(500, run_res.unwrap_err());
+        let mode = body
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .or_else(|| settings.get("reply_sync_mode").map(|s| s.as_str()))
+            .unwrap_or("incremental");
+        let mode = if mode == "full" { "full" } else { "incremental" };
+        return match sync_boss_chats_once(&state, &pid, mode).await {
+            Ok(mut result) => {
+                let now = now_iso();
+                if result.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+                    let summary = "同步触发 Boss 安全验证，已暂停等待人工处理";
+                    let _ = state.db.set_setting("last_reply_sync_at", &now);
+                    let _ = state.db.set_setting("last_reply_sync_summary", summary);
+                    state.emit_event("verify-required", result.clone());
+                    result["state"] = build_state_payload(&state);
+                    return ApiResponse::accepted(result);
+                }
+                let summary = format!(
+                    "{}：抓取 {} 个会话，新增匹配 {}，更新 {}，新回复事件 {}",
+                    if mode == "full" { "全量同步" } else { "增量同步" },
+                    result.get("fetchedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    result.get("syncedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    result.get("updatedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    result.get("newEventsCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+                let _ = state.db.set_setting("last_reply_sync_at", &now);
+                let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                result["state"] = build_state_payload(&state);
+                state.emit_event("state-updated", json!({ "reason": "reply-sync", "summary": summary }));
+                ApiResponse::ok(result)
+            }
+            Err(e) => ApiResponse::err(500, e),
         };
-        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "chats": [] }));
-        if parsed.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
-            let mut out = parsed;
-            out["state"] = build_state_payload(&state);
-            return ApiResponse::accepted(out);
-        }
-        let chats = parsed.get("chats").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let norm_items: Vec<Value> = chats.iter().map(crate::platform_sync::normalize_boss_chat_item).collect();
-        let rec = reconcile_platform_items(&state.db, "boss", &norm_items, &pid);
-        return ApiResponse::ok(json!({
-            "ok": true,
-            "syncedCount": rec["syncedCount"],
-            "updatedCount": rec["updatedCount"],
-            "matchedCompanies": rec["matchedCompanies"],
-            "state": build_state_payload(&state),
-        }));
     }
 
     // Single Job Routes: /api/jobs/:id/...
@@ -1922,7 +2361,32 @@ pub async fn dispatch(
                 return ApiResponse::err(404, "岗位不存在");
             };
             let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            job["intel"] = state.db.get_company_intel(&cname).unwrap_or(Value::Null);
+            let db_intel = state
+                .db
+                .get_company_intel(&cname)
+                .unwrap_or_else(|| json!({}));
+            let stored_intel = job
+                .get("intel_json")
+                .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let mut merged_intel = db_intel;
+            if let (Some(target), Some(source)) =
+                (merged_intel.as_object_mut(), stored_intel.as_object())
+            {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            if merged_intel
+                .pointer("/company_report")
+                .and_then(|v| v.as_object())
+                .map(|o| o.is_empty())
+                .unwrap_or(true)
+            {
+                merged_intel["company_report"] = build_raw_company_report(&job, Some(&merged_intel));
+            }
+            job["intel"] = merged_intel;
             job["company_history"] = json!(state.db.get_company_delivery_history(&cname));
             job["blacklisted"] = state.db.check_blacklisted(&cname).unwrap_or(Value::Null);
             return ApiResponse::ok(job);
@@ -2002,6 +2466,16 @@ pub async fn dispatch(
             let eff_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
             let pid = get_active_profile_id(&state.db);
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let commute_mode = body
+                .get("commuteMode")
+                .and_then(|v| v.as_str())
+                .or_else(|| settings.get("commute_mode").map(|s| s.as_str()))
+                .unwrap_or("transit");
+            let commute_mode = match commute_mode {
+                "bike" => "bike",
+                "drive" => "drive",
+                _ => "transit",
+            };
             let wa_missing = job.get("work_address").and_then(|v| v.as_str()).unwrap_or("").is_empty();
             let run_res = run_ego_script_in_slot(
                 &state.slots,
@@ -2016,6 +2490,7 @@ pub async fn dispatch(
                     "homeAddress": home_address,
                     "homeCity": eff_city,
                     "defaultCityCode": baidu_city_code(&eff_city),
+                    "commuteMode": commute_mode,
                     "fetchMissing": wa_missing || body.get("forceAddress").and_then(|v| v.as_bool()).unwrap_or(false),
                 }),
                 60,
@@ -2027,7 +2502,7 @@ pub async fn dispatch(
             let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "items": [] }));
             let home_resolved = parsed.pointer("/homePt/addr").or_else(|| parsed.pointer("/homePt/name")).and_then(|v| v.as_str()).unwrap_or(home_address);
             let items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let enriched = build_commute_payload_and_calc(&items, home_address, home_resolved);
+            let enriched = build_commute_payload_and_calc(&items, home_address, home_resolved, commute_mode);
             if let Some(item) = enriched.first() {
                 let mut patch = Map::new();
                 if let Some(wa) = item.get("work_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
@@ -2081,6 +2556,40 @@ pub async fn dispatch(
             }
             let updated = score_and_store_job(&state, &job, false, false).await.unwrap_or(job);
             return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/ai-enrich$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let settings = state.db.get_settings();
+            if !is_llm_configured(&settings) {
+                return ApiResponse::err_payload(
+                    400,
+                    json!({
+                        "ok": false,
+                        "requires_llm": true,
+                        "error": "请先在设置中配置 AI 模型"
+                    }),
+                );
+            }
+            let run_web_search = body
+                .get("runWebSearch")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let force_intel_refresh = body
+                .get("forceIntelRefresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            return match enrich_stored_job(&state, &job, run_web_search, force_intel_refresh).await {
+                Ok(updated) => ApiResponse::ok(json!({
+                    "ok": true,
+                    "job": updated,
+                    "state": build_state_payload(&state)
+                })),
+                Err(e) => ApiResponse::err(502, e),
+            };
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/evaluate$").unwrap().captures(&pathname) {

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
-use crate::commute::calculate_bike_plus_metro_metrics;
+use crate::commute::calculate_commute_metrics;
 use crate::commute::CommuteInput;
 use crate::profiles::{get_job_profile_preset, matches_alias_lower, parse_keyword_list};
 use crate::scoring::{analyze_search_snippets, build_search_query};
@@ -837,6 +837,7 @@ pub fn build_commute_payload_and_calc(
     raw_items: &[Value],
     home_address: &str,
     home_resolved: &str,
+    commute_mode: &str,
 ) -> Vec<Value> {
     let now = crate::db::now_iso();
     raw_items
@@ -850,7 +851,7 @@ pub fn build_commute_payload_and_calc(
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
                     .unwrap_or_default();
-                calculate_bike_plus_metro_metrics(&CommuteInput {
+                calculate_commute_metrics(&CommuteInput {
                     distance_m: r.get("distanceM").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     total_sec: r.get("totalSec").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     walk_distance_m: r.get("walkDistanceM").and_then(|v| v.as_f64()).unwrap_or(0.0),
@@ -858,12 +859,12 @@ pub fn build_commute_payload_and_calc(
                     price_fen: r.get("priceFen").and_then(|v| v.as_f64()).unwrap_or(0.0),
                     straight_line_m: straight,
                     lines,
-                })
+                }, commute_mode)
             } else {
-                calculate_bike_plus_metro_metrics(&CommuteInput {
+                calculate_commute_metrics(&CommuteInput {
                     straight_line_m: straight,
                     ..Default::default()
-                })
+                }, commute_mode)
             };
 
             let mut item_obj = it.clone();

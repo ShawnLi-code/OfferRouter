@@ -219,14 +219,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)软件测试|测试工程师|测试开发|测开|AI测试|AI应用测试|大模型测试|模型评测|AI评测|^测试$|功能测试|自动化测试|接口测试|音频测试|语音测试|QA|Quality"),
             off_domain_pattern: None,
             taxonomy: qa_capability_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "voice_ai".to_string(),
-                label: "🎙️ 语音/外呼".to_string(),
-                keywords: vec![
-                    "外呼", "语音机器人", "智能音箱", "语音助手", "语音交互", "智能语音", "对话机器人",
-                    "全双工", "barge-in", "freeswitch", "sip", "voip", "asr", "tts", "vad", "wer", "cer", "音频测试", "声学",
-                ].into_iter().map(String::from).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "backend" => JobProfilePreset {
             key: "backend",
@@ -236,11 +229,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)后端|服务端|Java|Golang|Go开发|Python开发|Node\.?js|C\+\+后端|PHP|架构师|中间件|Backend"),
             off_domain_pattern: Some(r"(?i)销售|商务|BD|客服|市场调研|猎头|人事|行政|前台|美工|视频剪辑|外卖|配送|保安"),
             taxonomy: backend_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "high_conc".to_string(),
-                label: "⚡ 高并发/微服务".to_string(),
-                keywords: ["高并发", "微服务", "分布式", "kafka", "redis", "k8s"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "frontend" => JobProfilePreset {
             key: "frontend",
@@ -250,11 +239,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)前端|Web前端|React|Vue|TypeScript|H5|小程序|Electron|全栈|Frontend"),
             off_domain_pattern: Some(r"(?i)销售|商务|BD|客服|猎头|人事|行政|前台|美工|视频剪辑|自动驾驶路测|硬件测试"),
             taxonomy: frontend_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "ai_fe".to_string(),
-                label: "✨ AI前端/可视化".to_string(),
-                keywords: ["ai", "大模型", "streaming", "canvas", "webgl", "echarts"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "ai_algo" => JobProfilePreset {
             key: "ai_algo",
@@ -264,11 +249,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)大模型|LLM|AI工程师|AI应用|Agent|智能体|算法|NLP|CV|深度学习|机器学习|AIGC|多模态|推理优化"),
             off_domain_pattern: Some(r"(?i)电销|地推|客服专员|行政|前台|物流配送"),
             taxonomy: ai_algo_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "agent_rag".to_string(),
-                label: "🤖 Agent/RAG".to_string(),
-                keywords: ["agent", "智能体", "rag", "mcp", "langchain", "langgraph"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "product" => JobProfilePreset {
             key: "product",
@@ -278,11 +259,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)产品经理|产品专家|产品专员|产品策划|产品助理|Product\s*Manager|PM"),
             off_domain_pattern: Some(r"(?i)电话销售|保险代理|骑手|司机|工厂普工|家政"),
             taxonomy: product_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "ai_pm".to_string(),
-                label: "🧠 AI产品".to_string(),
-                keywords: ["ai", "大模型", "agent", "智能体", "llm", "aigc"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "ops_mkt" => JobProfilePreset {
             key: "ops_mkt",
@@ -292,11 +269,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)运营|新媒体|内容|投放|增长|品牌|市场|媒介|电商|主播|文案"),
             off_domain_pattern: Some(r"(?i)Java开发|C\+\+开发|嵌入式|硬件工程师|司机|快递"),
             taxonomy: ops_mkt_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "growth_roi".to_string(),
-                label: "📈 增长/投放".to_string(),
-                keywords: ["增长", "投放", "千川", "roi", "裂变", "私域"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "design" => JobProfilePreset {
             key: "design",
@@ -306,11 +279,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             title_positive_pattern: Some(r"(?i)UI|UX|UE|交互设计|视觉设计|平面设计|产品设计|体验设计|原画|动效"),
             off_domain_pattern: Some(r"(?i)Java开发|Python开发|测试工程师|销售|客服|人事"),
             taxonomy: design_taxonomy(),
-            default_smart_tags: vec![SmartTag {
-                id: "aigc_design".to_string(),
-                label: "🎨 AIGC设计".to_string(),
-                keywords: ["aigc", "midjourney", "comfyui", "stable diffusion", "ai辅助"].iter().map(|s| s.to_string()).collect(),
-            }],
+            default_smart_tags: vec![],
         },
         "custom" => JobProfilePreset {
             key: "custom",
@@ -359,20 +328,23 @@ pub fn company_risk_modes() -> Value {
     json!([
         {
             "key": "balanced",
-            "label": "大众平衡模式（推荐）",
-            "desc": "仅对驻场外包、培训贷/收费实训、参保异常、画饼/负面舆情提示风险；大厂、上市公司、国企与 HRBP 不扣风险分。"
+            "label": "通用企业背调（推荐）",
+            "desc": "重点核查主营业务、盈利/融资、团队规模、双休福利及欠薪/裁员/外包等真实口碑。"
         },
         {
             "key": "big_tech",
-            "label": "大厂 / 稳健优先",
-            "desc": "优先推荐已上市、中大规模或有规范融资的企业；对外包、极小微无融资公司及负面舆情加强提示。"
-        },
-        {
-            "key": "strict_bgcheck",
-            "label": "严背调避险模式",
-            "desc": "重点识别第三方背调、查个税/流水、央国企/银行金融及驻场外包，对强背调企业标红预警。"
+            "label": "大厂 / 稳健团队优先",
+            "desc": "优先关注已上市、中大型规范团队，对极小微无融资与外包驻场加强提示。"
         }
     ])
+}
+
+pub fn normalize_company_risk_mode(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "big_tech" => "big_tech",
+        // 历史数据库中的 strict_bgcheck 统一按新的通用企业背调处理。
+        _ => "balanced",
+    }
 }
 
 pub fn experience_mode_options() -> Value {
@@ -388,16 +360,34 @@ pub fn experience_mode_options() -> Value {
 
 pub fn llm_provider_presets() -> Value {
     json!([
-        { "key": "deepseek", "label": "DeepSeek 官方 (deepseek-chat)", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat" },
-        { "key": "siliconflow", "label": "硅基流动 SiliconFlow (DeepSeek-V3)", "base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3" },
-        { "key": "zhipu", "label": "智谱清言 BigModel (glm-4-flash)", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash" },
-        { "key": "qwen", "label": "阿里云百炼 DashScope (qwen-plus)", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus" },
-        { "key": "moonshot", "label": "Moonshot Kimi (moonshot-v1-8k)", "base_url": "https://api.moonshot.cn/v1", "model": "moonshot-v1-8k" },
-        { "key": "openai", "label": "OpenAI (gpt-4o-mini)", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini" },
-        { "key": "ollama", "label": "Ollama 本地模型 (qwen2.5:7b)", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b" },
+        { "key": "deepseek", "label": "DeepSeek 官方", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat" },
+        { "key": "siliconflow", "label": "硅基流动 SiliconFlow", "base_url": "https://api.siliconflow.cn/v1", "model": "deepseek-ai/DeepSeek-V3" },
+        { "key": "zhipu", "label": "智谱清言 BigModel", "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash" },
+        { "key": "qwen", "label": "阿里云百炼 DashScope", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen-plus" },
+        { "key": "moonshot", "label": "Moonshot Kimi", "base_url": "https://api.moonshot.cn/v1", "model": "moonshot-v1-8k" },
+        { "key": "openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini" },
+        { "key": "ollama", "label": "Ollama 本地模型", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b" },
         { "key": "commandcode", "label": "Command Code GOAT", "base_url": "https://api.commandcode.ai/provider/v1", "model": "deepseek/deepseek-v4.1-flash-fast" },
-        { "key": "custom", "label": "自定义 OpenAI-Compatible 接口", "base_url": "", "model": "" }
+        { "key": "custom", "label": "自定义 OpenAI 兼容接口", "base_url": "", "model": "" }
     ])
+}
+
+pub fn normalize_quick_greetings(value: &Value) -> String {
+    let items: Vec<String> = match value {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            .collect(),
+        Value::String(raw) => serde_json::from_str::<Vec<String>>(raw)
+            .unwrap_or_else(|_| parse_keyword_list(raw))
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let cleaned = dedup_strings(items.into_iter().filter(|s| !s.is_empty() && s.chars().count() <= 110));
+    serde_json::to_string(&cleaned.into_iter().take(3).collect::<Vec<_>>())
+        .unwrap_or_else(|_| "[]".to_string())
 }
 
 pub fn parse_keyword_list(raw: &str) -> Vec<String> {

@@ -226,6 +226,33 @@ try {
         .trim();
       const workAddress = (jobInfo.address || domAddress || "").trim();
       const areaDistrict = [cardVue.areaDistrict, cardVue.businessDistrict].filter(Boolean).join("·");
+      const normalizeTags = (list) => {
+        if (!Array.isArray(list)) return [];
+        return list
+          .map((x) => (typeof x === "string" ? x : x?.name || x?.label || x?.text || ""))
+          .map((x) => String(x).trim())
+          .filter(Boolean);
+      };
+      const domWelfare = [...document.querySelectorAll(
+        ".job-detail-box .job-tags span, .job-detail-box .welfare-tag, .job-detail-box .job-welfare span, .job-detail-box [class*='welfare'] span"
+      )].map((el) => (el.innerText || "").trim()).filter(Boolean);
+      const welfareTags = [...new Set([
+        ...normalizeTags(jobInfo.welfareList),
+        ...normalizeTags(brandComInfo.welfareList),
+        ...normalizeTags(cardVue.welfareList),
+        ...domWelfare,
+      ])].slice(0, 24);
+      const scheduleSources = [
+        brandComInfo.workTime,
+        brandComInfo.restTime,
+        jobInfo.workTime,
+        jobInfo.restTime,
+        jobInfo.workTimeDesc,
+      ].map((x) => String(x || "").trim()).filter(Boolean);
+      const scheduleLine = String(jdText || "").split(/\n+/).map((x) => x.trim()).find((line) =>
+        /双休|大小周|单休|排班|作息|工作时间|上班时间|弹性工作|不打卡/.test(line)
+      );
+      const workTimeHint = (scheduleSources[0] || scheduleLine || "").slice(0, 120);
 
       return {
         external_id: externalId,
@@ -248,6 +275,8 @@ try {
         education_req: jobInfo.degreeName || cardVue.jobDegree || "",
         jd_text: jdText,
         company_intro: companyIntro,
+        welfare_tags: welfareTags,
+        work_time_hint: workTimeHint,
         job_url: moreHref ? (moreHref.startsWith("http") ? moreHref : "https://www.zhipin.com" + moreHref) : location.href,
       };
     }, idx);

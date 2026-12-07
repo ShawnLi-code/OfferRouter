@@ -272,9 +272,10 @@ pub fn evaluate_job_risk(
     });
 
     let (is_scam, scam_reasons) = detect_scam_or_bait(job);
+    // strict_bgcheck 是旧版本设置，历史数据统一按 balanced 运行。
     let mode = match risk_mode {
-        "balanced" | "big_tech" | "strict_bgcheck" => risk_mode,
-        _ => "strict_bgcheck",
+        "big_tech" => "big_tech",
+        _ => "balanced",
     };
 
     if let Some(bl) = blacklisted {
@@ -307,7 +308,6 @@ pub fn evaluate_job_risk(
     let mut score: i64 = 10;
     let mut evidence: Vec<String> = vec!["基础分：10".to_string()];
 
-    let hit_bg = intel.and_then(|i| i.get("hit_background_check")).and_then(|v| v.as_bool()).unwrap_or(false);
     let intel_status = intel.and_then(|i| i.get("search_status")).and_then(|v| v.as_str()).unwrap_or("");
     let rep_neg: Vec<String> = intel
         .and_then(|i| i.get("reputation"))
@@ -325,138 +325,90 @@ pub fn evaluate_job_risk(
         .and_then(|i| i.get("credit"))
         .and_then(|c| c.get("insured_count"))
         .and_then(|v| v.as_i64());
-
-    if mode == "strict_bgcheck" {
-        if is_soe_or_finance || is_outsourcing {
-            score += 60;
-            let mut reasons = soe_finance_hits.clone();
-            reasons.extend(all_outsourcing_hits.iter().cloned());
-            reasons.truncate(5);
-            evidence.push(format!("+60：命中央国企/银行金融/驻场外包信号（{}）", reasons.join("、")));
+    let job_pain_hits = has_unnegated_keyword(
+        &combined_text,
+        &["欠薪", "拖欠工资", "劳动仲裁", "单休", "强制加班", "暴力裁员", "驻场外包", "外包"],
+    );
+    let mut worker_red_flags = rep_neg.clone();
+    for hit in job_pain_hits {
+        if !worker_red_flags.iter().any(|x| x == &hit) {
+            worker_red_flags.push(hit);
         }
+    }
+    let welfare_hits = extract_welfare_highlights(job);
 
-        if hit_bg {
-            score += 50;
-            let vendors: Vec<String> = intel
-                .and_then(|i| i.get("matched_vendors"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let sigs: Vec<String> = intel
-                .and_then(|i| i.get("matched_signals"))
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                .unwrap_or_default();
-            let mut parts = Vec::new();
-            if !vendors.is_empty() { parts.push(format!("机构：{}", vendors.join("、"))); }
-            if !sigs.is_empty() { parts.push(format!("实锤信号：{}", sigs.join("、"))); }
-            evidence.push(format!("+50：联网舆情实锤查个税或第三方背调（{}）", parts.join("；")));
-        } else if intel_status == "DONE" {
-            evidence.push("+0：联网补查未发现实锤第三方背调或查个税/社保记录".to_string());
-        } else if intel_status == "PENDING" || should_trigger_web_search(job).0 {
-            evidence.push("待补查：满足规模>=100人或融资>=A轮，建议执行联网背调补查".to_string());
+    if is_outsourcing {
+        score += 45;
+        let mut h = all_outsourcing_hits.clone();
+        h.truncate(5);
+        evidence.push(format!("+45：命中驻场外包/人力外派信号（{}）", h.join("、")));
+    }
+    if hype_cake_risk {
+        score += 25;
+        let mut h = fluff_hits.clone();
+        h.push("三不限/多叹号".to_string());
+        h.truncate(3);
+        evidence.push(format!("+25：JD 含画饼/三不限等风险特征（{}）", h.join("、")));
+    }
+    if !worker_red_flags.is_empty() {
+        let penalty = (15 * worker_red_flags.len() as i64).min(45);
+        score += penalty;
+        evidence.push(format!(
+            "+{penalty}：真实打工人负面槽点预警（{}）",
+            worker_red_flags.join("、")
+        ));
+    }
+    if !welfare_hits.is_empty() {
+        evidence.push(format!("✨ 福利线索：{}（仅作正向参考，不抵消欠薪/仲裁等硬风险）", welfare_hits.join("、")));
+    }
+    let low_insured = insured_count.map(|c| c <= 3).unwrap_or(false);
+    if !credit_warnings.is_empty() || low_insured {
+        let mut w = credit_warnings.clone();
+        if low_insured {
+            if let Some(c) = insured_count {
+                w.push(format!("参保仅{c}人"));
+            }
         }
+        w.truncate(3);
+        score += 15;
+        evidence.push(format!("+15：企业参保/实缴异常预警（{}）", w.join("、")));
+    }
+    if intel_status == "PENDING" && should_trigger_web_search(job).0 {
+        evidence.push("待补查：建议继续核查主营业务、融资与真实口碑".to_string());
+    }
 
-        if is_ipo {
-            score += 35;
-            evidence.push(format!("+35：已上市/IPO（{}）", if financing.is_empty() { "未知" } else { financing }));
-        } else if is_b_plus || scale_info.min >= 500 {
-            score += 25;
-            evidence.push(format!(
-                "+25：B轮及以上或500人以上（规模：{}，融资：{}）",
-                if scale_str.is_empty() { "未知" } else { scale_str },
-                if financing.is_empty() { "未知" } else { financing }
-            ));
-        } else if scale_info.min >= 100 && scale_info.min <= 499 {
-            score += 10;
-            evidence.push(format!("+10：100-499人规模（{scale_str}）"));
-        }
-
-        if is_hrbp_or_hh && !is_tech_direct {
-            score += 15;
-            evidence.push(format!("+15：招聘人为 HRBP/猎头（{recruiter}）"));
-        } else if is_tech_direct {
+    if mode == "big_tech" {
+        if is_ipo || is_b_plus || scale_info.min >= 500 {
             score -= 15;
-            evidence.push(format!("-15：招聘人为技术直招/老板（{recruiter}）"));
-        }
-
-        if !strict_jd_hits.is_empty() {
+            let tag = if !financing.is_empty() { financing } else if !scale_str.is_empty() { scale_str } else { "规范企业" };
+            evidence.push(format!("-15：大厂/已上市或中大规模稳健企业加分（{tag}）"));
+        } else if scale_info.max > 0 && scale_info.max <= 20 && !is_b_plus && !is_ipo && !is_outsourcing {
             score += 15;
-            evidence.push(format!("+15：JD含严格背调/大厂背景要求（{}）", strict_jd_hits.join("、")));
-        }
-        if !urgent_jd_hits.is_empty() {
-            score -= 10;
-            evidence.push(format!("-10：JD含急招/独立负责测试/0到1信号（{}）", urgent_jd_hits.join("、")));
+            evidence.push("+15：小微无融资团队（≤20人），建议面试核实稳定性".to_string());
         }
     } else {
-        if is_outsourcing {
-            score += 45;
-            let mut h = all_outsourcing_hits.clone();
-            h.truncate(5);
-            evidence.push(format!("+45：命中驻场外包/人力外派信号（{}）", h.join("、")));
-        }
-        if hype_cake_risk {
-            score += 25;
-            let mut h = fluff_hits.clone();
-            h.push("三不限/多叹号".to_string());
-            h.truncate(3);
-            evidence.push(format!("+25：JD 含画饼/三不限等风险特征（{}）", h.join("、")));
-        }
-        if !rep_neg.is_empty() {
-            score += 25;
-            evidence.push(format!("+25：职场负面舆情预警（{}）", rep_neg.join("、")));
-        }
-        let low_insured = insured_count.map(|c| c <= 3).unwrap_or(false);
-        if !credit_warnings.is_empty() || low_insured {
-            let mut w = credit_warnings.clone();
-            if low_insured {
-                if let Some(c) = insured_count {
-                    w.push(format!("参保仅{c}人"));
-                }
-            }
-            w.truncate(3);
-            score += 15;
-            evidence.push(format!("+15：企业参保/实缴异常预警（{}）", w.join("、")));
-        }
-
-        if mode == "big_tech" {
-            if is_ipo || is_b_plus || scale_info.min >= 500 {
-                score -= 15;
-                let tag = if !financing.is_empty() { financing } else if !scale_str.is_empty() { scale_str } else { "规范企业" };
-                evidence.push(format!("-15：大厂/已上市或中大规模稳健企业加分（{tag}）"));
-            } else if scale_info.max > 0 && scale_info.max <= 20 && !is_b_plus && !is_ipo && !is_outsourcing {
-                score += 15;
-                evidence.push("+15：小微无融资团队（≤20人），建议面试核实稳定性".to_string());
-            }
-        } else {
-            let mut attrs = Vec::new();
-            if is_ipo { attrs.push(format!("已上市({financing})")); }
-            else if is_b_plus { attrs.push(financing.to_string()); }
-            if scale_info.min >= 500 { attrs.push(format!("{scale_str}中大厂")); }
-            if is_soe_or_finance { attrs.push("国企/金融属性".to_string()); }
-            if !attrs.is_empty() {
-                evidence.push(format!("ℹ️ 企业属性：{}（平衡模式不计风控）", attrs.join(" / ")));
-            }
-        }
-
-        if hit_bg {
-            evidence.push("ℹ️ 背调提醒：舆情提及第三方背调或查个税（当前模式仅提示不扣分）".to_string());
+        let mut attrs = Vec::new();
+        if is_ipo { attrs.push(format!("已上市({financing})")); }
+        else if is_b_plus { attrs.push(financing.to_string()); }
+        if scale_info.min >= 500 { attrs.push(format!("{scale_str}中大厂")); }
+        if is_soe_or_finance { attrs.push("国企/金融属性".to_string()); }
+        if !attrs.is_empty() {
+            evidence.push(format!("ℹ️ 企业属性：{}（通用背调不计风控）", attrs.join(" / ")));
         }
     }
 
     let risk_score = score.clamp(0, 100);
     let mut zone = "GREEN";
     let mut recommended_track = match mode {
-        "strict_bgcheck" => "常规直投",
         "big_tech" => "大厂稳健_优先投递",
         _ => "企业稳健_常规直投",
     };
     if risk_score >= 60 {
         zone = "RED";
-        recommended_track = if mode == "strict_bgcheck" { "高背调或外包_谨慎核对" } else { "风险预警_谨慎核实" };
+        recommended_track = "风险预警_谨慎核实";
     } else if risk_score >= 30 {
         zone = "YELLOW";
-        recommended_track = if mode == "strict_bgcheck" { "建议探底确认" } else { "建议了解核实" };
+        recommended_track = "建议了解核实";
     }
 
     if let Some(in_val) = intel {
@@ -464,12 +416,6 @@ pub fn evaluate_job_risk(
         if !reg_name.is_empty() && reg_name != company {
             evidence.push(format!("🏢 工商全称核验：{reg_name}"));
         }
-    }
-    if hype_cake_risk && mode == "strict_bgcheck" {
-        let mut h = fluff_hits;
-        h.push("三不限/多叹号".to_string());
-        h.truncate(3);
-        evidence.push(format!("🍰 画饼/草台班子预警：JD含空洞画饼营销特征（{}），建议查验参保人数与实缴资本", h.join("、")));
     }
     if let Some(c) = intel.and_then(|i| i.get("credit")) {
         let est = c.get("established_year").and_then(|v| v.as_str()).unwrap_or("");
@@ -484,9 +430,6 @@ pub fn evaluate_job_risk(
         if !parts.is_empty() {
             evidence.push(format!("🏛️ 企业资质：{}", parts.join(" · ")));
         }
-    }
-    if !rep_neg.is_empty() && mode == "strict_bgcheck" {
-        evidence.push(format!("⚠️ 职场风评预警：命中 {}", rep_neg.join("、")));
     }
     if let Some(sum) = intel.and_then(|i| i.get("summary")).and_then(|v| v.as_str()) {
         if !sum.is_empty() {
@@ -511,7 +454,9 @@ pub fn evaluate_job_risk(
 }
 
 pub fn build_search_query(company_name: &str) -> String {
-    format!("\"{company_name}\" (背调 OR 个税 OR 流水 OR 离职证明)")
+    format!(
+        "\"{company_name}\" (主营业务 OR 核心产品 OR 营收 OR 盈利 OR 融资 OR 双休 OR 福利 OR 欠薪 OR 裁员 OR 外包)"
+    )
 }
 
 fn is_negated_search(text: &str, keyword: &str) -> bool {
@@ -565,7 +510,7 @@ fn extract_registered_name(company_name: &str, short_brand: &str, items: &[Value
         .unwrap_or_default()
 }
 
-fn analyze_credit_details(items: &[Value]) -> Value {
+pub fn analyze_credit_details(items: &[Value]) -> Value {
     let joined: String = items
         .iter()
         .map(|i| {
@@ -635,12 +580,294 @@ fn analyze_credit_details(items: &[Value]) -> Value {
     })
 }
 
+pub const COMPANY_REPORT_UNKNOWN: &str = "未知（未查到公开披露）";
+pub const COMPANY_REPORT_UNKNOWN_SHORT: &str = "未知";
+pub const COMPANY_REPORT_RAW_HINT: &str = "需配置 AI 模型提炼，可查看下方原始摘要或点击外链查询";
+
+pub fn extract_welfare_tags(job: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let arrays = [
+        job.get("welfare_tags").and_then(|v| v.as_array()),
+        job.pointer("/external_meta/welfare_tags").and_then(|v| v.as_array()),
+        job.pointer("/parsed/welfare_tags").and_then(|v| v.as_array()),
+    ];
+    for arr in arrays.into_iter().flatten() {
+        for v in arr {
+            if let Some(tag) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|x: &String| x == tag) {
+                    out.push(tag.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn detect_work_time_hint(job: &Value) -> String {
+    let explicit = job
+        .get("work_time_hint")
+        .or_else(|| job.pointer("/external_meta/work_time_hint"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !explicit.is_empty() {
+        return explicit.to_string();
+    }
+    let hay = format!(
+        "{}\n{}\n{}",
+        job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""),
+        job.get("company_intro").and_then(|v| v.as_str()).unwrap_or(""),
+        extract_welfare_tags(job).join(" ")
+    );
+    for hint in ["双休", "周末双休", "大小周", "单休", "弹性工作", "弹性上下班", "排班轮休"] {
+        if has_unnegated_keyword(&hay, &[hint]).len() > 0 {
+            return hint.to_string();
+        }
+    }
+    String::new()
+}
+
+pub fn extract_welfare_highlights(job: &Value) -> Vec<String> {
+    let mut out = extract_welfare_tags(job);
+    let hay = format!(
+        "{}\n{}\n{}",
+        job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""),
+        job.get("company_intro").and_then(|v| v.as_str()).unwrap_or(""),
+        out.join(" ")
+    );
+    let rules: &[(&str, &str)] = &[
+        ("双休", r"双休|周末双休|五天工作制"),
+        ("全额五险一金", r"全额五险一金|六险一金|公积金全额"),
+        ("弹性工作", r"弹性工作|弹性上下班|不打卡"),
+        ("餐补", r"餐补|餐饮补贴|免费三餐"),
+        ("年终奖", r"年终奖|13薪|14薪|15薪|16薪"),
+    ];
+    for (label, pat) in rules {
+        if Regex::new(pat).unwrap().is_match(&hay) && !out.iter().any(|x| x == label) {
+            out.push((*label).to_string());
+        }
+    }
+    out
+}
+
+fn extract_job_red_flags(job: &Value) -> Vec<String> {
+    let hay = format!(
+        "{}\n{}\n{}",
+        job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""),
+        job.get("company_intro").and_then(|v| v.as_str()).unwrap_or(""),
+        extract_welfare_tags(job).join(" ")
+    );
+    has_unnegated_keyword(
+        &hay,
+        &["欠薪", "拖欠工资", "劳动仲裁", "单休", "强制加班", "裁员", "驻场外包", "外包"],
+    )
+}
+
+fn safe_source_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().unwrap_or("").is_empty() {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+fn report_sources(intel: Option<&Value>) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(items) = intel.and_then(|i| i.get("snippets")).and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(url) = item
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(safe_source_url)
+            else {
+                continue;
+            };
+            if !seen.insert(url.clone()) {
+                continue;
+            }
+            let kind = match item.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                "business" | "welfare" | "credit" | "reputation" => {
+                    item.get("kind").and_then(|v| v.as_str()).unwrap_or("reputation")
+                }
+                _ => "reputation",
+            };
+            out.push(json!({
+                "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("公开检索结果"),
+                "url": url,
+                "kind": kind,
+            }));
+            if out.len() >= 8 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn build_raw_company_report(job: &Value, intel: Option<&Value>) -> Value {
+    let company_intro = job
+        .get("company_intro")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let business = if company_intro.is_empty() {
+        COMPANY_REPORT_RAW_HINT.to_string()
+    } else {
+        company_intro.chars().take(180).collect::<String>()
+    };
+    let financing = job.get("financing").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let profitability = if financing.is_empty() {
+        COMPANY_REPORT_RAW_HINT.to_string()
+    } else {
+        format!("公开融资阶段：{financing}（盈利与营收数据需 AI 提炼或查看原始外链）")
+    };
+    let scale = job.get("scale").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let insured = intel
+        .and_then(|i| i.pointer("/credit/insured_count"))
+        .and_then(|v| v.as_i64());
+    let team_size = match (scale.is_empty(), insured) {
+        (false, Some(n)) => format!("{scale}；工商参保 {n} 人"),
+        (false, None) => scale.to_string(),
+        (true, Some(n)) => format!("工商参保 {n} 人"),
+        (true, None) => COMPANY_REPORT_RAW_HINT.to_string(),
+    };
+    let work_time = detect_work_time_hint(job);
+    let work_schedule = if work_time.is_empty() {
+        COMPANY_REPORT_RAW_HINT.to_string()
+    } else {
+        work_time
+    };
+    let welfare_tags = extract_welfare_tags(job);
+    let welfare = if welfare_tags.is_empty() {
+        COMPANY_REPORT_RAW_HINT.to_string()
+    } else {
+        welfare_tags.join("、")
+    };
+    let mut highlights = extract_welfare_highlights(job);
+    if !financing.is_empty() {
+        highlights.push(format!("融资阶段：{financing}"));
+    }
+    if !scale.is_empty() {
+        highlights.push(format!("团队规模：{scale}"));
+    }
+    highlights.truncate(8);
+    let mut red_flags: Vec<String> = intel
+        .and_then(|i| i.pointer("/reputation/negative_tags"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    if let Some(warns) = intel.and_then(|i| i.pointer("/credit/warnings")).and_then(|v| v.as_array()) {
+        for w in warns {
+            if let Some(s) = w.as_str() {
+                if !red_flags.iter().any(|x| x == s) {
+                    red_flags.push(s.to_string());
+                }
+            }
+        }
+    }
+    for flag in extract_job_red_flags(job) {
+        if !red_flags.iter().any(|x| x == &flag) {
+            red_flags.push(flag);
+        }
+    }
+    red_flags.truncate(8);
+
+    json!({
+        "generated_by": "raw",
+        "business": business,
+        "profitability": profitability,
+        "team_size": team_size,
+        "work_schedule": work_schedule,
+        "welfare": welfare,
+        "highlights": highlights,
+        "red_flags": red_flags,
+        "sources": report_sources(intel),
+        "updated_at": crate::db::now_iso(),
+    })
+}
+
+pub fn normalize_company_report(report: Option<&Value>, generated_by: &str) -> Value {
+    let is_llm = generated_by == "llm";
+    let text_field = |key: &str, fallback: &str| -> String {
+        report
+            .and_then(|r| r.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    let string_array = |key: &str| -> Vec<String> {
+        report
+            .and_then(|r| r.get(key))
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .take(8)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let sources: Vec<Value> = report
+        .and_then(|r| r.get("sources"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let url = item.get("url").and_then(|v| v.as_str()).and_then(safe_source_url)?;
+                    let kind = match item.get("kind").and_then(|v| v.as_str()).unwrap_or("") {
+                        "business" | "welfare" | "credit" | "reputation" => {
+                            item.get("kind").and_then(|v| v.as_str()).unwrap_or("reputation")
+                        }
+                        _ => "reputation",
+                    };
+                    Some(json!({
+                        "title": item.get("title").and_then(|v| v.as_str()).unwrap_or("公开检索结果"),
+                        "url": url,
+                        "kind": kind,
+                    }))
+                })
+                .take(10)
+                .collect()
+        })
+        .unwrap_or_default();
+    let updated_at = report
+        .and_then(|r| r.get("updated_at"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(crate::db::now_iso);
+    json!({
+        "generated_by": if is_llm { "llm" } else { "raw" },
+        "business": text_field("business", COMPANY_REPORT_UNKNOWN),
+        "profitability": text_field("profitability", COMPANY_REPORT_UNKNOWN),
+        "team_size": text_field("team_size", COMPANY_REPORT_UNKNOWN),
+        "work_schedule": text_field(
+            "work_schedule",
+            if is_llm { COMPANY_REPORT_UNKNOWN_SHORT } else { COMPANY_REPORT_RAW_HINT },
+        ),
+        "welfare": text_field(
+            "welfare",
+            if is_llm { COMPANY_REPORT_UNKNOWN_SHORT } else { COMPANY_REPORT_RAW_HINT },
+        ),
+        "highlights": string_array("highlights"),
+        "red_flags": string_array("red_flags"),
+        "sources": sources,
+        "updated_at": updated_at,
+    })
+}
+
 pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
-    let (credit_items, bg_items, rep_items, explicit_reg) = if let Some(arr) = input.as_array() {
-        (arr.clone(), arr.clone(), arr.clone(), String::new())
+    let (credit_items, biz_items, bg_items, rep_items, explicit_reg) = if let Some(arr) = input.as_array() {
+        (arr.clone(), arr.clone(), arr.clone(), arr.clone(), String::new())
     } else {
         (
             input.get("creditItems").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
+            input.get("bizItems").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
             input.get("bgItems").or_else(|| input.get("items")).and_then(|v| v.as_array()).cloned().unwrap_or_default(),
             input.get("repItems").and_then(|v| v.as_array()).cloned().unwrap_or_default(),
             input.get("registeredName").and_then(|v| v.as_str()).unwrap_or("").to_string(),
@@ -650,6 +877,7 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
     let mut all_items = Vec::new();
     all_items.extend(bg_items.iter().cloned());
     all_items.extend(credit_items.iter().cloned());
+    all_items.extend(biz_items.iter().cloned());
     all_items.extend(rep_items.iter().cloned());
 
     let short_name = extract_short_brand(company_name);
@@ -664,22 +892,14 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
         .filter(|t| t.chars().count() >= 2)
         .collect();
 
-    let mut matched_vendors: Vec<String> = Vec::new();
-    let mut matched_signals: Vec<String> = Vec::new();
+    let matched_vendors: Vec<String> = Vec::new();
+    let matched_signals: Vec<String> = Vec::new();
     let mut rep_tags: Vec<String> = Vec::new();
+    let mut positive_tags: Vec<String> = Vec::new();
     let mut has_danger_rep = false;
     let mut relevant_snippets: Vec<Value> = Vec::new();
     let mut seen_urls = HashSet::new();
 
-    const STRONG_SIGNALS: &[&str] = &[
-        "查个税", "个税app", "个人所得税app", "共享屏幕", "查社保",
-        "核薪", "银行流水", "工资流水", "薪资流水", "流水截图", "社保参保截图", "录屏",
-    ];
-    const WEAK_SIGNALS: &[&str] = &["背调", "离职证明", "背景调查"];
-    const VENDORS: &[&str] = &[
-        "八方锦程", "全景求是", "i背调", "太和鼎信",
-        "人人背调", "知了背调", "较真背调", "第三方背调", "背调公司",
-    ];
     let rep_rules: &[(&str, bool, &str)] = &[
         ("欠薪/拖欠工资", true, r"欠薪|拖欠工资|没发工资|发不出工资|克扣工资"),
         ("劳动仲裁/纠纷", true, r"劳动仲裁|劳动纠纷|违法解除|失信被执行|经营异常|限高"),
@@ -687,7 +907,24 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
         ("裁员/缩编预警", false, r"大裁员|暴力裁员|变相裁员|裁员"),
         ("外包/驻场依赖", false, r"外包|驻场|依赖华为|产教融合|劳务派遣"),
     ];
-    let weak_ctx_re = Regex::new(r"严格|委托|第三方|要求|查|必须|发offer前|入职前|要背调|做背调").unwrap();
+    let positive_rules: &[(&str, &str)] = &[
+        ("双休", r"双休|周末双休|五天工作制"),
+        ("全额五险一金", r"全额五险一金|六险一金|五险一金全额|公积金全额"),
+        ("弹性工作", r"弹性工作|弹性上下班|不打卡"),
+        ("餐补", r"餐补|餐饮补贴|免费三餐|包吃"),
+        ("年终奖", r"年终奖|13薪|14薪|15薪|16薪"),
+    ];
+    let mut kind_by_url: HashMap<String, &'static str> = HashMap::new();
+    for it in &credit_items {
+        if let Some(u) = it.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
+            kind_by_url.entry(u.to_string()).or_insert("credit");
+        }
+    }
+    for it in &biz_items {
+        if let Some(u) = it.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
+            kind_by_url.entry(u.to_string()).or_insert("business");
+        }
+    }
 
     for item in &all_items {
         let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
@@ -700,24 +937,7 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
         if !mentions { continue; }
 
         let mut item_hit = false;
-        for &v in VENDORS {
-            if t_low.contains(&v.to_lowercase()) && !is_negated_search(&text, v) {
-                if !matched_vendors.iter().any(|x| x == v) { matched_vendors.push(v.to_string()); }
-                item_hit = true;
-            }
-        }
-        for &sig in STRONG_SIGNALS {
-            if t_low.contains(&sig.to_lowercase()) && !is_negated_search(&text, sig) {
-                if !matched_signals.iter().any(|x| x == sig) { matched_signals.push(sig.to_string()); }
-                item_hit = true;
-            }
-        }
-        for &weak in WEAK_SIGNALS {
-            if t_low.contains(&weak.to_lowercase()) && !is_negated_search(&text, weak) && weak_ctx_re.is_match(&text) {
-                if !matched_signals.iter().any(|x| x == weak) { matched_signals.push(weak.to_string()); }
-                item_hit = true;
-            }
-        }
+        let mut item_positive = false;
         for &(tag, is_danger, pat) in rep_rules {
             let re = Regex::new(pat).unwrap();
             if let Some(m) = re.find(&text) {
@@ -728,15 +948,33 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
                 }
             }
         }
+        for &(tag, pat) in positive_rules {
+            let re = Regex::new(pat).unwrap();
+            if let Some(m) = re.find(&text) {
+                if !is_negated_search(&text, m.as_str()) {
+                    if !positive_tags.iter().any(|x| x == tag) { positive_tags.push(tag.to_string()); }
+                    item_hit = true;
+                    item_positive = true;
+                }
+            }
+        }
 
         let dedup_key = if !url_str.is_empty() { url_str.to_string() } else { title.to_string() };
         if !seen_urls.contains(&dedup_key) && (item_hit || relevant_snippets.len() < 6) {
             seen_urls.insert(dedup_key);
+            let guessed_kind = if item_positive {
+                "welfare"
+            } else if let Some(k) = kind_by_url.get(url_str) {
+                *k
+            } else {
+                "reputation"
+            };
             relevant_snippets.push(json!({
                 "title": title,
                 "snippet": snippet,
                 "url": url_str,
                 "matched": item_hit,
+                "kind": guessed_kind,
             }));
         }
     }
@@ -755,7 +993,6 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
         .collect();
 
     let credit = analyze_credit_details(if relevant_credit.is_empty() { &relevant_snippets } else { &relevant_credit });
-    let hit = !matched_vendors.is_empty() || matched_signals.iter().any(|s| STRONG_SIGNALS.contains(&s.as_str()));
     let shell_risk = credit.get("shell_risk").and_then(|v| v.as_bool()).unwrap_or(false);
     let credit_warns = credit.get("warnings").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
     let health_level = if has_danger_rep || shell_risk {
@@ -780,8 +1017,7 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
         if let Some(c) = ins { p.push(format!("参保{c}人")); }
         summary_parts.push(p.join("·"));
     }
-    if !matched_vendors.is_empty() { summary_parts.push(format!("命中背调机构：{}", matched_vendors.join("、"))); }
-    if !matched_signals.is_empty() { summary_parts.push(format!("查验信号：{}", matched_signals.join("、"))); }
+    if !positive_tags.is_empty() { summary_parts.push(format!("福利线索：{}", positive_tags.join("、"))); }
     if !rep_tags.is_empty() { summary_parts.push(format!("职场风评预警：{}", rep_tags.join("、"))); }
     if credit_warns > 0 {
         let w_strs: Vec<String> = credit.get("warnings").and_then(|v| v.as_array())
@@ -791,22 +1027,23 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
     }
     if summary_parts.is_empty() {
         summary_parts.push(if !relevant_snippets.is_empty() {
-            "已查工商与职场讨论，暂未见第三方背调、欠薪或重大异常".to_string()
+            "已查工商、主营业务与职场讨论，暂未见欠薪或重大异常".to_string()
         } else {
-            "公开搜索未见明确背调/查个税流水或负面舆情记录".to_string()
+            "公开搜索未见主营业务、融资或福利口碑的明确披露".to_string()
         });
     }
 
     relevant_snippets.truncate(8);
     json!({
         "registered_name": detected_full,
-        "hit_background_check": hit,
+        "hit_background_check": false,
         "matched_vendors": matched_vendors,
         "matched_signals": matched_signals,
         "credit": credit,
         "reputation": {
             "health_level": health_level,
             "negative_tags": rep_tags,
+            "positive_tags": positive_tags,
         },
         "snippets": relevant_snippets,
         "summary": summary_parts.join("；"),

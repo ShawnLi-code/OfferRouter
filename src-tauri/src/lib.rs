@@ -20,10 +20,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{NaiveTime, Timelike};
+use rand::Rng;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder};
 
-use crate::api::{dispatch, find_chrome_executable, run_daily_patrol, AppState, EventSink, NoopEventSink};
+use crate::api::{
+    dispatch, find_chrome_executable, run_daily_patrol, sync_boss_chats_once, AppState, EventSink,
+    NoopEventSink,
+};
 use crate::db::{today_date_str, Database};
 use crate::ego::resolve_ego_browser_binary;
 
@@ -139,6 +144,150 @@ fn spawn_daily_patrol_scheduler(state: Arc<AppState>) {
                 );
                 let _ = state.db.set_setting("last_daily_check_date", &today);
                 let _ = state.db.set_setting("last_daily_check_summary", &summary);
+            }
+        }
+    });
+}
+
+pub fn parse_hhmm(value: &str) -> Option<NaiveTime> {
+    chrono::NaiveTime::parse_from_str(value.trim(), "%H:%M").ok()
+}
+
+pub fn is_within_reply_active_hours(range: &str, now: NaiveTime) -> bool {
+    let Some((start_raw, end_raw)) = range.split_once('-') else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (parse_hhmm(start_raw), parse_hhmm(end_raw)) else {
+        return false;
+    };
+    if start <= end {
+        now >= start && now <= end
+    } else {
+        now >= start || now <= end
+    }
+}
+
+pub fn reply_sync_interval_minutes(raw: &str) -> i64 {
+    raw.trim().parse::<i64>().unwrap_or(15).max(5)
+}
+
+pub fn reply_sync_due(settings: &std::collections::HashMap<String, String>, now: chrono::DateTime<chrono::Utc>, jitter: f64) -> bool {
+    let interval = reply_sync_interval_minutes(
+        settings
+            .get("reply_sync_interval_min")
+            .map(|s| s.as_str())
+            .unwrap_or("15"),
+    );
+    let last = settings
+        .get("last_reply_sync_at")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let Some(last) = last else {
+        return true;
+    };
+    let Ok(last_at) = chrono::DateTime::parse_from_rfc3339(last) else {
+        return true;
+    };
+    let due_secs = (interval as f64 * 60.0 * jitter.clamp(0.85, 1.15)).round() as i64;
+    now.signed_duration_since(last_at.with_timezone(&chrono::Utc))
+        .num_seconds()
+        >= due_secs
+}
+
+fn slot_is_idle(summary: &Value) -> bool {
+    summary.is_null() || summary.get("busy").and_then(|v| v.as_bool()) == Some(false)
+}
+
+pub fn spawn_reply_sync_scheduler(state: Arc<AppState>) {
+    tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            let settings = state.db.get_settings();
+            if settings.get("reply_sync_enabled").map(|s| s.as_str()) != Some("true") {
+                continue;
+            }
+            let active_hours = settings
+                .get("reply_sync_active_hours")
+                .map(|s| s.as_str())
+                .unwrap_or("09:00-21:30");
+            let now_local = chrono::Local::now();
+            let now_time = NaiveTime::from_hms_opt(
+                now_local.hour(),
+                now_local.minute(),
+                now_local.second(),
+            )
+            .unwrap_or_else(|| NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+            if !is_within_reply_active_hours(active_hours, now_time) {
+                continue;
+            }
+            if !slot_is_idle(&state.slots.get_active_summary()) {
+                continue;
+            }
+            let jitter = rand::thread_rng().gen_range(0.85_f64..=1.15_f64);
+            if !reply_sync_due(&settings, chrono::Utc::now(), jitter) {
+                continue;
+            }
+            let mode = settings
+                .get("reply_sync_mode")
+                .map(|s| s.as_str())
+                .unwrap_or("incremental");
+            let mode = if mode == "full" { "full" } else { "incremental" };
+            let pid = state
+                .db
+                .get_setting("active_profile_id")
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    state
+                        .db
+                        .get_tracks()
+                        .first()
+                        .and_then(|t| t.get("profile_id"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| db::DEFAULT_PROFILE_ID.to_string());
+            state.log_event(
+                &format!(
+                    "⏰ 自动同步岗位回复（{}，账号 {}）",
+                    if mode == "full" { "全量" } else { "增量" },
+                    pid
+                ),
+                "info",
+            );
+            let now = db::now_iso();
+            match sync_boss_chats_once(&state, &pid, mode).await {
+                Ok(result) if result.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") => {
+                    let summary = "自动同步触发 Boss 安全验证，已暂停等待人工处理";
+                    let _ = state.db.set_setting("last_reply_sync_at", &now);
+                    let _ = state.db.set_setting("last_reply_sync_summary", summary);
+                    state.emit_event("verify-required", result);
+                    state.log_event(summary, "warn");
+                }
+                Ok(result) => {
+                    let summary = format!(
+                        "{}：抓取 {} 个会话，新增匹配 {}，更新 {}，新回复事件 {}",
+                        if mode == "full" { "全量同步" } else { "增量同步" },
+                        result.get("fetchedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                        result.get("syncedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                        result.get("updatedCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                        result.get("newEventsCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    );
+                    let _ = state.db.set_setting("last_reply_sync_at", &now);
+                    let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                    state.emit_event(
+                        "state-updated",
+                        json!({ "reason": "reply-sync-scheduler", "summary": summary, "mode": mode }),
+                    );
+                    state.log_event(&summary, "info");
+                }
+                Err(e) => {
+                    let summary = format!("自动同步岗位回复失败：{e}");
+                    let _ = state.db.set_setting("last_reply_sync_at", &now);
+                    let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                    state.log_event(&summary, "warn");
+                }
             }
         }
     });
@@ -515,7 +664,8 @@ pub fn run() {
             let state = Arc::new(AppState::new(db.clone(), sink));
             app.manage(state.clone());
 
-            spawn_daily_patrol_scheduler(state);
+            spawn_daily_patrol_scheduler(state.clone());
+            spawn_reply_sync_scheduler(state);
 
             if create_main_window(&handle, None).is_err() {
                 let fallback_dir = db.data_dir.join(format!("webview2-fallback-{}", std::process::id()));

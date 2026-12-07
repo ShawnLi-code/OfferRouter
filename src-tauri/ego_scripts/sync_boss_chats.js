@@ -1,7 +1,8 @@
 const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 const profileId = __ARGS__.profileId || "Profile 1";
-const maxItems = Number(__ARGS__.maxItems || 60);
+const maxItems = Number(__ARGS__.maxItems || 300);
 const handOffOnVerify = Boolean(__ARGS__.handOffOnVerify !== false);
+const syncMode = String(__ARGS__.mode || "incremental") === "full" ? "full" : "incremental";
 
 const task = await taskSpace("boss-sync-chats-" + Date.now(), { profileId });
 let handedOff = false;
@@ -34,7 +35,8 @@ try {
     process.exit(0);
   }
 
-  for (let s = 0; s < 3; s++) {
+  const scrollRounds = syncMode === "full" ? 20 : 3;
+  for (let s = 0; s < scrollRounds; s++) {
     await page.evaluate(() => {
       const box = document.querySelector(".user-list, .chat-user, .geek-list");
       if (box) box.scrollTop += 600;
@@ -42,7 +44,7 @@ try {
     await page.waitForTimeout(700);
   }
 
-  const chats = await page.evaluate((limit) => {
+  const chats = await page.evaluate(({ limit, syncMode }) => {
     const nodes = [...document.querySelectorAll(".user-list .friend-content, .chat-user .friend-content, li.friend-content, .geek-item, [class*='friend-item']")];
     const seen = new Set();
     const out = [];
@@ -62,6 +64,9 @@ try {
       const lastMsg = String(vueData.lastText || vueData.lastMsg || el.querySelector(".last-msg-text")?.innerText || "").trim();
       const externalId = String(vueData.encryptJobId || "").trim();
       const hrReplied = vueData.lastIsSelf === false || vueData.lastIsSelf === 0;
+      const unreadCount = Number(vueData.unreadCount || 0);
+      const relationType = Number(vueData.relationType || 0);
+      if (syncMode === "incremental" && !(unreadCount > 0 || hrReplied || relationType === 1)) continue;
       const lines = (el.innerText || "").split(/\n+/).map((x) => x.trim()).filter(Boolean);
       const key = (externalId || (companyName + "|" + jobTitle + "|" + recruiterName)).toLowerCase();
       if (!companyName && !lines.length) continue;
@@ -78,13 +83,13 @@ try {
         recruiter_name: recruiterName,
         last_msg: lastMsg,
         hr_replied: hrReplied,
-        unread_count: Number(vueData.unreadCount || 0),
-        relation_type: Number(vueData.relationType || 0),
+        unread_count: unreadCount,
+        relation_type: relationType,
         raw_text: lines.join(" | ").slice(0, 140),
       });
     }
     return out;
-  }, maxItems);
+  }, { limit: maxItems, syncMode });
 
   const stageKeys = { INTERVIEW: [], EXCHANGED: [], NOT_INTERESTED: [] };
   const tabDefs = [
@@ -162,7 +167,7 @@ try {
   }
 
   await task.finish({ keep: [] });
-  console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", chats }));
+  console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", mode: syncMode, chats }));
 } finally {
   if (!handedOff) {
     await task.finish({ keep: [] }).catch(() => {});

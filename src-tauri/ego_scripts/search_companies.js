@@ -33,8 +33,8 @@ try {
       .trim();
 
     const q1 = shortBrand && shortBrand.length >= 2 && shortBrand !== name
-      ? `("${name}" OR "${shortBrand}") (爱企查 OR 天眼查 OR 企查查 OR 有限公司)`
-      : `"${name}" (爱企查 OR 天眼查 OR 企查查 OR 有限公司)`;
+      ? `("${name}" OR "${shortBrand}") (爱企查 OR 天眼查 OR 企查查 OR 参保人数 OR 融资)`
+      : `"${name}" (爱企查 OR 天眼查 OR 企查查 OR 参保人数 OR 融资)`;
     const r1 = await queryBaidu(q1);
     if (r1.blocked) { results[name] = { query: q1, blocked: true }; break; }
 
@@ -56,11 +56,11 @@ try {
       ? `("${registeredName}" OR "${name}"${shortBrand.length >= 2 ? ` OR "${shortBrand}"` : ""})`
       : (shortBrand && shortBrand.length >= 2 && shortBrand !== name ? `("${name}" OR "${shortBrand}")` : `"${name}"`);
 
-    const q2 = `${entityExpr} (背调 OR 背景调查 OR 个税 OR 流水 OR 离职证明 OR 社保截图)`;
+    const q2 = `${entityExpr} (主营业务 OR 核心产品 OR 营收 OR 盈利 OR 融资 OR 商业模式)`;
     const r2 = await queryBaidu(q2);
     if (r2.blocked) { results[name] = { query: q2, blocked: true }; break; }
 
-    const q3 = `${entityExpr} (知乎 OR 看准 OR 脉脉 OR 欠薪 OR 拖欠工资 OR 裁员 OR PUA OR 外包)`;
+    const q3 = `${entityExpr} (知乎 OR 脉脉 OR 看准 OR 双休 OR 福利 OR 加班 OR 欠薪 OR 裁员 OR 外包)`;
     const r3 = await queryBaidu(q3);
     if (r3.blocked) { results[name] = { query: q3, blocked: true }; break; }
 
@@ -69,8 +69,9 @@ try {
       blocked: false,
       registeredName,
       creditItems: r1.items,
-      bgItems: r2.items,
+      bizItems: r2.items,
       repItems: r3.items,
+      bgItems: [],
     };
     if (i < companies.length - 1) {
       await page.waitForTimeout(randDelay(1200, 2000));

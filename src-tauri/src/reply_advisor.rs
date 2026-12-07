@@ -484,10 +484,16 @@ pub async fn generate_contextual_replies(
     settings: &HashMap<String, String>,
     custom_hint: &str,
 ) -> Value {
-    let base = build_fallback_replies(job, resume, messages, custom_hint);
     if !is_llm_configured(settings) {
-        return base;
+        return json!({
+            "used_llm": false,
+            "requires_llm": true,
+            "intent_label": "未配置 AI 模型",
+            "strategy_tip": "配置 AI 模型后可结合对话记录实时生成高情商回复；未配置时可直接手写或选用个人常用语。",
+            "templates": []
+        });
     }
+    let base = build_fallback_replies(job, resume, messages, custom_hint);
 
     let endpoint = build_chat_completions_url(
         settings.get("llm_base_url").map(|s| s.as_str()).unwrap_or(""),

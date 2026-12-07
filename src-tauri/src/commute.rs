@@ -19,17 +19,53 @@ pub struct CommuteInput {
     pub lines: Vec<String>,
 }
 
-pub fn calculate_bike_plus_metro_metrics(input: &CommuteInput) -> Value {
-    let safe_total = input.total_sec.max(0.0);
-    let safe_walk_m = input.walk_distance_m.max(0.0);
-    let safe_walk_sec = input.walk_sec.max(0.0);
-    let safe_dist_m = input.distance_m.max(0.0);
-    let safe_straight_m = input.straight_line_m.max(0.0);
+pub fn normalize_commute_mode(raw: &str) -> &'static str {
+    match raw.trim().to_lowercase().as_str() {
+        "bike" => "bike",
+        "drive" => "drive",
+        _ => "transit",
+    }
+}
 
-    if safe_straight_m > 65_000.0 && safe_total == 0.0 {
-        let straight_km = (safe_straight_m / 1000.0).round() as i64;
+fn commute_tier(minutes: Option<i64>) -> (&'static str, &'static str) {
+    match minutes {
+        Some(m) if m <= 35 => ("NEAR", "极近优选"),
+        Some(m) if m <= 55 => ("MODERATE", "通勤适中"),
+        Some(m) if m <= 75 => ("FAR", "偏远较累"),
+        Some(_) => ("EXTREME", "极远劝退"),
+        None => ("UNKNOWN", "待测算"),
+    }
+}
+
+fn distance_km(meters: f64) -> f64 {
+    ((meters.max(0.0) / 1000.0) * 10.0).round() / 10.0
+}
+
+fn cleaned_lines(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in lines {
+        let clean = line
+            .find('(')
+            .map(|idx| line[..idx].trim())
+            .unwrap_or_else(|| line.trim());
+        if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+            out.push(clean.to_string());
+        }
+    }
+    out
+}
+
+pub fn calculate_commute_metrics(input: &CommuteInput, mode: &str) -> Value {
+    let mode = normalize_commute_mode(mode);
+    let straight_m = input.straight_line_m.max(0.0);
+    let route_total_sec = input.total_sec.max(0.0);
+    let route_distance_m = input.distance_m.max(0.0);
+
+    if straight_m > 65_000.0 && route_total_sec == 0.0 {
+        let straight_km = (straight_m / 1000.0).round() as i64;
         return json!({
             "status": "DONE",
+            "mode": mode,
             "effective_min": 999,
             "bike_metro_min": Value::Null,
             "walk_metro_min": Value::Null,
@@ -37,6 +73,7 @@ pub fn calculate_bike_plus_metro_metrics(input: &CommuteInput) -> Value {
             "prefer_direct_bike": false,
             "distance_km": straight_km,
             "bike_access_km": 0,
+            "walk_distance_m": 0,
             "price_yuan": 0,
             "metro_lines": [],
             "saved_min": 0,
@@ -46,126 +83,113 @@ pub fn calculate_bike_plus_metro_metrics(input: &CommuteInput) -> Value {
         });
     }
 
-    let transit_only_sec = (safe_total - safe_walk_sec).max(0.0);
-    let bike_access_sec = if safe_walk_m < 350.0 {
-        safe_walk_sec
-    } else {
-        (safe_walk_m / 3.333).round() + 180.0
-    };
-    let bike_metro_min = if safe_total > 0.0 {
-        Some((((transit_only_sec + bike_access_sec) / 60.0).round() as i64).max(5))
-    } else {
-        None
-    };
-    let walk_metro_min = if safe_total > 0.0 {
-        Some(((safe_total / 60.0).round() as i64).max(5))
-    } else {
-        None
-    };
+    let line_names = cleaned_lines(&input.lines);
+    let walk_distance_m = input.walk_distance_m.max(0.0);
+    let price_yuan = (input.price_fen.max(0.0) / 100.0).round() as i64;
 
-    let est_road_bike_m = if safe_straight_m > 0.0 {
-        (safe_straight_m * 1.28).round()
-    } else {
-        safe_dist_m
-    };
-    let direct_bike_min = if est_road_bike_m > 0.0 && est_road_bike_m <= 9000.0 {
-        Some((((est_road_bike_m / 216.0).round() as i64) + 2).max(4))
-    } else {
-        None
-    };
-
-    let prefer_direct_bike = match direct_bike_min {
-        Some(dbm) => match bike_metro_min {
-            None => true,
-            Some(bmm) => dbm <= 24 || dbm < bmm,
-        },
-        None => false,
-    };
-
-    let effective_min = if prefer_direct_bike {
-        direct_bike_min
-    } else {
-        bike_metro_min.or(direct_bike_min)
-    };
-
-    let (tier, tier_label) = match effective_min {
-        Some(m) if m <= 35 => ("NEAR", "极近优选"),
-        Some(m) if m <= 55 => ("MODERATE", "通勤适中"),
-        Some(m) if m <= 75 => ("FAR", "偏远较累"),
-        Some(_) => ("EXTREME", "极远劝退"),
-        None => ("UNKNOWN", "待测算"),
-    };
-
-    let mut line_names: Vec<String> = Vec::new();
-    for l in &input.lines {
-        let clean = match l.find('(') {
-            Some(idx) => l[..idx].trim(),
-            None => l.trim(),
-        };
-        if !clean.is_empty() && !line_names.iter().any(|x| x == clean) {
-            line_names.push(clean.to_string());
+    let (effective_min, distance_m, summary, transit_min, bike_min, drive_min) = match mode {
+        "bike" => {
+            let road_m = if route_distance_m > 0.0 {
+                route_distance_m
+            } else {
+                straight_m * 1.28
+            };
+            let minutes = if route_total_sec > 0.0 {
+                ((route_total_sec / 60.0).round() as i64).max(4)
+            } else if road_m > 0.0 {
+                ((road_m / 250.0).round() as i64 + 2).max(4)
+            } else {
+                0
+            };
+            let minutes_opt = if minutes > 0 { Some(minutes) } else { None };
+            let text = if minutes > 0 {
+                format!("骑行约 {minutes} 分钟 · {} km", distance_km(road_m))
+            } else {
+                "暂无路线数据".to_string()
+            };
+            (minutes_opt, road_m, text, None, minutes_opt, None)
         }
-    }
-
-    let base_dist = if safe_dist_m > 0.0 { safe_dist_m } else { est_road_bike_m };
-    let distance_km = ((base_dist / 1000.0) * 10.0).round() / 10.0;
-    let bike_access_km = ((safe_walk_m / 1000.0) * 10.0).round() / 10.0;
-    let price_yuan = (input.price_fen / 100.0).round() as i64;
-    let saved_min = match (walk_metro_min, bike_metro_min) {
-        (Some(w), Some(b)) => (w - b).max(0),
-        _ => 0,
-    };
-
-    let summary = if prefer_direct_bike {
-        if let Some(dbm) = direct_bike_min {
-            let direct_km = ((est_road_bike_m / 1000.0) * 10.0).round() / 10.0;
-            let mut s = format!("全程骑单车约 {dbm} 分钟（约 {direct_km} km）");
-            if let Some(bmm) = bike_metro_min {
+        "drive" => {
+            let road_m = if route_distance_m > 0.0 {
+                route_distance_m
+            } else {
+                straight_m * 1.35
+            };
+            let minutes = if route_total_sec > 0.0 {
+                ((route_total_sec / 60.0).round() as i64).max(5)
+            } else if road_m > 0.0 {
+                ((road_m / 1000.0 * 1.8).round() as i64 + 5).max(5)
+            } else {
+                0
+            };
+            let minutes_opt = if minutes > 0 { Some(minutes) } else { None };
+            let text = if minutes > 0 {
+                format!("驾车约 {minutes} 分钟 · {} km", distance_km(road_m))
+            } else {
+                "暂无路线数据".to_string()
+            };
+            (minutes_opt, road_m, text, None, None, minutes_opt)
+        }
+        _ => {
+            let minutes = if route_total_sec > 0.0 {
+                Some(((route_total_sec / 60.0).round() as i64).max(5))
+            } else {
+                None
+            };
+            let road_m = if route_distance_m > 0.0 {
+                route_distance_m
+            } else {
+                straight_m * 1.2
+            };
+            let text = if let Some(minutes) = minutes {
+                let mut detail = Vec::new();
                 if !line_names.is_empty() {
-                    s.push_str(&format!("；单车+地铁约 {bmm} 分钟（{}）", line_names.join("→")));
+                    detail.push(line_names.join("→"));
                 }
-            }
-            s
-        } else {
-            "暂无路线数据".to_string()
+                if walk_distance_m > 0.0 {
+                    detail.push(format!("步行 {} m", walk_distance_m.round() as i64));
+                }
+                if price_yuan > 0 {
+                    detail.push(format!("¥{price_yuan}"));
+                }
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", detail.join(" · "))
+                };
+                format!(
+                    "地铁/公交约 {minutes} 分钟 · {} km{suffix}",
+                    distance_km(road_m)
+                )
+            } else {
+                "暂无路线数据".to_string()
+            };
+            (minutes, road_m, text, minutes, None, None)
         }
-    } else if let Some(bmm) = bike_metro_min {
-        let line_part = if line_names.is_empty() {
-            "地铁/公交".to_string()
-        } else {
-            line_names.join("→")
-        };
-        let price_part = if price_yuan > 0 {
-            format!(" · ¥{price_yuan}")
-        } else {
-            String::new()
-        };
-        let save_part = if saved_min >= 3 {
-            format!("（比纯步行省 {saved_min} 分钟）")
-        } else {
-            String::new()
-        };
-        format!(
-            "单车+地铁约 {bmm} 分钟 · {distance_km} km（单车接驳 {bike_access_km} km + {line_part}{price_part}）{save_part}"
-        )
-    } else {
-        "暂无路线数据".to_string()
     };
 
+    let (tier, tier_label) = commute_tier(effective_min);
     json!({
         "status": if effective_min.is_some() { "DONE" } else { "NO_ROUTE" },
+        "mode": mode,
         "effective_min": effective_min,
-        "bike_metro_min": bike_metro_min,
-        "walk_metro_min": walk_metro_min,
-        "direct_bike_min": direct_bike_min,
-        "prefer_direct_bike": prefer_direct_bike,
-        "distance_km": distance_km,
-        "bike_access_km": bike_access_km,
-        "price_yuan": price_yuan,
-        "metro_lines": line_names,
-        "saved_min": saved_min,
+        "bike_metro_min": Value::Null,
+        "walk_metro_min": transit_min,
+        "direct_bike_min": bike_min,
+        "drive_min": drive_min,
+        "prefer_direct_bike": mode == "bike" && bike_min.is_some(),
+        "distance_km": distance_km(distance_m),
+        "bike_access_km": if mode == "transit" { distance_km(walk_distance_m) } else { 0.0 },
+        "walk_distance_m": walk_distance_m,
+        "price_yuan": if mode == "transit" { price_yuan } else { 0 },
+        "metro_lines": if mode == "transit" { line_names } else { Vec::<String>::new() },
+        "saved_min": 0,
         "tier": tier,
         "tier_label": tier_label,
         "summary": summary,
     })
+}
+
+pub fn calculate_bike_plus_metro_metrics(input: &CommuteInput) -> Value {
+    calculate_commute_metrics(input, "transit")
 }

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::api::{dispatch, AppState, NoopEventSink};
-use crate::commute::{calculate_bike_plus_metro_metrics, CommuteInput};
-use crate::db::Database;
+use crate::commute::{calculate_commute_metrics, CommuteInput};
+use crate::db::{is_timestamp_fresh, Database};
 use crate::matcher::{
     evaluate_job_eligibility, fact_guard_check, is_voice_outbound_job, match_resume_to_job,
     parse_experience_years, parse_salary_range_k, pick_greeting_by_template_style,
@@ -18,14 +18,16 @@ use crate::platform_sync::{
     should_advance_status,
 };
 use crate::profiles::{
-    contains_ascii_token_boundary, find_boss_city_by_code, find_boss_city_by_name,
-    get_job_profile_preset, matches_smart_tag, parse_keyword_list, parse_smart_tags,
+    company_risk_modes, contains_ascii_token_boundary, find_boss_city_by_code,
+    find_boss_city_by_name, get_job_profile_preset, llm_provider_presets, matches_smart_tag,
+    normalize_company_risk_mode, normalize_quick_greetings, parse_keyword_list, parse_smart_tags,
     serialize_profile_presets, SmartTag,
 };
-use crate::reply_advisor::build_fallback_replies;
+use crate::reply_advisor::{build_fallback_replies, generate_contextual_replies};
 use crate::scoring::{
-    analyze_search_snippets, detect_scam_or_bait, evaluate_job_risk, has_unnegated_keyword,
-    parse_scale_range, should_trigger_web_search,
+    analyze_credit_details, analyze_search_snippets, build_raw_company_report,
+    detect_scam_or_bait, evaluate_job_risk, has_unnegated_keyword, parse_scale_range,
+    should_trigger_web_search,
 };
 use crate::updater::{compare_semver, select_release_asset_for_platform};
 
@@ -40,6 +42,39 @@ fn make_temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+    use std::io::Read;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .ok();
+    let mut data = Vec::new();
+    let mut expected_len: Option<usize> = None;
+    let mut buf = [0u8; 8192];
+    loop {
+        let read = stream.read(&mut buf).unwrap_or(0);
+        if read == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..read]);
+        if expected_len.is_none() {
+            if let Some(header_end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..header_end]);
+                let content_len = headers.lines().find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                });
+                expected_len = Some(header_end + 4 + content_len.unwrap_or(0));
+            }
+        }
+        if expected_len.map(|len| data.len() >= len).unwrap_or(false) || data.len() > 2_000_000 {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
+
 #[test]
 fn test_profiles_presets_and_city_lookups() {
     let presets = serialize_profile_presets();
@@ -49,7 +84,51 @@ fn test_profiles_presets_and_city_lookups() {
     let backend = get_job_profile_preset("backend");
     assert!(!backend.taxonomy.is_empty());
     let qa = get_job_profile_preset("qa_ai");
-    assert!(!qa.default_smart_tags.is_empty());
+    assert!(qa.default_smart_tags.is_empty());
+    for preset in &presets {
+        assert_eq!(preset["defaultSmartTags"], json!([]));
+    }
+
+    let modes = company_risk_modes();
+    assert_eq!(modes.as_array().unwrap().len(), 2);
+    assert_eq!(modes[0]["label"], "通用企业背调（推荐）");
+    assert_eq!(modes[1]["key"], "big_tech");
+    assert_eq!(normalize_company_risk_mode("strict_bgcheck"), "balanced");
+    assert_eq!(normalize_company_risk_mode(" STRICT_BGCHECK "), "balanced");
+    assert_eq!(normalize_company_risk_mode("big_tech"), "big_tech");
+
+    let providers = llm_provider_presets();
+    let provider_arr = providers.as_array().unwrap();
+    assert!(provider_arr.iter().all(|p| {
+        let label = p["label"].as_str().unwrap_or("");
+        !label.contains('(') && !label.contains('（')
+    }));
+    let provider_labels: Vec<&str> = provider_arr
+        .iter()
+        .filter_map(|p| p["label"].as_str())
+        .collect();
+    for expected in [
+        "DeepSeek 官方",
+        "硅基流动 SiliconFlow",
+        "智谱清言 BigModel",
+        "阿里云百炼 DashScope",
+        "Moonshot Kimi",
+        "OpenAI",
+        "Ollama 本地模型",
+        "Command Code GOAT",
+        "自定义 OpenAI 兼容接口",
+    ] {
+        assert!(
+            provider_labels.contains(&expected),
+            "missing provider label {expected}"
+        );
+    }
+    let goat = provider_arr
+        .iter()
+        .find(|p| p["key"] == "commandcode")
+        .expect("Command Code GOAT must remain available");
+    assert_eq!(goat["base_url"], "https://api.commandcode.ai/provider/v1");
+    assert_eq!(goat["model"], "deepseek/deepseek-v4.1-flash-fast");
 
     assert_eq!(find_boss_city_by_code("101280600").unwrap().name, "深圳");
     assert_eq!(find_boss_city_by_name("深圳市").unwrap().code, "101280600");
@@ -79,24 +158,726 @@ fn test_profiles_smart_tags_and_ascii_boundary() {
 }
 
 #[test]
-fn test_commute_bike_plus_metro_metrics() {
-    let near = calculate_bike_plus_metro_metrics(&CommuteInput {
-        distance_m: 3200.0,
-        total_sec: 1500.0,
-        walk_distance_m: 1400.0,
-        walk_sec: 1000.0,
-        price_fen: 200.0,
-        straight_line_m: 2600.0,
-        lines: vec!["3号线".into()],
-    });
-    assert_eq!(near["status"], "DONE");
-    assert_eq!(near["prefer_direct_bike"], true);
+fn test_commute_three_modes_and_extreme_distance() {
+    let input = CommuteInput {
+        distance_m: 14_200.0,
+        total_sec: 2520.0,
+        walk_distance_m: 480.0,
+        walk_sec: 420.0,
+        price_fen: 500.0,
+        straight_line_m: 11_800.0,
+        lines: vec!["3号线".into(), "5号线".into()],
+    };
+    let transit = calculate_commute_metrics(&input, "transit");
+    assert_eq!(transit["status"], "DONE");
+    assert_eq!(transit["mode"], "transit");
+    assert_eq!(transit["prefer_direct_bike"], false);
+    assert_eq!(transit["effective_min"], 42);
+    assert!(transit["summary"].as_str().unwrap().starts_with("地铁/公交约 42 分钟"));
+    assert!(!transit["summary"].as_str().unwrap().contains("单车"));
+    assert!(transit["summary"].as_str().unwrap().contains("3号线→5号线"));
+    assert!(transit["summary"].as_str().unwrap().contains("步行 480 m"));
+    assert!(transit["summary"].as_str().unwrap().contains("¥5"));
+    assert_eq!(transit["price_yuan"], 5);
+    assert_eq!(transit["walk_distance_m"], 480.0);
 
-    let extreme = calculate_bike_plus_metro_metrics(&CommuteInput {
-        straight_line_m: 95_000.0,
-        ..Default::default()
-    });
+    let bike = calculate_commute_metrics(
+        &CommuteInput {
+            straight_line_m: 3_750.0,
+            ..Default::default()
+        },
+        "bike",
+    );
+    assert_eq!(bike["mode"], "bike");
+    assert!(bike["summary"].as_str().unwrap().starts_with("骑行约"));
+    assert!(bike["effective_min"].as_i64().unwrap() >= 4);
+
+    let drive = calculate_commute_metrics(
+        &CommuteInput {
+            distance_m: 16_500.0,
+            total_sec: 1680.0,
+            straight_line_m: 12_000.0,
+            ..Default::default()
+        },
+        "drive",
+    );
+    assert_eq!(drive["mode"], "drive");
+    assert_eq!(drive["effective_min"], 28);
+    assert!(drive["summary"].as_str().unwrap().starts_with("驾车约 28 分钟"));
+
+    let extreme = calculate_commute_metrics(
+        &CommuteInput {
+            straight_line_m: 95_000.0,
+            ..Default::default()
+        },
+        "transit",
+    );
     assert_eq!(extreme["tier"], "EXTREME");
+
+    let fallback = calculate_commute_metrics(&input, "plane");
+    assert_eq!(fallback["mode"], "transit");
+}
+
+#[test]
+fn test_company_report_raw_llm_rubric_and_greeting_guard() {
+    let job = json!({
+        "job_title": "自动化测试工程师",
+        "company_name": "星云科技",
+        "financing": "B轮",
+        "scale": "100-499人",
+        "company_intro": "专注企业协同与智能客服软件",
+        "jd_text": "负责 Python 自动化与接口测试，周末双休，五险一金全额，有餐补。",
+        "welfare_tags": ["双休", "五险一金"],
+        "work_time_hint": "9:30-18:30 双休"
+    });
+    let intel = json!({
+        "credit": { "insured_count": 42, "warnings": ["实缴偏低"] },
+        "reputation": { "negative_tags": ["欠薪/拖欠工资"] },
+        "snippets": [
+            { "title": "主营业务", "snippet": "企业协同软件", "url": "https://example.com/biz", "kind": "business" },
+            { "title": "员工福利", "snippet": "双休餐补", "url": "https://example.com/welfare", "kind": "welfare" }
+        ]
+    });
+    let report = build_raw_company_report(&job, Some(&intel));
+    assert_eq!(report["generated_by"], "raw");
+    assert_eq!(report["business"], "专注企业协同与智能客服软件");
+    assert!(report["team_size"].as_str().unwrap().contains("参保 42 人"));
+    assert!(report["work_schedule"].as_str().unwrap().contains("双休"));
+    assert!(report["welfare"].as_str().unwrap().contains("双休"));
+    assert!(report["red_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap_or("").contains("欠薪")));
+    assert_eq!(report["sources"].as_array().unwrap().len(), 2);
+
+    let no_evidence = build_raw_company_report(&json!({ "company_name": "空壳信息公司" }), None);
+    assert_eq!(
+        no_evidence["business"],
+        "需配置 AI 模型提炼，可查看下方原始摘要或点击外链查询"
+    );
+    assert_eq!(
+        no_evidence["work_schedule"],
+        "需配置 AI 模型提炼，可查看下方原始摘要或点击外链查询"
+    );
+    assert_eq!(no_evidence["sources"], json!([]));
+
+    let credit = analyze_credit_details(&[json!({
+        "title": "爱企查-星云科技有限公司",
+        "snippet": "成立于2019年，注册资本1000万人民币，实缴资本800万人民币，参保人数42人，天眼查评分 88"
+    })]);
+    assert_eq!(credit["established_year"], "2019");
+    assert_eq!(credit["registered_capital"], "1000万人民币");
+    assert_eq!(credit["paid_capital"], "800万人民币");
+    assert_eq!(credit["insured_count"], 42);
+    assert_eq!(credit["third_party_score"], 88);
+    assert_eq!(credit["shell_risk"], false);
+
+    let resume = json!({
+        "candidate_name": "候选人",
+        "years_label": "3年",
+        "skills": ["Python", "Playwright"],
+        "summary": "负责企业协同软件的自动化与接口测试",
+        "experiences": [{ "company": "星云科技", "period": "2022-至今" }],
+        "projects": [],
+        "education": [],
+        "raw_text": "星云科技 3年 Python Playwright"
+    });
+    let base = json!({
+        "rubric": { "core_responsibility": 32, "skill_match": 25, "business_seniority": 15 },
+        "match_score": 99,
+        "match_verdict": "值得沟通",
+        "match_reason": "职责与自动化测试经历高度对应",
+        "matched_points": ["接口自动化"],
+        "gap_points": ["团队规模待确认"],
+        "greeting": "你好，我在星云科技做Python自动化测试3年，方便了解下团队目前的业务方向吗？",
+        "probe_questions": ["团队目前几位测试？", "双休和加班情况如何？", "接口自动化占比多少？"],
+        "company_report": {
+            "generated_by": "llm",
+            "business": "",
+            "profitability": "B轮融资",
+            "team_size": "100-499人",
+            "work_schedule": "双休",
+            "welfare": "五险一金全额",
+            "highlights": ["双休"],
+            "red_flags": [],
+            "sources": [{ "title": "官网", "url": "https://example.com/biz", "kind": "business" }],
+            "updated_at": "2026-01-01T00:00:00Z"
+        }
+    });
+    let parsed = crate::llm::parse_enrichment_content(&base.to_string(), &resume, "mock-model")
+        .expect("valid enrichment payload");
+    assert_eq!(parsed["match_score"], 72);
+    assert_eq!(parsed["greeting_fact_guard"]["passed"], true);
+    assert!(!parsed["greeting"].as_str().unwrap().is_empty());
+    assert_eq!(parsed["company_report"]["business"], "未知（未查到公开披露）");
+    assert_eq!(parsed["company_report"]["generated_by"], "llm");
+
+    let normalized_missing = crate::scoring::normalize_company_report(
+        Some(&json!({
+            "business": "企业协同软件",
+            "profitability": "",
+            "team_size": "参保 12 人",
+            "sources": [
+                { "title": "非法协议", "url": "javascript:alert(1)", "kind": "business" },
+                { "title": "相对地址", "url": "/relative", "kind": "business" },
+                { "title": "合法外链", "url": "https://example.com/report", "kind": "welfare" }
+            ]
+        })),
+        "llm",
+    );
+    assert_eq!(normalized_missing["work_schedule"], "未知");
+    assert_eq!(normalized_missing["welfare"], "未知");
+    assert_eq!(normalized_missing["profitability"], "未知（未查到公开披露）");
+    let normalized_sources = normalized_missing["sources"].as_array().unwrap();
+    assert_eq!(normalized_sources.len(), 1);
+    assert_eq!(normalized_sources[0]["url"], "https://example.com/report");
+
+    let mut fabricated = base;
+    fabricated["greeting"] = json!("我在字节跳动有限公司做Rust开发5年经验，想聊聊。");
+    let guarded = crate::llm::parse_enrichment_content(&fabricated.to_string(), &resume, "mock")
+        .expect("rubric remains valid");
+    assert_eq!(guarded["greeting"], "");
+    assert_eq!(guarded["greeting_fact_guard"]["passed"], false);
+    assert!(guarded["greeting_fact_guard"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap_or("").contains("年限") || v.as_str().unwrap_or("").contains("公司")));
+}
+
+#[test]
+fn test_fetch_models_url_parser_and_api_fallback_route() {
+    assert_eq!(
+        crate::llm::build_models_url("https://api.example.com/v1/chat/completions"),
+        "https://api.example.com/v1/models"
+    );
+    let models = crate::llm::parse_models_response(
+        r#"{"data":[{"id":"z-model"},{"id":"a-model"},{"id":"z-model"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(models, vec!["a-model", "z-model"]);
+
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let read = stream.read(&mut buf).unwrap_or(0);
+        let request = String::from_utf8_lossy(&buf[..read]).to_string();
+        let body = r#"{"data":[{"id":"b-model"},{"id":"a-model"}]}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        request
+    });
+
+    let tmp = make_temp_dir("fetch_models_api");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    db.set_setting(
+        "llm_base_url",
+        &format!("http://{addr}/v1/chat/completions"),
+    )
+    .unwrap();
+    db.set_setting("llm_api_key", "db-secret").unwrap();
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let result = rt.block_on(dispatch(
+        state,
+        "POST",
+        "/api/settings/fetch-models",
+        &json!({ "base_url": "", "api_key": "******" }).to_string(),
+    ));
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /v1/models "), "{request}");
+    assert!(
+        request.to_lowercase().contains("authorization: bearer db-secret"),
+        "{request}"
+    );
+    assert_eq!(result.status, 200, "{:?}", result.body);
+    assert_eq!(result.body["models"], json!(["a-model", "b-model"]));
+
+    let empty_tmp = make_temp_dir("fetch_models_missing_key");
+    let empty_db = Arc::new(Database::open_in_dir(&empty_tmp).unwrap());
+    let empty_state = Arc::new(AppState::new(empty_db, Arc::new(NoopEventSink)));
+    let missing = rt.block_on(dispatch(
+        empty_state,
+        "POST",
+        "/api/settings/fetch-models",
+        "{}",
+    ));
+    assert_eq!(missing.status, 400);
+    assert!(missing.body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("API Key"));
+
+    let _ = fs::remove_dir_all(&tmp);
+    let _ = fs::remove_dir_all(&empty_tmp);
+}
+
+#[test]
+fn test_quick_greetings_scheduler_and_freshness_helpers() {
+    let normalized = normalize_quick_greetings(&json!([
+        "第一条",
+        "第二条",
+        "第二条",
+        "第三条",
+        "第四条"
+    ]));
+    let values: Vec<String> = serde_json::from_str(&normalized).unwrap();
+    assert_eq!(values, vec!["第一条", "第二条", "第三条"]);
+
+    let nine = chrono::NaiveTime::from_hms_opt(9, 0, 0).unwrap();
+    let late = chrono::NaiveTime::from_hms_opt(22, 0, 0).unwrap();
+    assert!(crate::is_within_reply_active_hours("09:00-21:30", nine));
+    assert!(!crate::is_within_reply_active_hours("09:00-21:30", late));
+    assert!(crate::is_within_reply_active_hours("22:00-06:00", late));
+    assert_eq!(crate::reply_sync_interval_minutes("1"), 5);
+    assert_eq!(crate::reply_sync_interval_minutes("15"), 15);
+
+    let now = chrono::Utc::now();
+    let mut settings = HashMap::new();
+    settings.insert("reply_sync_interval_min".to_string(), "10".to_string());
+    settings.insert(
+        "last_reply_sync_at".to_string(),
+        (now - chrono::Duration::minutes(9)).to_rfc3339(),
+    );
+    assert!(!crate::reply_sync_due(&settings, now, 1.0));
+    settings.insert(
+        "last_reply_sync_at".to_string(),
+        (now - chrono::Duration::minutes(11)).to_rfc3339(),
+    );
+    assert!(crate::reply_sync_due(&settings, now, 1.0));
+
+    let fresh = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let stale = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+    assert!(is_timestamp_fresh(&fresh, 7 * 24 * 60 * 60));
+    assert!(!is_timestamp_fresh(&stale, 7 * 24 * 60 * 60));
+}
+
+#[test]
+fn test_db_strict_bgcheck_migration_and_company_report_cache() {
+    let tmp = make_temp_dir("db_company_report_cache");
+    let normalized = crate::db::normalize_company_name("星云科技有限公司");
+    {
+        let db = Database::open_in_dir(&tmp).unwrap();
+        db.set_setting("company_risk_mode", "strict_bgcheck").unwrap();
+        let report = json!({
+            "generated_by": "raw",
+            "business": "企业协同软件",
+            "profitability": "B轮融资",
+            "team_size": "100-499人",
+            "work_schedule": "双休",
+            "welfare": "五险一金",
+            "highlights": ["双休"],
+            "red_flags": [],
+            "sources": [{ "title": "Boss", "url": "https://www.zhipin.com", "kind": "business" }],
+            "updated_at": "2026-12-07T00:00:00Z"
+        });
+        let (id, is_new) = db
+            .upsert_job(&json!({
+                "external_id": "cache-job-1",
+                "job_title": "测试工程师",
+                "company_name": "星云科技有限公司",
+                "welfare_tags": ["双休", "餐补"],
+                "work_time_hint": "9:30-18:30",
+                "intel_json": { "company_report": report }
+            }))
+            .unwrap();
+        assert!(is_new);
+        let saved = db.get_job_by_id(id).unwrap();
+        assert_eq!(saved["welfare_tags"], json!(["双休", "餐补"]));
+        assert_eq!(saved["work_time_hint"], "9:30-18:30");
+        assert_eq!(
+            saved["intel_json"]["company_report"]["business"],
+            "企业协同软件"
+        );
+        assert_eq!(
+            saved["external_meta"]["welfare_tags"],
+            json!(["双休", "餐补"])
+        );
+    }
+
+    let db = Database::open_in_dir(&tmp).unwrap();
+    assert_eq!(
+        db.get_setting("company_risk_mode").as_deref(),
+        Some("balanced"),
+        "legacy strict_bgcheck must migrate to balanced"
+    );
+
+    let fresh_at = (chrono::Utc::now() - chrono::Duration::days(6)).to_rfc3339();
+    db.upsert_company_intel(&json!({
+        "company_name": "星云科技有限公司",
+        "normalized_company": normalized,
+        "search_status": "OK",
+        "snippets": [{ "title": "业务", "snippet": "企业协同", "url": "https://example.com/biz" }],
+        "company_report": {
+            "generated_by": "llm",
+            "business": "企业协同软件",
+            "profitability": "B轮",
+            "team_size": "100-499人",
+            "work_schedule": "双休",
+            "welfare": "五险一金",
+            "highlights": [],
+            "red_flags": [],
+            "sources": [],
+            "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "searched_at": fresh_at
+    }))
+    .unwrap();
+    let cached = db
+        .get_fresh_company_report(&normalized, 7 * 24 * 60 * 60)
+        .expect("6-day-old report must be reusable");
+    assert_eq!(cached["generated_by"], "llm");
+    assert_eq!(cached["business"], "企业协同软件");
+
+    let stale_at = (chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339();
+    db.upsert_company_intel(&json!({
+        "company_name": "星云科技有限公司",
+        "normalized_company": normalized,
+        "search_status": "OK",
+        "company_report": {
+            "generated_by": "llm",
+            "business": "企业协同软件",
+            "profitability": "B轮",
+            "team_size": "100-499人",
+            "work_schedule": "双休",
+            "welfare": "五险一金",
+            "highlights": [],
+            "red_flags": [],
+            "sources": [],
+            "updated_at": "2026-12-07T00:00:00Z"
+        },
+        "searched_at": stale_at
+    }))
+    .unwrap();
+    assert!(
+        db.get_fresh_company_report(&normalized, 7 * 24 * 60 * 60)
+            .is_none(),
+        "8-day-old report must be treated as stale"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_settings_contract_and_ai_enrich_requires_llm() {
+    let tmp = make_temp_dir("settings_ai_enrich_contract");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let init = dispatch(state.clone(), "GET", "/api/state", "").await;
+        assert_eq!(init.status, 200);
+        assert_eq!(init.body["settings"]["user_quick_greetings"], "[]");
+        assert_eq!(init.body["settings"]["commute_mode"], "transit");
+        assert_eq!(init.body["settings"]["reply_sync_enabled"], "false");
+        assert_eq!(init.body["settings"]["reply_sync_interval_min"], "15");
+        assert_eq!(init.body["settings"]["reply_sync_mode"], "incremental");
+        assert_eq!(init.body["settings"]["reply_sync_active_hours"], "09:00-21:30");
+        assert_eq!(init.body["settings"]["auto_ai_enrich_on_scrape"], "true");
+
+        let saved = dispatch(
+            state.clone(),
+            "POST",
+            "/api/settings",
+            &json!({
+                "user_quick_greetings": ["常用语一", "常用语二", "常用语三", "第四条"],
+                "commute_mode": "drive",
+                "reply_sync_interval_min": "1",
+                "reply_sync_mode": "full",
+                "company_risk_mode": "strict_bgcheck"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(saved.status, 200);
+        let quick = saved.body["state"]["settings"]["user_quick_greetings"]
+            .as_str()
+            .unwrap();
+        let quick_arr: Vec<String> = serde_json::from_str(quick).unwrap();
+        assert_eq!(quick_arr, vec!["常用语一", "常用语二", "常用语三"]);
+        assert_eq!(saved.body["state"]["settings"]["commute_mode"], "drive");
+        assert_eq!(
+            saved.body["state"]["settings"]["reply_sync_interval_min"],
+            "5"
+        );
+        assert_eq!(saved.body["state"]["settings"]["reply_sync_mode"], "full");
+        assert_eq!(
+            saved.body["state"]["settings"]["company_risk_mode"],
+            "balanced"
+        );
+
+        let imp = dispatch(
+            state.clone(),
+            "POST",
+            "/api/jobs/import",
+            &json!({
+                "runWebSearch": false,
+                "jobs": [{
+                    "external_id": "no-llm-1",
+                    "job_title": "自动化测试工程师",
+                    "company_name": "星云科技有限公司",
+                    "city": "深圳",
+                    "salary_range": "15-22K",
+                    "company_intro": "专注企业协同与智能客服软件",
+                    "jd_text": "负责 Python 自动化与接口测试，周末双休，五险一金全额。",
+                    "welfare_tags": ["双休", "五险一金"],
+                    "work_time_hint": "9:30-18:30 双休"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        let job = &imp.body["jobs"][0];
+        let job_id = job["id"].as_i64().unwrap();
+        assert_eq!(job["welfare_tags"], json!(["双休", "五险一金"]));
+        assert_eq!(job["work_time_hint"], "9:30-18:30 双休");
+        assert_eq!(job["match"]["greeting_templates"], json!([]));
+        assert_eq!(job["custom_greeting"], "");
+
+        let state_payload = dispatch(state.clone(), "GET", "/api/state", "").await;
+        let slim = state_payload.body["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == job_id)
+            .unwrap();
+        assert_eq!(slim["welfare_tags"], json!(["双休", "五险一金"]));
+        assert_eq!(slim["ai_enriched"], false);
+        assert_eq!(slim["company_report_ready"], true);
+
+        let detail = dispatch(state.clone(), "GET", &format!("/api/jobs/{job_id}"), "").await;
+        assert_eq!(detail.status, 200);
+        assert_eq!(
+            detail.body["intel"]["company_report"]["generated_by"],
+            "raw"
+        );
+        assert_eq!(
+            detail.body["intel"]["company_report"]["business"],
+            "专注企业协同与智能客服软件"
+        );
+        assert_eq!(
+            detail.body["intel"]["company_report"]["work_schedule"],
+            "9:30-18:30 双休"
+        );
+
+        let enrich = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{job_id}/ai-enrich"),
+            "{}",
+        )
+        .await;
+        assert_eq!(enrich.status, 400);
+        assert_eq!(
+            enrich.body,
+            json!({
+                "ok": false,
+                "requires_llm": true,
+                "error": "请先在设置中配置 AI 模型"
+            })
+        );
+
+        let suggest = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{job_id}/chat/suggest"),
+            &json!({ "messages": [{ "sender": "HR", "text": "方便发一份简历吗" }] }).to_string(),
+        )
+        .await;
+        assert_eq!(suggest.status, 200);
+        assert_eq!(
+            suggest.body["advice"],
+            json!({
+                "used_llm": false,
+                "requires_llm": true,
+                "intent_label": "未配置 AI 模型",
+                "strategy_tip": "配置 AI 模型后可结合对话记录实时生成高情商回复；未配置时可直接手写或选用个人常用语。",
+                "templates": []
+            })
+        );
+    });
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_ai_enrich_happy_path_with_mock_llm() {
+    let tmp = make_temp_dir("ai_enrich_happy_path");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    db.set_setting("auto_ai_enrich_on_scrape", "false").unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let enrichment = json!({
+        "rubric": { "core_responsibility": 35, "skill_match": 30, "business_seniority": 17 },
+        "match_score": 1,
+        "match_verdict": "强烈推荐",
+        "match_reason": "职责与自动化测试经历高度匹配",
+        "matched_points": ["接口自动化", "Python"],
+        "gap_points": ["团队规模待确认"],
+        "greeting": "你好，我有3年 Python 与 Playwright 自动化测试经验，想了解下团队目前的测试体系和业务方向。",
+        "probe_questions": ["团队目前几位测试？", "双休和加班情况如何？", "接口自动化占比多少？"],
+        "company_report": {
+            "generated_by": "llm",
+            "business": "企业协同软件",
+            "profitability": "未知（未查到公开披露）",
+            "team_size": "100-499人",
+            "work_schedule": "双休",
+            "welfare": "五险一金",
+            "highlights": ["双休"],
+            "red_flags": [],
+            "sources": [{ "title": "模型杜撰链接", "url": "https://hallucinated.example.com", "kind": "business" }],
+            "updated_at": "2026-01-01T00:00:00Z"
+        }
+    });
+    let server = std::thread::spawn(move || {
+        use std::io::Write;
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = read_http_request(&mut stream);
+        let content = enrichment.to_string();
+        let body = json!({
+            "choices": [{ "message": { "role": "assistant", "content": content } }]
+        })
+        .to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        request
+    });
+
+    db.set_setting("llm_base_url", &format!("http://{addr}/v1"))
+        .unwrap();
+    db.set_setting("llm_model", "mock-model").unwrap();
+    db.set_setting("llm_api_key", "mock-key").unwrap();
+    db.upsert_resume(
+        "A",
+        &json!({
+            "candidate_name": "测试候选人",
+            "years_label": "3年",
+            "summary": "负责企业协同软件的自动化与接口测试",
+            "skills": ["Python", "Playwright"],
+            "experiences": [{
+                "company": "星云科技有限公司",
+                "role": "测试工程师",
+                "period": "2022-至今",
+                "content": "负责 Python 接口自动化与回归测试"
+            }],
+            "projects": [],
+            "education": [],
+            "raw_text": "星云科技有限公司 3年 Python Playwright 接口自动化"
+        }),
+    )
+    .unwrap();
+
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let imp = dispatch(
+            state.clone(),
+            "POST",
+            "/api/jobs/import",
+            &json!({
+                "runWebSearch": false,
+                "jobs": [{
+                    "external_id": "ai-happy-1",
+                    "job_title": "自动化测试工程师",
+                    "company_name": "星云科技有限公司",
+                    "city": "深圳",
+                    "salary_range": "15-22K",
+                    "scale": "100-499人",
+                    "financing": "B轮",
+                    "company_intro": "专注企业协同与智能客服软件",
+                    "jd_text": "负责 Python 自动化与接口测试，周末双休，五险一金全额。",
+                    "welfare_tags": ["双休", "五险一金"],
+                    "work_time_hint": "9:30-18:30 双休"
+                }]
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        let job_id = imp.body["jobs"][0]["id"].as_i64().unwrap();
+
+        let enriched = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{job_id}/ai-enrich"),
+            &json!({ "runWebSearch": false, "forceIntelRefresh": false }).to_string(),
+        )
+        .await;
+        assert_eq!(enriched.status, 200, "{:?}", enriched.body);
+        let job = &enriched.body["job"];
+        assert_eq!(job["match_score"], 82);
+        assert_eq!(job["match"]["ai_enriched"], true);
+        assert_eq!(job["match"]["ai_verdict"], "强烈推荐");
+        assert_eq!(
+            job["match"]["ai_match_reason"],
+            "职责与自动化测试经历高度匹配"
+        );
+        assert_eq!(job["match"]["matched_points"], json!(["接口自动化", "Python"]));
+        assert_eq!(job["match"]["gap_points"], json!(["团队规模待确认"]));
+        assert_eq!(
+            job["match"]["ai_rubric"]["core_responsibility_max"],
+            40
+        );
+        assert_eq!(job["match"]["ai_rubric"]["skill_match_max"], 35);
+        assert_eq!(
+            job["match"]["ai_rubric"]["business_seniority_max"],
+            25
+        );
+        assert!(!job["custom_greeting"].as_str().unwrap().is_empty());
+        assert_eq!(
+            job["intel_json"]["company_report"]["generated_by"],
+            "llm"
+        );
+        assert_eq!(
+            job["intel_json"]["company_report"]["business"],
+            "企业协同软件"
+        );
+        assert_eq!(
+            job["intel_json"]["company_report"]["sources"],
+            json!([]),
+            "LLM-generated URLs absent from searched intel must be rejected"
+        );
+
+        let detail = dispatch(state.clone(), "GET", &format!("/api/jobs/{job_id}"), "").await;
+        assert_eq!(detail.status, 200);
+        assert_eq!(detail.body["match"]["ai_enriched"], true);
+        assert_eq!(detail.body["match_score"], 82);
+        assert_eq!(
+            detail.body["intel"]["company_report"]["generated_by"],
+            "llm"
+        );
+
+        let state_payload = dispatch(state.clone(), "GET", "/api/state", "").await;
+        let slim = state_payload.body["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|j| j["id"] == job_id)
+            .unwrap();
+        assert_eq!(slim["ai_enriched"], true);
+        assert_eq!(slim["ai_verdict"], "强烈推荐");
+        assert_eq!(
+            slim["ai_match_reason"],
+            "职责与自动化测试经历高度匹配"
+        );
+        assert_eq!(slim["company_report_ready"], true);
+    });
+    let request = server.join().unwrap();
+    assert!(request.contains("\"model\":\"mock-model\""), "{request}");
+    assert!(request.contains("核心职责契合"), "{request}");
+    let _ = fs::remove_dir_all(&tmp);
 }
 
 #[test]
@@ -150,8 +931,15 @@ fn test_scoring_risk_modes_and_blacklist() {
         "scale": "10000人以上",
         "jd_text": "华为驻场外包"
     });
-    let strict_out = evaluate_job_risk(&out_job, None, None, "strict_bgcheck");
-    assert_eq!(strict_out["zone"], "RED");
+    let balanced_out = evaluate_job_risk(&out_job, None, None, "balanced");
+    let legacy_out = evaluate_job_risk(&out_job, None, None, "strict_bgcheck");
+    assert_eq!(legacy_out["zone"], balanced_out["zone"]);
+    assert_eq!(legacy_out["risk_score"], balanced_out["risk_score"]);
+    assert!(balanced_out["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e.as_str().unwrap_or("").contains("真实打工人负面槽点")));
 
     let bl = evaluate_job_risk(&job, None, Some(&json!({ "reason": "恶意拖欠工资" })), "balanced");
     assert_eq!(bl["zone"], "SKIP");
@@ -166,12 +954,27 @@ fn test_scoring_risk_modes_and_blacklist() {
         "示例科技",
         &json!({
             "query": "示例科技",
-            "creditItems": [{ "title": "爱企查-示例科技有限公司", "snippet": "成立2019年 注册资本1000万 实缴1000万", "url": "https://aiqicha.baidu.com" }],
-            "bgItems": [{ "title": "示例科技入职背调经验", "snippet": "示例科技全程委托太和鼎信背调并查个税", "url": "" }],
-            "repItems": [{ "title": "示例科技口碑", "snippet": "示例科技双休不加班团队氛围好", "url": "" }]
+            "creditItems": [{ "title": "爱企查-示例科技有限公司", "snippet": "成立2019年 注册资本1000万 实缴1000万 参保人数 42人", "url": "https://aiqicha.baidu.com" }],
+            "bizItems": [{ "title": "示例科技主营业务", "snippet": "示例科技主营企业协同软件，2023年营收增长并完成B轮融资", "url": "https://example.com/business" }],
+            "bgItems": [],
+            "repItems": [
+                { "title": "示例科技口碑", "snippet": "示例科技双休，五险一金全额，有餐补和年终奖", "url": "https://example.com/welfare" },
+                { "title": "示例科技劳动争议", "snippet": "有员工反馈单休强制加班并存在欠薪", "url": "https://example.com/reputation" }
+            ]
         }),
     );
-    assert_eq!(analyzed["hit_background_check"], true);
+    assert_eq!(analyzed["hit_background_check"], false);
+    assert!(analyzed["reputation"]["positive_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "双休"));
+    assert!(analyzed["reputation"]["negative_tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v.as_str().unwrap_or("").contains("欠薪")));
+    assert_eq!(analyzed["credit"]["insured_count"], 42);
 }
 
 #[test]
@@ -234,7 +1037,9 @@ fn test_matcher_salary_exp_voice_and_eligibility() {
     assert_eq!(guard["passed"], true);
 
     let greet = pick_greeting_by_template_style(&matched, "highlight");
-    assert!(!greet.is_empty());
+    assert!(greet.is_empty());
+    assert_eq!(matched["custom_greeting"], "");
+    assert_eq!(matched["greeting_templates"], json!([]));
 
     let picked = select_top_batch_job_ids(
         &[json!({
@@ -270,6 +1075,26 @@ fn test_reply_advisor_rules() {
 
     let r_tech = build_fallback_replies(&job, &resume, &[json!({ "sender": "HR", "text": "你们有用过 Playwright 做自动化吗" })], "");
     assert_eq!(r_tech["intent"], "TECH_QUESTION");
+
+    let settings = HashMap::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let advice = rt.block_on(generate_contextual_replies(
+        &job,
+        &resume,
+        &[],
+        &settings,
+        "",
+    ));
+    assert_eq!(
+        advice,
+        json!({
+            "used_llm": false,
+            "requires_llm": true,
+            "intent_label": "未配置 AI 模型",
+            "strategy_tip": "配置 AI 模型后可结合对话记录实时生成高情商回复；未配置时可直接手写或选用个人常用语。",
+            "templates": []
+        })
+    );
 }
 
 #[test]
@@ -623,12 +1448,16 @@ fn test_api_dispatch_full_integration_on_temp_db() {
             state.clone(),
             "POST",
             "/api/settings",
-            r#"{"llm_api_key":"mock_secret_key_12345","home_address":"某测试园区"}"#,
+            r#"{"llm_api_key":"mock_secret_key_12345","home_address":"某测试园区","auto_ai_enrich_on_scrape":"false"}"#,
         )
         .await;
         assert_eq!(set_res.status, 200);
         assert_eq!(set_res.body["state"]["settings"]["llm_api_key"], "******");
         assert_eq!(set_res.body["state"]["settings"]["has_llm_key"], true);
+        assert_eq!(
+            set_res.body["state"]["settings"]["auto_ai_enrich_on_scrape"],
+            "false"
+        );
 
         // Apply preset & import jobs
         let preset_res = dispatch(
@@ -664,7 +1493,9 @@ fn test_api_dispatch_full_integration_on_temp_db() {
                         "salary_range": "15-22K",
                         "scale": "500-999人",
                         "financing": "B轮",
-                        "jd_text": "负责 AI 外呼与 ASR/TTS 语音交互测试，熟悉 Python/Playwright。"
+                        "jd_text": "负责 AI 外呼与 ASR/TTS 语音交互测试，熟悉 Python/Playwright。",
+                        "welfare_tags": ["双休", "五险一金"],
+                        "work_time_hint": "9:30-18:30 双休"
                     },
                     {
                         "external_id": "it-2",
@@ -691,7 +1522,11 @@ fn test_api_dispatch_full_integration_on_temp_db() {
         assert_eq!(detail.status, 200);
         assert_eq!(detail.body["id"], j1_id);
         assert!(detail.body["match"]["dimensions"].is_object());
-        assert!(detail.body["match"]["greeting_templates"].as_array().map(|a| !a.is_empty()).unwrap_or(false));
+        assert_eq!(detail.body["match"]["greeting_templates"], json!([]));
+        assert_eq!(detail.body["custom_greeting"], "");
+        assert_eq!(detail.body["welfare_tags"], json!(["双休", "五险一金"]));
+        assert_eq!(detail.body["work_time_hint"], "9:30-18:30 双休");
+        assert_eq!(detail.body["intel"]["company_report"]["generated_by"], "raw");
         assert!(detail.body.get("company_history").and_then(|v| v.as_array()).is_some());
 
         // POST /api/tasks/cancel must return object { aborted: { aborted, abortedLabel, count } }
@@ -742,6 +1577,27 @@ fn test_api_dispatch_full_integration_on_temp_db() {
         let deliv_blocked = dispatch(state.clone(), "POST", &format!("/api/jobs/{j1_id}/deliver"), "{}").await;
         assert_eq!(deliv_blocked.status, 403);
 
+        // Clear the mock key: AI-only endpoints must return a structured requires_llm response.
+        let clear_key = dispatch(
+            state.clone(),
+            "POST",
+            "/api/settings",
+            r#"{"llm_api_key":""}"#,
+        )
+        .await;
+        assert_eq!(clear_key.status, 200);
+        assert_eq!(clear_key.body["state"]["settings"]["has_llm_key"], false);
+        let enrich_no_llm = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{j1_id}/ai-enrich"),
+            "{}",
+        )
+        .await;
+        assert_eq!(enrich_no_llm.status, 400);
+        assert_eq!(enrich_no_llm.body["requires_llm"], true);
+        assert_eq!(enrich_no_llm.body["error"], "请先在设置中配置 AI 模型");
+
         // Chat suggest works offline
         let suggest = dispatch(
             state.clone(),
@@ -751,7 +1607,9 @@ fn test_api_dispatch_full_integration_on_temp_db() {
         )
         .await;
         assert_eq!(suggest.status, 200);
-        assert_eq!(suggest.body["advice"]["intent"], "ASK_RESUME");
+        assert_eq!(suggest.body["advice"]["requires_llm"], true);
+        assert_eq!(suggest.body["advice"]["templates"], json!([]));
+        assert_eq!(suggest.body["advice"]["intent_label"], "未配置 AI 模型");
 
         // Purge filtered after re-filtering
         let ov2 = dispatch(

@@ -760,6 +760,59 @@ pub fn evaluate_job_eligibility(
 }
 
 pub fn fact_guard_check(original_resume: &Value, tailored_resume: &Value) -> Value {
+    if let Some(greeting) = tailored_resume.as_str() {
+        let mut issues = Vec::new();
+        let corpus = serde_json::to_string(original_resume)
+            .unwrap_or_default()
+            .to_lowercase();
+        let year_claim_re =
+            Regex::new(r"(\d+)\s*年(?:经验|开发|测试|工作|从业|后端|前端|产品|运营|设计)").unwrap();
+        for captures in year_claim_re.captures_iter(greeting) {
+            if let Some(years) = captures.get(1) {
+                let claim = format!("{}年", years.as_str());
+                if !corpus.contains(&claim) {
+                    issues.push(format!("打招呼语出现简历未声明的年限：{claim}"));
+                }
+            }
+        }
+        let company_re =
+            Regex::new(r"([\p{Han}A-Za-z0-9（）()·]{2,32}(?:股份有限公司|有限责任公司|有限公司|集团))").unwrap();
+        for captures in company_re.captures_iter(greeting) {
+            if let Some(company) = captures.get(1) {
+                let raw = company.as_str();
+                let stem = raw
+                    .trim_end_matches("股份有限公司")
+                    .trim_end_matches("有限责任公司")
+                    .trim_end_matches("有限公司")
+                    .trim_end_matches("集团");
+                if stem.chars().count() >= 2
+                    && !corpus.contains(&raw.to_lowercase())
+                    && !corpus.contains(&stem.to_lowercase())
+                {
+                    issues.push(format!("打招呼语出现简历未出现过的公司：{raw}"));
+                }
+            }
+        }
+        const TECH_TOKENS: &[&str] = &[
+            "rust", "golang", "go", "python", "java", "typescript", "javascript", "react",
+            "vue", "next.js", "node.js", "mysql", "postgresql", "redis", "kafka", "docker",
+            "kubernetes", "k8s", "playwright", "selenium", "pytest", "jmeter", "langchain",
+            "rag", "llm", "asr", "tts", "aws", "azure", "gcp",
+        ];
+        for token in TECH_TOKENS {
+            if matches_alias_lower(&greeting.to_lowercase(), token)
+                && !matches_alias_lower(&corpus, token)
+            {
+                issues.push(format!("打招呼语出现简历未出现的技术栈：{token}"));
+            }
+        }
+        return json!({
+            "passed": issues.is_empty(),
+            "issues": issues,
+            "checked_at": chrono::Utc::now().to_rfc3339(),
+        });
+    }
+
     let mut issues = Vec::new();
     let orig_exps = original_resume.get("experiences").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let tail_exps = tailored_resume.get("experiences").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -792,94 +845,16 @@ pub fn fact_guard_check(original_resume: &Value, tailored_resume: &Value) -> Val
     })
 }
 
-fn clip_120(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() > 120 {
-        let head: String = chars[..117].iter().collect();
-        format!("{head}...")
-    } else {
-        s.to_string()
-    }
-}
-
 pub fn build_greeting_templates(
-    job: &Value,
-    resume: &Value,
-    matched_keywords: &[String],
-    missing_must_haves: &[String],
-    apply_advice: &str,
-    preset: &JobProfilePreset,
+    _job: &Value,
+    _resume: &Value,
+    _matched_keywords: &[String],
+    _missing_must_haves: &[String],
+    _apply_advice: &str,
+    _preset: &JobProfilePreset,
 ) -> Vec<Value> {
-    let is_qa = preset.key == "qa_ai";
-    let title = job.get("job_title").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).unwrap_or("该岗位");
-    let years_raw = resume.get("years_label").and_then(|v| v.as_str()).unwrap_or("").trim();
-    let years_txt = if years_raw.is_empty() { "具备相关实战经历".to_string() } else { format!("具备{years_raw}") };
-    let skills = resume_skills_vec(resume);
-    let skill_fallback = if !skills.is_empty() {
-        skills.iter().take(3).cloned().collect::<Vec<_>>().join("、")
-    } else if is_qa {
-        "大模型评测与接口自动化".to_string()
-    } else {
-        "核心技术栈与项目交付".to_string()
-    };
-    let highlights = if !matched_keywords.is_empty() {
-        matched_keywords.iter().take(3).cloned().collect::<Vec<_>>().join("、")
-    } else {
-        skill_fallback
-    };
-
-    if !is_qa {
-        let direct = clip_120(&format!(
-            "您好！看到贵司在招{title}，我{years_txt}，熟悉{highlights}并主导过完整项目交付落地，与岗位要求非常契合，盼发简历详聊！"
-        ));
-        let tech = clip_120(&format!(
-            "您好！对贵司{title}非常感兴趣。过往独立承担核心模块研发与交付，熟练掌握{highlights}并擅长快速定位解决线上复杂问题，期待交流！"
-        ));
-        let bridge = clip_120(&if apply_advice == "REVISE_FIRST" && !missing_must_haves.is_empty() {
-            format!(
-                "您好！关注到贵司{title}岗位，我具备扎实的{highlights}项目底座，对{}方向上手很快，方便发份简历请您看看吗？",
-                missing_must_haves[0]
-            )
-        } else {
-            format!(
-                "您好！看到贵司{title}岗位与我过往经历很匹配，熟悉{highlights}与跨团队协作推进，希望能发份简历进一步沟通！"
-            )
-        });
-        return vec![
-            json!({ "key": "direct", "label": "高匹配直投", "text": direct }),
-            json!({ "key": "tech", "label": "突出技术成果", "text": tech }),
-            json!({ "key": "bridge", "label": "精炼礼貌破冰", "text": bridge }),
-        ];
-    }
-
-    let qa_years = if years_raw.is_empty() { "1年经验" } else { years_raw };
-    let qa_highlights = if !matched_keywords.is_empty() {
-        matched_keywords.iter().take(3).cloned().collect::<Vec<_>>().join("、")
-    } else {
-        "大模型评测、Python接口自动化及流式压测".to_string()
-    };
-    let direct = clip_120(&format!(
-        "您好！看到贵司在招{title}，我有{qa_years}AI应用与软件测试实战，熟悉{qa_highlights}并主导过全链路质量闭环，可尽快到岗，盼发简历详聊！"
-    ));
-    let tech = clip_120(&format!(
-        "您好！对贵司{title}很感兴趣。过往独立负责评测基线、{qa_highlights}及自动化测试工具落地，擅长用脚本与抓包排障闭环线上问题，期待沟通！"
-    ));
-    let bridge = clip_120(&if apply_advice == "REVISE_FIRST" && !missing_must_haves.is_empty() {
-        format!(
-            "您好！关注到贵司{title}岗位，我具备扎实的{qa_highlights}与全链路测试开发底座，对{}业务场景上手很快，方便发份简历请您看看吗？",
-            missing_must_haves[0]
-        )
-    } else {
-        format!(
-            "您好！我有{qa_years}软件与AI测试经验，熟练掌握{qa_highlights}与接口压测排障，与贵司{title}日常工作很契合，希望能发份简历和您交流！"
-        )
-    });
-
-    vec![
-        json!({ "key": "direct", "label": "高匹配直投", "text": direct }),
-        json!({ "key": "tech", "label": "突出技术成果", "text": tech }),
-        json!({ "key": "bridge", "label": "精炼礼貌破冰", "text": bridge }),
-    ]
+    // 打招呼语必须来自用户配置的常用语或 AI 基于真实简历生成，不再批量灌入套话。
+    Vec::new()
 }
 
 pub fn match_resume_to_job(job: &Value, resume: &Value, settings: &HashMap<String, String>) -> Value {
