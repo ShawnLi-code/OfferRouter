@@ -1,9 +1,9 @@
 {
   "name": "offerrouter",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "private": false,
   "type": "module",
-  "description": "OfferRouter · 通用 AI 求职选岗、企业风控评估与智能沟通桌面应用 (Tauri 2)",
+  "description": "OfferRouter · 极简智能选岗、企业背调与 AI 沟通桌面应用 (Tauri 2)",
   "license": "MIT",
   "scripts": {
     "start": "node src/server.mjs",

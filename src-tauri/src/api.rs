@@ -366,6 +366,9 @@ async fn enrich_stored_job(
         .cloned()
         .unwrap_or_default();
     match_obj.insert("ai_enriched".to_string(), json!(true));
+    if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
+        match_obj.insert("ai_score".to_string(), json!(sc));
+    }
     match_obj.insert(
         "ai_match_reason".to_string(),
         llm_res.get("match_reason").cloned().unwrap_or(json!("")),
@@ -378,14 +381,12 @@ async fn enrich_stored_job(
         "ai_probe_questions".to_string(),
         llm_res.get("probe_questions").cloned().unwrap_or(json!([])),
     );
-    match_obj.insert(
-        "matched_points".to_string(),
-        llm_res.get("matched_points").cloned().unwrap_or(json!([])),
-    );
-    match_obj.insert(
-        "gap_points".to_string(),
-        llm_res.get("gap_points").cloned().unwrap_or(json!([])),
-    );
+    let matched_pts = llm_res.get("matched_points").cloned().unwrap_or(json!([]));
+    let gap_pts = llm_res.get("gap_points").cloned().unwrap_or(json!([]));
+    match_obj.insert("matched_points".to_string(), matched_pts.clone());
+    match_obj.insert("ai_hits".to_string(), matched_pts);
+    match_obj.insert("gap_points".to_string(), gap_pts.clone());
+    match_obj.insert("ai_concerns".to_string(), gap_pts);
     match_obj.insert(
         "ai_rubric".to_string(),
         llm_res.get("rubric").cloned().unwrap_or(json!({})),
@@ -723,6 +724,10 @@ pub fn build_state_payload(state: &AppState) -> Value {
                     "advice_label": j.pointer("/match/advice_label").cloned().unwrap_or(json!("")),
                     "salary_fit": j.pointer("/match/salary_fit").cloned().unwrap_or(Value::Null),
                     "matched_keywords": matched_kws,
+                    "ai_enriched": ai_enriched,
+                    "ai_score": j.get("match_score").cloned().unwrap_or(json!(0)),
+                    "ai_verdict": ai_verdict,
+                    "ai_match_reason": ai_match_reason,
                 },
                 "tailored_resume": {
                     "image_delivery": j.pointer("/tailored_resume/image_delivery").cloned().unwrap_or(json!("NONE")),

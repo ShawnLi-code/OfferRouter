@@ -917,7 +917,7 @@ function renderJobList() {
           <div class="job-row-meta">
             ${isFiltered
               ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
-              : `<span class="zone-tag advice-${esc(adv)}">${esc(j.match?.ai_enriched ? j.match?.ai_score ?? j.match_score ?? 0 : j.match_score || 0)} 分</span>`}
+              : `<span class="zone-tag advice-${esc(adv)}">${(j.ai_enriched || j.match?.ai_enriched) ? "AI " : ""}${esc((j.ai_enriched || j.match?.ai_enriched) ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0))} 分</span>`}
             ${commute ? `<span>${esc(commute)}</span>` : ""}
             ${delivery ? `<span>${esc(delivery)}</span>` : ""}
             <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
@@ -1143,12 +1143,12 @@ async function renderInspector(fetchFresh = false) {
   const preferredProfile = pickBestProfileForJob(job, tracks, profilePool);
 
   const matchObj = job.match || {};
-  const aiEnriched = Boolean(matchObj.ai_enriched);
+  const aiEnriched = Boolean(matchObj.ai_enriched || job.ai_enriched);
   const aiScore = matchObj.ai_score ?? job.match_score ?? 0;
-  const aiVerdict = matchObj.ai_verdict || matchObj.advice_label || ADVICE_LABELS[job.apply_advice || matchObj.apply_advice] || "匹配良好";
-  const aiReason = matchObj.ai_match_reason || matchObj.advice_summary || "";
-  const hits = (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : matchObj.matched_keywords) || [];
-  const concerns = (Array.isArray(matchObj.ai_concerns) ? matchObj.ai_concerns : matchObj.missing_must_haves) || [];
+  const aiVerdict = matchObj.ai_verdict || job.ai_verdict || matchObj.advice_label || ADVICE_LABELS[job.apply_advice || matchObj.apply_advice] || "匹配良好";
+  const aiReason = matchObj.ai_match_reason || job.ai_match_reason || matchObj.advice_summary || "";
+  const hits = (Array.isArray(matchObj.matched_points) && matchObj.matched_points.length ? matchObj.matched_points : (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : matchObj.matched_keywords)) || [];
+  const concerns = (Array.isArray(matchObj.gap_points) && matchObj.gap_points.length ? matchObj.gap_points : (Array.isArray(matchObj.ai_concerns) ? matchObj.ai_concerns : matchObj.missing_must_haves)) || [];
   const eligibility = matchObj.eligibility || {};
   const gateText = eligibility.eligible === false
     ? `硬门槛未过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`
