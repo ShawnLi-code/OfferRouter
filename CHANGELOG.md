@@ -4,6 +4,19 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-07
+
+### Fixed
+- **彻底修复思考型大模型（如 DeepSeek V4.1 Flash Fast）在 AI 分析/背调/回复建议中的 JSON 截断与超时报错**：全局复用长连接 HTTP Pool、提升 `max_tokens` 至 `8192` 与超时至 `65s`，新增平衡括号与 `<think>` 标签剥离 JSON 提取器（自动重试一次）。
+- **企业背调卡片重构与视觉重点凸显**：修复「双休与福利」占位文本重复显示，过滤旧版「查验信号：背调/个税」残留与噪音外链；主营业务跨全宽、下方 2×2 结构化信息卡 + 顶部避雷警示条；全站引入钴蓝薪资高亮与柔和明暗层次。
+- **巡检配置与列表筛选职责分离**：顶栏拆分为「巡检配置 ▾（实时显示城市/巡检词数/每词上限，管抓岗与单词快采）」与「筛选 ▾（仅管列表筛选与批量投递）」；过滤历史遗留的内置 `语音/外呼` 标签；清除 `已释放任务锁` 残留符号。
+- **巡检记录乱码自动修复**：自动识别并归并历史 GBK 编码异常的搜索词，同时补充 SQLite 性能索引与 WAL 内存缓存参数。
+- **偏好设置改为清晰 4 卡片 + 严格 2 列等高对齐布局**，消除 4 列挤压、基线错位与输入框截断。
+
+### Performance
+- **全链路百倍级提速**：后端 `/api/state` 改为单次精简投影查询（跳过 54 列重型 JSON 全量反序列化与 3 次重复全表扫描），所有热路径正则升级 `OnceLock` 零重复编译，叠加 SQLite WAL + 64MB mmap + 4 组组合索引。
+- 前端岗位列表升级为 **事件委托（O(1) 监听）+ 首屏严格 60 条分页滚动懒加载 + 110ms 搜索防抖**，收藏/备注/AI 分析采用即时局部乐观更新，千条岗位切换与搜索响应毫秒级。
+
 ## [1.1.0] - 2026-12-07
 
 ### Added

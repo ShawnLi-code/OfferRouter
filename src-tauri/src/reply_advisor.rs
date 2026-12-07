@@ -1,7 +1,6 @@
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
 
 use crate::llm::{build_chat_completions_url, is_llm_configured};
 
@@ -553,14 +552,11 @@ pub async fn generate_contextual_replies(
         if custom_hint.trim().is_empty() { String::new() } else { format!("【HR最新补充】{}", custom_hint.trim()) }
     );
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(18))
-        .build()
-    {
+    let client = match crate::llm::shared_llm_client() {
         Ok(c) => c,
         Err(e) => {
             let mut out = base;
-            out["llm_error"] = json!(e.to_string());
+            out["llm_error"] = json!(e);
             return out;
         }
     };
@@ -571,8 +567,9 @@ pub async fn generate_contextual_replies(
         .json(&json!({
             "model": model,
             "temperature": 0.45,
+            "max_tokens": 4096,
             "messages": [
-                { "role": "system", "content": "你是求职者的连续对话助手。只输出合法 JSON 对象，不要包含 ```json 代码块。" },
+                { "role": "system", "content": "你是求职者的连续对话助手。只输出一个紧凑合法 JSON 对象，不要思考过程，不要 ```json 代码块。" },
                 { "role": "user", "content": prompt }
             ]
         }))
@@ -605,9 +602,8 @@ pub async fn generate_contextual_replies(
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let re = Regex::new(r"\{[\s\S]*\}").unwrap();
-    if let Some(m) = re.find(raw) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(m.as_str()) {
+    match crate::llm::extract_json_object(raw) {
+        Ok(parsed) => {
             if let Some(tpls) = parsed.get("templates").and_then(|v| v.as_array()) {
                 if !tpls.is_empty() {
                     let mut out = base;
@@ -624,8 +620,14 @@ pub async fn generate_contextual_replies(
                     return out;
                 }
             }
+            let mut out = base;
+            out["llm_error"] = json!("模型返回缺少有效 templates 列表");
+            out
+        }
+        Err(e) => {
+            let mut out = base;
+            out["llm_error"] = json!(e);
+            out
         }
     }
-
-    base
 }

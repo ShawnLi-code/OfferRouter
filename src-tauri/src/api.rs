@@ -604,7 +604,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
         .unwrap_or(false);
     masked_settings.insert("has_llm_key".to_string(), json!(has_llm_key));
 
-    let all_jobs = state.db.get_jobs(&JobFilter::default());
+    let all_jobs = state.db.get_jobs_for_state();
     let smart_tags_raw = settings
         .get("custom_smart_tags")
         .or_else(|| settings.get("smart_tags_json"))
@@ -613,6 +613,10 @@ pub fn build_state_payload(state: &AppState) -> Value {
     let smart_tags = parse_smart_tags(smart_tags_raw);
     let history_map = state.db.get_company_history_map();
     let blacklist_map = state.db.get_blacklist_map();
+    let blacklist_names: HashSet<&str> = blacklist_map
+        .values()
+        .filter_map(|b| b.get("company_name").and_then(|v| v.as_str()))
+        .collect();
 
     let slim_jobs: Vec<Value> = all_jobs
         .iter()
@@ -633,7 +637,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
             let hist_key = if !ncomp.is_empty() { ncomp } else { cname };
             let comp_hist = history_map.get(hist_key).cloned().unwrap_or_default();
             let is_bl = (!ncomp.is_empty() && blacklist_map.contains_key(ncomp))
-                || blacklist_map.values().any(|b| b.get("company_name").and_then(|v| v.as_str()) == Some(cname));
+                || blacklist_names.contains(cname);
 
             let matched_kws: Vec<Value> = j
                 .pointer("/match/matched_keywords")
@@ -663,9 +667,8 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 .cloned()
                 .unwrap_or(json!(""));
             let company_report_ready = j
-                .pointer("/intel_json/company_report")
-                .and_then(|v| v.as_object())
-                .map(|o| !o.is_empty())
+                .get("company_report_ready")
+                .and_then(|v| v.as_bool())
                 .unwrap_or(false);
 
             json!({
@@ -756,9 +759,9 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "resume_image": state.db.get_resume_image_meta(),
         "jobs": slim_jobs,
         "blacklist": state.db.list_blacklist(),
-        "funnel": state.db.get_funnel_stats(None),
+        "funnel": state.db.get_funnel_stats_from_jobs(&all_jobs, None),
         "patrol_runs": state.db.list_patrol_runs(25),
-        "scrape_telemetry": state.db.get_scrape_telemetry(),
+        "scrape_telemetry": state.db.get_scrape_telemetry_from_jobs(&all_jobs),
         "logs": state.db.list_delivery_logs(400),
         "platform_defs": PLATFORM_DEFS.iter().map(|d| json!({ "platform": d.platform, "label": d.label, "short_label": d.short_label })).collect::<Vec<_>>(),
         "platforms_status": state.db.get_platform_sync_states(),

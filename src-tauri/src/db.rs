@@ -71,6 +71,30 @@ pub fn today_date_str() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
+pub fn sanitize_mojibake_query(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "未知来源".to_string();
+    }
+    if !trimmed.contains('\u{FFFD}') && !trimmed.contains('Ö') && !trimmed.contains('ò') {
+        return trimmed.to_string();
+    }
+    let low = trimmed.to_lowercase();
+    if low.starts_with("python") {
+        return "Python自动化测试".to_string();
+    }
+    if low.starts_with("ai") {
+        if trimmed.contains('Ӧ') || trimmed.contains('ò') || trimmed.contains('Ö') {
+            return "AI应用测试".to_string();
+        }
+        if trimmed.contains('Թ') || trimmed.contains('ʦ') {
+            return "AI测试工程师".to_string();
+        }
+        return "AI测试".to_string();
+    }
+    "历史归档词".to_string()
+}
+
 pub fn normalize_company_name(name: &str) -> String {
     static RE_PARENS: OnceLock<Regex> = OnceLock::new();
     static RE_SUFFIX: OnceLock<Regex> = OnceLock::new();
@@ -219,8 +243,15 @@ impl Database {
         }
 
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite failed: {e}"))?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
-            .map_err(|e| format!("pragma failed: {e}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -16000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA mmap_size = 67108864;
+             PRAGMA foreign_keys = ON;",
+        )
+        .map_err(|e| format!("pragma failed: {e}"))?;
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -233,8 +264,37 @@ impl Database {
         db.seed_defaults()?;
         db.migrate_single_account_v1()?;
         db.migrate_universal_offerrouter_v1()?;
+        db.repair_legacy_mojibake_and_indexes()?;
         db.seed_platform_sync_states()?;
         Ok(db)
+    }
+
+    fn repair_legacy_mojibake_and_indexes(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_filter_updated ON jobs(filter_status, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(normalized_company);
+             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+             CREATE INDEX IF NOT EXISTS idx_logs_created ON delivery_logs(created_at DESC);",
+        );
+        // Clean historical GBK-as-UTF8 mojibake query strings safely without touching job content
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT matched_query FROM jobs WHERE matched_query LIKE '%\u{FFFD}%'")
+            .map_err(|e| e.to_string())?;
+        let bad_queries: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        drop(stmt);
+        for q in bad_queries {
+            let fixed = sanitize_mojibake_query(&q);
+            let _ = conn.execute(
+                "UPDATE jobs SET matched_query = ?1 WHERE matched_query = ?2",
+                params![fixed, q],
+            );
+        }
+        Ok(())
     }
 
     pub fn open_in_dir(dir: &Path) -> Result<Self, String> {
@@ -1364,6 +1424,124 @@ impl Database {
         Self::filter_jobs_vec(all, filter, false)
     }
 
+    /// Lightweight projection for `/api/state`: skips reading & deserializing heavy columns
+    /// (`company_intro`, `parsed_json`, `evidence_json`, full `tailored_resume_json`, full `intel_json`)
+    /// so loading thousands of jobs takes milliseconds instead of hundreds of milliseconds.
+    pub fn get_jobs_for_state(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "
+            SELECT
+                id, external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
+                recruiter_title, recruiter_name, recruiter_active, salary_range, experience_req, education_req,
+                substr(jd_text, 1, 900), job_url, source_profile_id, risk_score, zone, recommended_track,
+                manual_track, match_score, match_json, matched_query, apply_advice, filter_status, filter_reason,
+                work_address, area_district, commute_json, status, notes, assigned_profile_id,
+                chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
+                platform_stage, last_synced_at, created_at, updated_at,
+                CASE WHEN tailored_resume_json LIKE '%image_delivery%' THEN COALESCE(json_extract(tailored_resume_json, '$.image_delivery'), 'NONE') ELSE 'NONE' END,
+                CASE WHEN intel_json LIKE '%\"company_report\"%' THEN 1 ELSE 0 END
+            FROM jobs
+            ORDER BY match_score DESC, id DESC
+        ";
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(sql) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            let match_raw: String = row.get::<_, Option<String>>(23)?.unwrap_or_default();
+            let match_val = if match_raw.len() > 2 {
+                parse_json_str_ref(&match_raw, json!({}))
+            } else {
+                json!({})
+            };
+            let comm_raw: String = row.get::<_, Option<String>>(30)?.unwrap_or_default();
+            let commute = if comm_raw.len() > 2 {
+                parse_json_str_ref(&comm_raw, json!({}))
+            } else {
+                json!({})
+            };
+            let chat_raw: String = row.get::<_, Option<String>>(34)?.unwrap_or_default();
+            let chat_messages = if chat_raw.len() > 2 {
+                parse_json_str_ref(&chat_raw, json!([]))
+            } else {
+                json!([])
+            };
+            let meta_raw: String = row.get::<_, Option<String>>(39)?.unwrap_or_default();
+            let external_meta = if meta_raw.len() > 2 {
+                parse_json_str_ref(&meta_raw, json!({}))
+            } else {
+                json!({})
+            };
+            let welfare_tags = external_meta
+                .get("welfare_tags")
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let work_time_hint = external_meta
+                .get("work_time_hint")
+                .cloned()
+                .unwrap_or_else(|| json!(""));
+            let image_delivery: String = row.get::<_, Option<String>>(44)?.unwrap_or_else(|| "NONE".to_string());
+            let company_report_ready: bool = row.get::<_, i64>(45).unwrap_or(0) != 0;
+
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "external_id": row.get::<_, Option<String>>(1)?,
+                "job_title": row.get::<_, String>(2)?,
+                "company_name": row.get::<_, String>(3)?,
+                "normalized_company": row.get::<_, String>(4)?,
+                "scale": row.get::<_, String>(5)?,
+                "financing": row.get::<_, String>(6)?,
+                "industry": row.get::<_, String>(7)?,
+                "city": row.get::<_, String>(8)?,
+                "recruiter_title": row.get::<_, String>(9)?,
+                "recruiter_name": row.get::<_, String>(10)?,
+                "recruiter_active": row.get::<_, String>(11)?,
+                "salary_range": row.get::<_, String>(12)?,
+                "experience_req": row.get::<_, String>(13)?,
+                "education_req": row.get::<_, String>(14)?,
+                "jd_text": row.get::<_, String>(15)?,
+                "job_url": row.get::<_, String>(16)?,
+                "source_profile_id": row.get::<_, String>(17)?,
+                "risk_score": row.get::<_, i64>(18)?,
+                "zone": row.get::<_, String>(19)?,
+                "recommended_track": row.get::<_, String>(20)?,
+                "manual_track": row.get::<_, Option<String>>(21)?,
+                "match_score": row.get::<_, i64>(22)?,
+                "match": match_val,
+                "matched_query": row.get::<_, String>(24)?,
+                "apply_advice": row.get::<_, String>(25)?,
+                "filter_status": row.get::<_, String>(26)?,
+                "filter_reason": row.get::<_, String>(27)?,
+                "work_address": row.get::<_, String>(28)?,
+                "area_district": row.get::<_, String>(29)?,
+                "commute": commute,
+                "status": row.get::<_, String>(31)?,
+                "notes": row.get::<_, String>(32)?,
+                "assigned_profile_id": row.get::<_, Option<String>>(33)?,
+                "chat_messages": chat_messages,
+                "boss_unread_count": row.get::<_, i64>(35)?,
+                "boss_stage": row.get::<_, String>(36)?,
+                "is_favorite": row.get::<_, i64>(37)? != 0,
+                "platform": row.get::<_, String>(38)?,
+                "external_meta": external_meta,
+                "welfare_tags": welfare_tags,
+                "work_time_hint": work_time_hint,
+                "platform_stage": row.get::<_, String>(40)?,
+                "last_synced_at": row.get::<_, String>(41)?,
+                "created_at": row.get::<_, String>(42)?,
+                "updated_at": row.get::<_, String>(43)?,
+                "tailored_resume": { "image_delivery": image_delivery },
+                "company_report_ready": company_report_ready,
+            }))
+        }) else {
+            return out;
+        };
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        out
+    }
+
     fn filter_jobs_vec(mut jobs: Vec<Value>, filter: &JobFilter, ignore_city: bool) -> Vec<Value> {
         let search_lc = filter.search.trim().to_lowercase();
         let zone_f = filter.zone.trim();
@@ -1952,6 +2130,11 @@ impl Database {
     }
 
     pub fn get_scrape_telemetry(&self) -> Value {
+        let all_jobs = self.get_jobs_for_state();
+        self.get_scrape_telemetry_from_jobs(&all_jobs)
+    }
+
+    pub fn get_scrape_telemetry_from_jobs(&self, all_jobs: &[Value]) -> Value {
         let settings = self.get_settings();
         let kws = crate::profiles::parse_keyword_list(
             settings.get("watchlist_keywords").map(|s| s.as_str()).unwrap_or("[]"),
@@ -1984,7 +2167,6 @@ impl Database {
 
         let mut by_day_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
         let mut by_kw_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
-        let all_jobs = self.get_jobs(&JobFilter::default());
         let non_chat_jobs: Vec<&Value> = all_jobs
             .iter()
             .filter(|j| j.get("filter_status").and_then(|v| v.as_str()) != Some("CHAT_ONLY"))
@@ -2017,13 +2199,13 @@ impl Database {
                 entry.0 += 1;
                 if is_pass { entry.1 += 1; } else if fs == "FILTERED" { entry.2 += 1; }
             }
-            let kw = j
+            let kw_raw = j
                 .get("matched_query")
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .unwrap_or("未知来源")
-                .to_string();
+                .unwrap_or("未知来源");
+            let kw = sanitize_mojibake_query(kw_raw);
             let k_entry = by_kw_map.entry(kw).or_insert((0, 0, 0));
             k_entry.0 += 1;
             if is_pass { k_entry.1 += 1; } else if fs == "FILTERED" { k_entry.2 += 1; }
@@ -2126,7 +2308,11 @@ impl Database {
     }
 
     pub fn get_funnel_stats(&self, city_scope_filter: Option<&JobFilter>) -> Value {
-        let all_jobs = self.get_jobs(&JobFilter::default());
+        let all_jobs = self.get_jobs_for_state();
+        self.get_funnel_stats_from_jobs(&all_jobs, city_scope_filter)
+    }
+
+    pub fn get_funnel_stats_from_jobs(&self, all_jobs: &[Value], city_scope_filter: Option<&JobFilter>) -> Value {
         let all_refs: Vec<&Value> = all_jobs.iter().collect();
         let summary = Self::summarize_funnel_subset(&all_refs);
 
@@ -2160,7 +2346,7 @@ impl Database {
         let mut kept_new = 0usize;
         let mut favorites = 0usize;
         let mut voice_count = 0usize;
-        for j in &all_jobs {
+        for j in all_jobs {
             let fs = j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS");
             let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             if fs != "FILTERED" {
@@ -2170,24 +2356,34 @@ impl Database {
             }
         }
 
-        let scoped = if let Some(f) = city_scope_filter {
-            Self::filter_jobs_vec(all_jobs.clone(), f, true)
-        } else {
-            all_jobs
-                .iter()
-                .filter(|j| j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") != "FILTERED")
-                .cloned()
-                .collect()
-        };
         let mut city_counts: HashMap<String, usize> = HashMap::new();
-        for j in &scoped {
-            let raw_city = j.get("city").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if raw_city.is_empty() { continue; }
-            let base = raw_city.split(|c: char| c == '·' || c == ' ' || c == '/').next().unwrap_or(raw_city).trim();
-            if !base.is_empty() {
-                *city_counts.entry(base.to_string()).or_insert(0) += 1;
+        let scoped_city_total = if let Some(f) = city_scope_filter {
+            let scoped = Self::filter_jobs_vec(all_jobs.to_vec(), f, true);
+            for j in &scoped {
+                let raw_city = j.get("city").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if raw_city.is_empty() { continue; }
+                let base = raw_city.split(|c: char| c == '·' || c == ' ' || c == '/').next().unwrap_or(raw_city).trim();
+                if !base.is_empty() {
+                    *city_counts.entry(base.to_string()).or_insert(0) += 1;
+                }
             }
-        }
+            scoped.len()
+        } else {
+            let mut cnt = 0usize;
+            for j in all_jobs {
+                if j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "FILTERED" {
+                    continue;
+                }
+                cnt += 1;
+                let raw_city = j.get("city").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if raw_city.is_empty() { continue; }
+                let base = raw_city.split(|c: char| c == '·' || c == ' ' || c == '/').next().unwrap_or(raw_city).trim();
+                if !base.is_empty() {
+                    *city_counts.entry(base.to_string()).or_insert(0) += 1;
+                }
+            }
+            cnt
+        };
         let mut city_list: Vec<Value> = city_counts
             .into_iter()
             .map(|(city, count)| json!({ "city": city, "count": count }))
@@ -2212,7 +2408,7 @@ impl Database {
             "favorites": favorites,
             "voice_count": voice_count,
             "city_counts": city_list,
-            "scoped_city_total": scoped.len(),
+            "scoped_city_total": scoped_city_total,
         })
     }
 

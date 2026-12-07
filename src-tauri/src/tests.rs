@@ -1840,3 +1840,44 @@ fn test_fetch_models_accepts_llm_prefixed_fields_before_save_and_overrides_saved
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_extract_json_object_and_mojibake_query_repair() {
+    // 1) Reasoning <think> wrapper + fenced JSON + escaped braces inside strings
+    let thinking_raw = "<think>\n分析岗位：需要 {\"key\": \"brace\"}\n</think>\n```json\n{\"match_score\":88,\"greeting\":\"您好，看到贵司的{AI测试}岗位很契合。\",\"probe_questions\":[\"团队测试框架用什么？\"]}\n```";
+    let parsed = crate::llm::extract_json_object(thinking_raw).expect("should parse JSON after think block");
+    assert_eq!(parsed["match_score"], 88);
+    assert!(parsed["greeting"].as_str().unwrap().contains("{AI测试}"));
+
+    // 2) Truncated JSON returns clear Chinese diagnostic instead of cryptic EOF line/col
+    let truncated = "{\"match_score\": 82, \"greeting\": \"您好，我对贵司";
+    let err = crate::llm::extract_json_object(truncated).unwrap_err();
+    assert!(err.contains("截断"), "expected truncation error, got: {err}");
+
+    // 3) Historical GBK-as-UTF8 mojibake query sanitization & DB auto-repair
+    assert_eq!(crate::db::sanitize_mojibake_query("AIÖò\u{FFFD}\u{FFFD}\u{FFFD}"), "AI应用测试");
+    assert_eq!(crate::db::sanitize_mojibake_query("Python\u{FFFD}2\u{FFFD}\u{FFFD}"), "Python自动化测试");
+    assert_eq!(crate::db::sanitize_mojibake_query("AI\u{FFFD}\u{FFFD}t"), "AI测试");
+    assert_eq!(crate::db::sanitize_mojibake_query("AI应用测试"), "AI应用测试");
+
+    let tmp = make_temp_dir("mojibake_repair");
+    {
+        let db = Database::open_in_dir(&tmp).unwrap();
+        let _ = db.upsert_job(&json!({
+            "external_id": "mb-1",
+            "job_title": "AI测试工程师",
+            "company_name": "示例公司",
+            "matched_query": "AIÖò\u{FFFD}\u{FFFD}\u{FFFD}",
+            "filter_status": "PASS"
+        }));
+    }
+    let db2 = Database::open_in_dir(&tmp).unwrap();
+    let telemetry = db2.get_scrape_telemetry();
+    let kws = telemetry["by_keyword"].as_array().unwrap();
+    assert!(
+        kws.iter().all(|row| !row["keyword"].as_str().unwrap_or("").contains('\u{FFFD}')),
+        "reopened DB must have zero mojibake queries in telemetry: {kws:?}"
+    );
+    assert!(kws.iter().any(|row| row["keyword"] == "AI应用测试"));
+    let _ = fs::remove_dir_all(&tmp);
+}

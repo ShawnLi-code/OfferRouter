@@ -1,10 +1,120 @@
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::matcher::fact_guard_check;
 use crate::scoring::{normalize_company_report, COMPANY_REPORT_UNKNOWN};
+
+pub fn shared_llm_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(65))
+        .connect_timeout(Duration::from_secs(12))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let _ = CLIENT.set(built);
+    Ok(CLIENT.get().unwrap())
+}
+
+/// Strip reasoning tags (`<think>...</think>`) and robustly extract a balanced JSON object
+/// from LLM responses (supporting fenced ```json blocks and string-escaped braces).
+pub fn extract_json_object(raw: &str) -> Result<Value, String> {
+    static THINK_RE: OnceLock<Regex> = OnceLock::new();
+    static UNCLOSED_THINK_RE: OnceLock<Regex> = OnceLock::new();
+    static FENCE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return Err("模型返回为空内容".to_string());
+    }
+    let think_re = THINK_RE.get_or_init(|| Regex::new(r"(?is)<think>[\s\S]*?</think>").unwrap());
+    let without_think = think_re.replace_all(cleaned, "");
+    let unclosed_think_re = UNCLOSED_THINK_RE.get_or_init(|| Regex::new(r"(?is)<think>[\s\S]*$").unwrap());
+    let no_think = unclosed_think_re.replace_all(&without_think, "");
+    let text = no_think.trim();
+
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if v.is_object() {
+            return Ok(v);
+        }
+    }
+
+    // Prefer fenced ```json ... ``` blocks first
+    let fence_re = FENCE_RE.get_or_init(|| Regex::new(r"(?is)```(?:json)?\s*([\s\S]*?)```").unwrap());
+    for cap in fence_re.captures_iter(text) {
+        if let Some(m) = cap.get(1) {
+            if let Ok(v) = serde_json::from_str::<Value>(m.as_str().trim()) {
+                if v.is_object() {
+                    return Ok(v);
+                }
+            }
+        }
+    }
+
+    // Walk balanced top-level `{ ... }` segments respecting JSON string literals
+    let bytes = text.as_bytes();
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut esc = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                candidates.push(&text[start..=j]);
+                                i = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    // Try largest / last balanced candidates first
+    for cand in candidates.iter().rev() {
+        if let Ok(v) = serde_json::from_str::<Value>(cand) {
+            if v.is_object() {
+                return Ok(v);
+            }
+        }
+    }
+
+    // Fallback: give a clean, user-friendly truncation/format message
+    if text.contains('{') && !text.ends_with('}') {
+        return Err("模型输出被截断（JSON 未闭合），请重试或切换更快的模型".to_string());
+    }
+    Err("模型返回未包含有效 JSON 对象".to_string())
+}
 
 pub fn is_llm_configured(settings: &HashMap<String, String>) -> bool {
     let key = settings.get("llm_api_key").map(|s| s.trim()).unwrap_or("");
@@ -209,15 +319,12 @@ pub async fn refine_match_with_llm(
         job_title, company_name, jd_text, base_score, summary, skills, raw_text
     );
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-    {
+    let client = match shared_llm_client() {
         Ok(c) => c,
         Err(e) => {
             return json!({
                 "used_llm": false,
-                "reason": format!("HTTP 客户端异常: {e}"),
+                "reason": e,
                 "score": base_score,
             });
         }
@@ -229,8 +336,9 @@ pub async fn refine_match_with_llm(
         .json(&json!({
             "model": model,
             "temperature": 0.3,
+            "max_tokens": 4096,
             "messages": [
-                { "role": "system", "content": "你是求职匹配复核助手，只输出合法 JSON。" },
+                { "role": "system", "content": "你是求职匹配复核助手，只输出合法 JSON，不要输出思考过程。" },
                 { "role": "user", "content": prompt }
             ]
         }))
@@ -271,23 +379,20 @@ pub async fn refine_match_with_llm(
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let re = Regex::new(r"\{[\s\S]*\}").unwrap();
-    if let Some(m) = re.find(raw) {
-        if let Ok(parsed) = serde_json::from_str::<Value>(m.as_str()) {
-            let refined_score = parsed
-                .get("refined_score")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(base_score)
-                .clamp(0, 100);
-            return json!({
-                "used_llm": true,
-                "model": model,
-                "score": refined_score,
-                "verdict": parsed.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
-                "gap_analysis": parsed.get("gap_analysis").cloned().unwrap_or(json!([])),
-                "greeting": parsed.get("greeting").and_then(|v| v.as_str()).unwrap_or(""),
-            });
-        }
+    if let Ok(parsed) = extract_json_object(raw) {
+        let refined_score = parsed
+            .get("refined_score")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(base_score)
+            .clamp(0, 100);
+        return json!({
+            "used_llm": true,
+            "model": model,
+            "score": refined_score,
+            "verdict": parsed.get("verdict").and_then(|v| v.as_str()).unwrap_or(""),
+            "gap_analysis": parsed.get("gap_analysis").cloned().unwrap_or(json!([])),
+            "greeting": parsed.get("greeting").and_then(|v| v.as_str()).unwrap_or(""),
+        });
     }
 
     json!({
@@ -336,13 +441,7 @@ fn score_verdict(score: i64) -> &'static str {
 }
 
 pub fn parse_enrichment_content(raw: &str, resume: &Value, model: &str) -> Result<Value, String> {
-    let re = Regex::new(r"\{[\s\S]*\}").unwrap();
-    let candidate = re
-        .find(raw)
-        .map(|m| m.as_str())
-        .ok_or_else(|| "模型返回未包含 JSON 对象".to_string())?;
-    let parsed: Value =
-        serde_json::from_str(candidate).map_err(|e| format!("解析模型 JSON 失败: {e}"))?;
+    let parsed = extract_json_object(raw)?;
     let rubric = parsed
         .get("rubric")
         .and_then(|v| v.as_object())
@@ -447,11 +546,11 @@ pub async fn enrich_job_with_llm(
     let industry = job.get("industry").and_then(|v| v.as_str()).unwrap_or("");
     let jd = clip_chars(
         job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""),
-        3600,
+        2400,
     );
     let intro = clip_chars(
         job.get("company_intro").and_then(|v| v.as_str()).unwrap_or(""),
-        1000,
+        700,
     );
     let welfare_tags = job
         .get("welfare_tags")
@@ -467,12 +566,12 @@ pub async fn enrich_job_with_llm(
     let resume_packet = json!({
         "candidate_name": resume.get("candidate_name").cloned().unwrap_or(json!("")),
         "years_label": resume.get("years_label").cloned().unwrap_or(json!("")),
-        "summary": clip_chars(resume.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 700),
+        "summary": clip_chars(resume.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 500),
         "skills": resume.get("skills").cloned().unwrap_or(json!([])),
         "experiences": resume.get("experiences").cloned().unwrap_or(json!([])),
         "projects": resume.get("projects").cloned().unwrap_or(json!([])),
         "education": resume.get("education").cloned().unwrap_or(json!([])),
-        "raw_text_excerpt": clip_chars(resume.get("raw_text").and_then(|v| v.as_str()).unwrap_or(""), 2200),
+        "raw_text_excerpt": clip_chars(resume.get("raw_text").and_then(|v| v.as_str()).unwrap_or(""), 1400),
     });
 
     let intel_packet = intel.map(|i| {
@@ -480,12 +579,12 @@ pub async fn enrich_job_with_llm(
             "registered_name": i.get("registered_name").cloned().unwrap_or(json!("")),
             "credit": i.get("credit").cloned().unwrap_or(json!({})),
             "reputation": i.get("reputation").cloned().unwrap_or(json!({})),
-            "summary": i.get("summary").cloned().unwrap_or(json!("")),
+            "summary": clip_chars(i.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 240),
             "company_report": i.get("company_report").cloned().unwrap_or(json!({})),
             "snippets": i.get("snippets").and_then(|v| v.as_array()).map(|arr| {
-                arr.iter().take(10).map(|s| json!({
+                arr.iter().take(6).map(|s| json!({
                     "title": s.get("title").cloned().unwrap_or(json!("")),
-                    "snippet": clip_chars(s.get("snippet").and_then(|v| v.as_str()).unwrap_or(""), 360),
+                    "snippet": clip_chars(s.get("snippet").and_then(|v| v.as_str()).unwrap_or(""), 220),
                     "url": s.get("url").cloned().unwrap_or(json!("")),
                     "kind": s.get("kind").cloned().unwrap_or(json!("reputation")),
                 })).collect::<Vec<_>>()
@@ -540,52 +639,61 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
         intel_packet = intel_packet,
     );
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-    {
+    let client = match shared_llm_client() {
         Ok(c) => c,
-        Err(e) => return failed_enrichment(format!("初始化 HTTP 客户端失败: {e}")),
+        Err(e) => return failed_enrichment(e),
     };
-    let response = match client
-        .post(&url)
-        .header("Authorization", format!("Bearer {api_key}"))
-        .json(&json!({
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": 2200,
-            "messages": [
-                { "role": "system", "content": "你是严谨的求职匹配、沟通与企业背调助手，只输出合法 JSON。" },
-                { "role": "user", "content": prompt }
-            ]
-        }))
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => return failed_enrichment(format!("LLM 请求失败: {e}")),
-    };
-    if !response.status().is_success() {
-        let code = response.status().as_u16();
-        let body = response.text().await.unwrap_or_default();
-        return failed_enrichment(format!(
-            "LLM 接口返回 HTTP {code}: {}",
-            clip_chars(&body, 180)
-        ));
-    }
-    let body: Value = match response.json().await {
-        Ok(v) => v,
-        Err(e) => return failed_enrichment(format!("解析 LLM 响应失败: {e}")),
-    };
-    let raw = body
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    match parse_enrichment_content(raw, resume, model) {
-        Ok(mut value) => {
-            value["company_report"]["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
-            value
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let sys_msg = if attempt == 0 {
+            "你是严谨的求职匹配、沟通与企业背调助手，只输出一个紧凑合法 JSON 对象，不要 markdown 代码块，不要冗长解释。"
+        } else {
+            "只输出一行精简合法 JSON，严禁多余文字或思考说明，保证 JSON 完整闭合。"
+        };
+        let response = match client
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&json!({
+                "model": model,
+                "temperature": 0.2,
+                "max_tokens": 8192,
+                "messages": [
+                    { "role": "system", "content": sys_msg },
+                    { "role": "user", "content": prompt }
+                ]
+            }))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return failed_enrichment(format!("LLM 请求失败: {e}")),
+        };
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return failed_enrichment(format!(
+                "LLM 接口返回 HTTP {code}: {}",
+                clip_chars(&body, 180)
+            ));
         }
-        Err(e) => failed_enrichment(e),
+        let body: Value = match response.json().await {
+            Ok(v) => v,
+            Err(e) => return failed_enrichment(format!("解析 LLM 响应失败: {e}")),
+        };
+        let raw = body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match parse_enrichment_content(raw, resume, model) {
+            Ok(mut value) => {
+                value["company_report"]["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+                return value;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
     }
+    failed_enrichment(last_err)
 }

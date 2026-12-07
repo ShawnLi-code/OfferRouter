@@ -108,54 +108,33 @@
           <div class="toolbar-inputs">
             <button type="button" id="btn-patrol" class="btn btn-primary btn-sm">巡检新岗</button>
             <button type="button" id="btn-stop-patrol" class="btn btn-danger btn-sm" hidden>停止</button>
+            <button type="button" id="btn-toggle-patrol-cfg" class="btn btn-secondary btn-sm patrol-cfg-btn" aria-expanded="false" aria-controls="patrol-drawer">
+              <span>巡检配置</span>
+              <span id="patrol-summary-pill" class="patrol-summary-pill">待配置</span>
+              <span class="caret" aria-hidden="true">▾</span>
+            </button>
             <input type="search" id="job-search-input" placeholder="搜岗位 / 公司 / 关键词" aria-label="搜索岗位" class="input-compact toolbar-search">
           </div>
           <div class="toolbar-actions">
             <span id="live-log-latest" class="live-log-inline" aria-live="polite">就绪 · 选定岗位即可查看匹配、打招呼与企业背调</span>
-            <button type="button" id="btn-toggle-filters" class="btn btn-ghost btn-sm" aria-expanded="false" aria-controls="filters-drawer">筛选 ▾<span id="filter-count-dot" class="filter-dot" hidden></span></button>
+            <button type="button" id="btn-toggle-filters" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="filters-drawer">筛选 ▾<span id="filter-count-dot" class="filter-dot" hidden></span></button>
           </div>
         </header>
 
-        <!-- 低频选项统一收纳：筛选 / 排序 / 快采 / 巡检词 / 批量 -->
-        <div id="filters-drawer" class="filters-drawer" hidden>
+        <!-- 抽屉 1：巡检配置与单词快采（仅管抓什么岗、怎么抓） -->
+        <div id="patrol-drawer" class="filters-drawer patrol-drawer" hidden>
           <div class="filter-group">
-            <span class="filter-label">筛选与排序</span>
-            <label class="inline-ctrl">
-              <span>城市</span>
-              <select id="job-city-filter" aria-label="按城市筛选" class="input-compact">
-                <option value="all">全部城市</option>
-              </select>
-            </label>
-            <label class="inline-ctrl" id="job-commute-filter-wrap" hidden>
-              <span>通勤上限</span>
-              <select id="job-commute-filter" aria-label="按通勤筛选" class="input-compact">
-                <option value="all">不限</option>
-                <option value="60">≤ 60 分钟</option>
-                <option value="45">≤ 45 分钟</option>
-              </select>
-            </label>
-            <label class="inline-ctrl">
-              <span>排序</span>
-              <select id="job-sort-select" aria-label="排序方式" class="input-compact">
-                <option value="match">匹配度</option>
-                <option value="fav">收藏</option>
-                <option value="commute" id="job-sort-commute-opt">通勤</option>
-                <option value="recent">最新</option>
-              </select>
-            </label>
-            <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs">多选批量投递</button>
-            <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden>清空杂岗</button>
-          </div>
-
-          <div class="filter-group" id="custom-tags-group" hidden>
-            <span class="filter-label">专题标签</span>
-            <div id="custom-tag-chips" class="watchlist-chips"></div>
+            <span class="filter-label">巡检岗位词</span>
+            <div id="watchlist-chips" class="watchlist-chips"></div>
+            <div class="inline-add-group">
+              <input type="text" id="new-watchlist-kw" placeholder="新增岗位词" class="input-compact input-kw">
+              <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs">添加</button>
+              <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs">保存默认</button>
+            </div>
           </div>
 
           <div class="filter-group">
-            <span class="filter-label">单词快采</span>
-            <input type="text" id="scrape-query" value="" placeholder="输入岗位词快采" aria-label="单关键词快采" class="input-compact input-kw">
-            <button type="button" id="btn-scrape" class="btn btn-secondary btn-xs">快采</button>
+            <span class="filter-label">采集规则</span>
             <label class="inline-ctrl">
               <span>采集城市</span>
               <select id="scrape-city" class="input-compact">
@@ -182,16 +161,55 @@
                 <option value="single:Profile 1">主力账号</option>
               </select>
             </label>
-            <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden>批量测算通勤</button>
-            <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs">重算匹配分</button>
           </div>
 
           <div class="filter-group">
-            <span class="filter-label">巡检词</span>
-            <div id="watchlist-chips" class="watchlist-chips"></div>
-            <input type="text" id="new-watchlist-kw" placeholder="新增岗位词" class="input-compact input-kw">
-            <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs">添加</button>
-            <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs">保存为默认</button>
+            <span class="filter-label">单词快采</span>
+            <input type="text" id="scrape-query" value="" placeholder="输入单个岗位词立即快采" aria-label="单关键词快采" class="input-compact input-kw-wide">
+            <button type="button" id="btn-scrape" class="btn btn-secondary btn-xs">立即快采</button>
+            <div class="drawer-tools-right">
+              <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden>批量测算通勤</button>
+              <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs">重算匹配分</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 抽屉 2：岗位列表筛选与排序（仅管已抓取岗位的查看与批量操作） -->
+        <div id="filters-drawer" class="filters-drawer" hidden>
+          <div class="filter-group">
+            <span class="filter-label">列表筛选</span>
+            <label class="inline-ctrl">
+              <span>城市</span>
+              <select id="job-city-filter" aria-label="按城市筛选" class="input-compact">
+                <option value="all">全部城市</option>
+              </select>
+            </label>
+            <label class="inline-ctrl" id="job-commute-filter-wrap" hidden>
+              <span>通勤上限</span>
+              <select id="job-commute-filter" aria-label="按通勤筛选" class="input-compact">
+                <option value="all">不限</option>
+                <option value="60">≤ 60 分钟</option>
+                <option value="45">≤ 45 分钟</option>
+              </select>
+            </label>
+            <label class="inline-ctrl">
+              <span>排序</span>
+              <select id="job-sort-select" aria-label="排序方式" class="input-compact">
+                <option value="match">匹配度优先</option>
+                <option value="fav">收藏优先</option>
+                <option value="commute" id="job-sort-commute-opt">通勤最近</option>
+                <option value="recent">最新抓取</option>
+              </select>
+            </label>
+            <div class="drawer-tools-right">
+              <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs">多选批量投递</button>
+              <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden>清空杂岗</button>
+            </div>
+          </div>
+
+          <div class="filter-group" id="custom-tags-group" hidden>
+            <span class="filter-label">自定义标签</span>
+            <div id="custom-tag-chips" class="watchlist-chips"></div>
           </div>
         </div>
 
@@ -419,38 +437,47 @@
         </div>
         <div class="settings-stack">
           <section class="surface-box">
-            <h3>Boss 账号绑定与今日状态</h3>
-            <p class="muted">单号稳定巡检并自动去重；每日打招呼上限最高可设为 180，触发安全验证时自动保护暂停。</p>
+            <div class="settings-card-head">
+              <h3>1. Boss 账号绑定与额度</h3>
+              <p class="muted">单号稳定巡检并自动去重；每日打招呼上限最高 180，遇安全验证自动保护暂停。</p>
+            </div>
             <div id="tracks-config-list" class="stack-sm"></div>
           </section>
 
-          <section class="surface-box">
-            <h3>求职画像与日常巡检偏好</h3>
-            <form id="settings-form" class="stack-sm">
-              <div class="form-grid">
+          <form id="settings-form" class="settings-stack">
+            <section class="surface-box">
+              <div class="settings-card-head">
+                <h3>2. 巡检目标、筛选与通勤偏好</h3>
+                <p class="muted">清晰的 2 列分组排版；居住地址留空将彻底隐藏界面所有通勤选项。</p>
+              </div>
+              <div class="form-grid settings-form-grid">
                 <label class="field">
-                  <span>职业赛道预设（决定技能词典与杂岗过滤规则）</span>
+                  <span>职业赛道预设</span>
                   <select name="job_profile_preset" id="settings-profile-preset"></select>
                 </label>
                 <label class="field">
                   <span>企业背调偏好</span>
                   <select name="company_risk_mode" id="settings-risk-mode"></select>
                 </label>
-                <label class="field" style="grid-column: 1 / -1;">
+                <label class="field field-full">
                   <span>每日巡检目标岗位词（顿号、逗号或换行分隔）</span>
                   <textarea name="watchlist_text" rows="2" placeholder="输入想搜索的岗位词，如：前端开发、React、全栈工程师"></textarea>
                 </label>
                 <label class="field">
-                  <span>期望城市白名单（逗号分隔，留空或填“全国”不限）</span>
-                  <input type="text" name="expected_cities_text" placeholder="如：上海、杭州（留空不限城市）">
+                  <span>期望城市白名单（逗号分隔，留空不限）</span>
+                  <input type="text" name="expected_cities_text" placeholder="如：广州、深圳（留空不限城市）">
                 </label>
                 <label class="field">
-                  <span>所在城市</span>
-                  <input type="text" name="home_city" placeholder="选填，如：杭州">
+                  <span>最低起薪门槛 (K，0 表示不限)</span>
+                  <input type="number" name="filter_min_salary_k" min="0" max="100" step="1" value="0">
                 </label>
                 <label class="field">
-                  <span>我的居住地址</span>
-                  <input type="text" name="home_address" placeholder="选填；留空将彻底隐藏界面所有通勤选项">
+                  <span>理想薪资高亮区间 (K，填 0 关闭)</span>
+                  <div class="range-inline">
+                    <input type="number" name="target_salary_min_k" min="0" max="150" value="0" aria-label="理想薪资下限">
+                    <span class="muted">~</span>
+                    <input type="number" name="target_salary_max_k" min="0" max="200" value="0" aria-label="理想薪资上限">
+                  </div>
                 </label>
                 <label class="field">
                   <span>通勤出行方式</span>
@@ -461,16 +488,12 @@
                   </select>
                 </label>
                 <label class="field">
-                  <span>最低起薪过滤门槛 (K，0 表示不限)</span>
-                  <input type="number" name="filter_min_salary_k" min="0" max="100" step="1" value="0">
+                  <span>所在城市（用于通勤定位）</span>
+                  <input type="text" name="home_city" placeholder="选填，如：广州">
                 </label>
                 <label class="field">
-                  <span>重点高亮理想薪资范围 (K，填 0 关闭)</span>
-                  <div class="range-inline">
-                    <input type="number" name="target_salary_min_k" min="0" max="150" value="0" aria-label="理想薪资下限">
-                    <span class="muted">~</span>
-                    <input type="number" name="target_salary_max_k" min="0" max="200" value="0" aria-label="理想薪资上限">
-                  </div>
+                  <span>我的居住地址（留空隐藏通勤功能）</span>
+                  <input type="text" name="home_address" placeholder="选填；留空将彻底隐藏界面所有通勤选项">
                 </label>
                 <label class="field">
                   <span>点击「一键打招呼」默认行为</span>
@@ -482,15 +505,15 @@
                 <label class="field">
                   <span>默认顺带发送图片简历</span>
                   <select name="deliver_send_image">
-                    <option value="true">开启（能发图时自动发出高清图片简历）</option>
-                    <option value="false">关闭（仅发送文字招呼语）</option>
+                    <option value="true">开启（自动附高清图片简历）</option>
+                    <option value="false">关闭（仅发文字招呼语）</option>
                   </select>
                 </label>
                 <label class="field">
                   <span>每日定时自动巡检</span>
                   <select name="daily_check_enabled">
                     <option value="true">开启</option>
-                    <option value="false">关闭（仅手动点巡检）</option>
+                    <option value="false">关闭（仅手动巡检）</option>
                   </select>
                 </label>
                 <label class="field">
@@ -498,115 +521,114 @@
                   <input type="time" name="daily_check_time" value="09:30">
                 </label>
                 <label class="field">
-                  <span>自定义高权重核心词（逗号分隔，提升匹配分）</span>
+                  <span>自定义加分核心词（逗号分隔）</span>
                   <input type="text" name="custom_include_keywords" placeholder="如：LangGraph, K8s, B端SaaS">
                 </label>
                 <label class="field">
                   <span>自定义排除词（命中即过滤）</span>
                   <input type="text" name="custom_exclude_keywords" placeholder="如：外派, 电销, 驻场">
                 </label>
-                <label class="field" style="grid-column: 1 / -1;">
-                  <span>自定义专题筛选标签（每行一条：`标签名: 关键词1, 关键词2`；仅填写后才显示在岗位页筛选里）</span>
-                  <textarea name="custom_smart_tags_text" rows="2" placeholder="示例：&#10;远程/居家: 远程, remote, 居家办公&#10;Agent实战: agent, 智能体, rag, mcp"></textarea>
+                <label class="field field-full">
+                  <span>自定义专题筛选标签（每行一条：`标签名: 关键词1, 关键词2`；留空则不显示）</span>
+                  <textarea name="custom_smart_tags_text" rows="2" placeholder="示例：&#10;远程/居家: 远程, remote, 居家办公"></textarea>
                 </label>
               </div>
+            </section>
 
-              <div class="ai-settings-box">
-                <div class="settings-box-head">
-                  <div class="settings-box-title">
-                    <strong>AI 模型配置</strong>
-                    <span id="llm-config-badge" class="zone-tag zone-RED">未保存 Key</span>
-                  </div>
-                  <div class="settings-box-actions">
-                    <select id="llm-provider-preset" class="input-compact" aria-label="选择模型服务商预设"></select>
-                    <button type="button" id="btn-test-llm" class="btn btn-primary btn-xs">测试并保存启用</button>
-                    <button type="button" id="btn-save-ai" class="btn btn-secondary btn-xs">保存 AI 配置</button>
-                    <button type="button" id="btn-reset-prompt" class="btn btn-ghost btn-xs">恢复默认提示词</button>
-                  </div>
+            <section class="surface-box">
+              <div class="settings-box-head">
+                <div class="settings-box-title">
+                  <h3>3. AI 模型配置与个人常用语</h3>
+                  <span id="llm-config-badge" class="zone-tag zone-RED">未保存 Key</span>
                 </div>
-                <div class="form-grid">
-                  <label class="field">
-                    <span>AI Base URL</span>
-                    <input type="url" name="llm_base_url" placeholder="https://api.deepseek.com/v1">
-                  </label>
-                  <label class="field">
-                    <span>AI 模型名称</span>
-                    <div class="range-inline">
-                      <input type="text" name="llm_model" list="llm-models-datalist" placeholder="deepseek-chat" style="flex:1;min-width:0;">
-                      <button type="button" id="btn-fetch-models" class="btn btn-secondary btn-xs" style="flex:none;">拉取模型</button>
-                    </div>
-                    <datalist id="llm-models-datalist"></datalist>
-                    <span id="llm-models-hint" class="muted">可下拉选择拉取到的模型，也可自由手填</span>
-                  </label>
-                  <label class="field">
-                    <span>AI API Key（仅存本机，填入保存即启用）</span>
-                    <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key">
-                  </label>
-                  <label class="field">
-                    <span>抓取新岗时自动 AI 全面分析（打分 + 招呼语 + 追问 + 背调总结）</span>
-                    <select name="auto_ai_enrich_on_scrape">
-                      <option value="true">开启</option>
-                      <option value="false">关闭（仅手动点 AI 分析）</option>
-                    </select>
-                  </label>
-                </div>
-                <label class="field" style="margin-top:10px;">
-                  <span>连续沟通回复提示词（指导 AI 说人话、严禁硬靠不相关经历）</span>
-                  <textarea name="followup_reply_prompt" rows="6" style="font-size:12px;line-height:1.45;"></textarea>
-                </label>
-                <div class="quick-greetings-box">
-                  <span class="field-label">个人常用语（未配置 AI 模型时使用，最多 3 条）</span>
-                  <div class="form-grid">
-                    <input type="text" name="user_quick_greeting_1" maxlength="110" placeholder="常用语 1（选填）">
-                    <input type="text" name="user_quick_greeting_2" maxlength="110" placeholder="常用语 2（选填）">
-                    <input type="text" name="user_quick_greeting_3" maxlength="110" placeholder="常用语 3（选填）">
-                  </div>
-                  <span class="muted">全空即不显示；不会预置任何套话。</span>
+                <div class="settings-box-actions">
+                  <select id="llm-provider-preset" class="input-compact" aria-label="选择模型服务商预设"></select>
+                  <button type="button" id="btn-test-llm" class="btn btn-primary btn-xs">测试并保存启用</button>
+                  <button type="button" id="btn-save-ai" class="btn btn-secondary btn-xs">保存 AI 配置</button>
+                  <button type="button" id="btn-reset-prompt" class="btn btn-ghost btn-xs">恢复默认提示词</button>
                 </div>
               </div>
-
-              <div class="ai-settings-box">
-                <div class="settings-box-head">
-                  <div class="settings-box-title">
-                    <strong>定时同步岗位回复</strong>
-                    <span id="reply-sync-badge" class="zone-tag zone-SKIP">已关闭</span>
+              <div class="form-grid settings-form-grid">
+                <label class="field">
+                  <span>AI Base URL</span>
+                  <input type="url" name="llm_base_url" placeholder="https://api.deepseek.com/v1">
+                </label>
+                <label class="field">
+                  <span>AI 模型名称</span>
+                  <div class="range-inline">
+                    <input type="text" name="llm_model" list="llm-models-datalist" placeholder="deepseek-chat" style="flex:1;min-width:0;">
+                    <button type="button" id="btn-fetch-models" class="btn btn-secondary btn-xs" style="flex:none;">拉取模型</button>
                   </div>
+                  <datalist id="llm-models-datalist"></datalist>
+                  <span id="llm-models-hint" class="muted">可点击拉取并下拉选择，也可自由填写</span>
+                </label>
+                <label class="field">
+                  <span>AI API Key（仅存本机 SQLite）</span>
+                  <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key">
+                </label>
+                <label class="field">
+                  <span>抓取新岗时自动 AI 全面分析</span>
+                  <select name="auto_ai_enrich_on_scrape">
+                    <option value="true">开启（打分 + 招呼语 + 追问 + 背调总结）</option>
+                    <option value="false">关闭（仅手动点击时调用 AI）</option>
+                  </select>
+                </label>
+                <label class="field field-full">
+                  <span>连续沟通回复提示词（指导 AI 说人话、严禁虚构经历）</span>
+                  <textarea name="followup_reply_prompt" rows="5" style="font-size:12.5px;line-height:1.55;"></textarea>
+                </label>
+              </div>
+              <div class="quick-greetings-box">
+                <span class="field-label">个人常用语（未配置 AI 模型时显示，最多 3 条，默认全空无套话）</span>
+                <div class="stack-sm">
+                  <input type="text" name="user_quick_greeting_1" maxlength="110" placeholder="个人常用语 1（选填，例如：您好，看到贵司在招…）">
+                  <input type="text" name="user_quick_greeting_2" maxlength="110" placeholder="个人常用语 2（选填）">
+                  <input type="text" name="user_quick_greeting_3" maxlength="110" placeholder="个人常用语 3（选填）">
                 </div>
-                <div class="form-grid">
-                  <label class="field">
-                    <span>定时同步</span>
-                    <select name="reply_sync_enabled">
-                      <option value="true">开启</option>
-                      <option value="false">关闭</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>同步间隔</span>
-                    <select name="reply_sync_interval_min">
-                      <option value="10">10 分钟</option>
-                      <option value="15">15 分钟（推荐）</option>
-                      <option value="30">30 分钟</option>
-                      <option value="60">60 分钟</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>同步范围</span>
-                    <select name="reply_sync_mode">
-                      <option value="incremental">仅增量扫活跃与未读（推荐防风控）</option>
-                      <option value="full">全量同步全部沟通岗位</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>活跃时段</span>
-                    <input type="text" name="reply_sync_active_hours" placeholder="09:00-21:30">
-                  </label>
+              </div>
+            </section>
+
+            <section class="surface-box">
+              <div class="settings-box-head">
+                <div class="settings-box-title">
+                  <h3>4. 定时同步岗位回复 & 高级设置</h3>
+                  <span id="reply-sync-badge" class="zone-tag zone-SKIP">已关闭</span>
                 </div>
-                <p id="reply-sync-status" class="muted">上次自动同步：暂无</p>
+                <span id="reply-sync-status" class="muted">上次自动同步：暂无</span>
+              </div>
+              <div class="form-grid settings-form-grid">
+                <label class="field">
+                  <span>定时自动同步回复</span>
+                  <select name="reply_sync_enabled">
+                    <option value="true">开启</option>
+                    <option value="false">关闭</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>同步间隔（叠加 ±15% 拟人抖动）</span>
+                  <select name="reply_sync_interval_min">
+                    <option value="10">10 分钟</option>
+                    <option value="15">15 分钟（推荐）</option>
+                    <option value="30">30 分钟</option>
+                    <option value="60">60 分钟</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>同步范围</span>
+                  <select name="reply_sync_mode">
+                    <option value="incremental">仅增量扫活跃与未读（推荐防风控）</option>
+                    <option value="full">全量同步全部沟通岗位</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>活跃时段（夜间静默防异常）</span>
+                  <input type="text" name="reply_sync_active_hours" placeholder="09:00-21:30">
+                </label>
               </div>
 
               <details class="advanced-settings">
                 <summary>展开高级筛选规则、Ego 路径与防封间隔参数</summary>
-                <div class="form-grid" style="margin-top:12px;">
+                <div class="form-grid settings-form-grid" style="margin-top:12px;">
                   <label class="field">
                     <span>每词单次目标新增条数 (1-25)</span>
                     <input type="number" name="scrape_max_jobs" min="1" max="25" value="10">
@@ -689,12 +711,12 @@
                   </label>
                 </div>
               </details>
+            </section>
 
-              <div class="form-actions">
-                <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
-              </div>
-            </form>
-          </section>
+            <div class="form-actions settings-save-bar">
+              <button type="submit" class="btn btn-primary btn-sm">保存全部设置</button>
+            </div>
+          </form>
         </div>
       </section>
     </main>

@@ -63,6 +63,9 @@ const els = {
   verifyDesc: document.getElementById("verify-desc"),
   verifyDoneBtn: document.getElementById("verify-done-btn"),
   verifyDismissBtn: document.getElementById("verify-dismiss-btn"),
+  btnTogglePatrolCfg: document.getElementById("btn-toggle-patrol-cfg"),
+  patrolSummaryPill: document.getElementById("patrol-summary-pill"),
+  patrolDrawer: document.getElementById("patrol-drawer"),
   btnToggleFilters: document.getElementById("btn-toggle-filters"),
   filtersDrawer: document.getElementById("filters-drawer"),
   filterCountDot: document.getElementById("filter-count-dot"),
@@ -388,11 +391,28 @@ els.themeToggleBtn.addEventListener("click", () => {
 
 els.sideScrapeRetention?.addEventListener("click", () => switchView("funnel"));
 
+els.btnTogglePatrolCfg?.addEventListener("click", () => {
+  const open = els.patrolDrawer.hidden;
+  els.patrolDrawer.hidden = !open;
+  els.btnTogglePatrolCfg.setAttribute("aria-expanded", String(open));
+  if (open && els.filtersDrawer && !els.filtersDrawer.hidden) {
+    els.filtersDrawer.hidden = true;
+    els.btnToggleFilters?.setAttribute("aria-expanded", "false");
+  }
+});
+
 els.btnToggleFilters?.addEventListener("click", () => {
   const open = els.filtersDrawer.hidden;
   els.filtersDrawer.hidden = !open;
   els.btnToggleFilters.setAttribute("aria-expanded", String(open));
+  if (open && els.patrolDrawer && !els.patrolDrawer.hidden) {
+    els.patrolDrawer.hidden = true;
+    els.btnTogglePatrolCfg?.setAttribute("aria-expanded", "false");
+  }
 });
+
+els.scrapeCity?.addEventListener("change", () => updatePatrolSummaryPill());
+els.scrapeMax?.addEventListener("change", () => updatePatrolSummaryPill());
 
 function bindFilterSegButtons() {
   document.querySelectorAll(".seg-btn[data-filter]").forEach((btn) => {
@@ -410,10 +430,14 @@ function bindFilterSegButtons() {
 }
 bindFilterSegButtons();
 
+let searchDebounceTimer = null;
 els.jobSearchInput.addEventListener("input", () => {
-  state.searchText = els.jobSearchInput.value.trim().toLowerCase();
-  renderJobList();
-  renderInspector();
+  clearTimeout(searchDebounceTimer);
+  searchDebounceTimer = setTimeout(() => {
+    state.searchText = els.jobSearchInput.value.trim().toLowerCase();
+    renderJobList();
+    renderInspector();
+  }, 110);
 });
 
 els.jobCityFilter?.addEventListener("change", () => {
@@ -466,7 +490,8 @@ async function refreshState() {
   syncWatchlistFromSettings(data.settings);
   setWorkerBusy(Boolean(data.activeLock || data.patrolRunning), data.activeLock?.label || (data.patrolRunning ? "每日巡检中..." : ""));
   if (!state.selectedJobId && data.jobs?.length > 0) {
-    const firstPass = data.jobs.find((j) => (j.filter_status || "PASS") === "PASS") || data.jobs[0];
+    const firstVisible = getFilteredSortedJobs()[0];
+    const firstPass = firstVisible || data.jobs.find((j) => (j.filter_status || "PASS") === "PASS") || data.jobs[0];
     state.selectedJobId = firstPass.id;
   }
   renderAll();
@@ -585,13 +610,23 @@ function renderCitySelectControl() {
   els.scrapeCity.dataset.initialized = "1";
 }
 
+const LEGACY_PRESET_TAG_IDS = new Set([
+  "voice_ai",
+  "high_conc",
+  "ai_fe",
+  "agent_rag",
+  "ai_pm",
+  "growth_roi",
+  "aigc_design",
+]);
+
 function getUserCustomTags() {
   const raw = state.data?.settings?.custom_smart_tags;
   if (!raw) return [];
-  // 预设自带的专题标签（如语音/外呼）不算用户自定义，不在筛选里出现。
-  const presetIds = new Set(
-    (state.data?.profile_presets || []).flatMap((p) => (p.defaultSmartTags || []).map((t) => String(t?.id || "")))
-  );
+  const presetIds = new Set([
+    ...LEGACY_PRESET_TAG_IDS,
+    ...(state.data?.profile_presets || []).flatMap((p) => (p.defaultSmartTags || []).map((t) => String(t?.id || ""))),
+  ]);
   try {
     const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (!Array.isArray(arr)) return [];
@@ -605,6 +640,18 @@ function getUserCustomTags() {
   } catch {
     return [];
   }
+}
+
+function updatePatrolSummaryPill() {
+  if (!els.patrolSummaryPill) return;
+  const cityOpt = els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim()
+    || (state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name
+    || "全国";
+  const kwCount = state.selectedWatchlist.size || state.watchlist.length;
+  const maxPer = Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10);
+  els.patrolSummaryPill.textContent = kwCount > 0
+    ? `${cityOpt} · ${kwCount}词 · 每词${maxPer}条`
+    : `${cityOpt} · 未设巡检词`;
 }
 
 // 自定义专题标签只在用户自己在设置里填了才出现；预设标签（语音/外呼等）不再展示。
@@ -677,6 +724,7 @@ function renderSidebarSummary() {
   }
   renderCityFilterOptions();
   updateFilterIndicator();
+  updatePatrolSummaryPill();
   els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || filtered.length === 0;
 
   const t1 = tracks[0];
@@ -743,6 +791,8 @@ function renderWatchlistChips() {
       renderWatchlistChips();
     });
   });
+
+  updatePatrolSummaryPill();
 }
 
 function renderProfileSelectors() {
@@ -885,93 +935,132 @@ async function toggleJobFavorite(jobId) {
   }
 }
 
+const JOB_LIST_PAGE_SIZE = 60;
+let renderedJobsSnapshot = [];
+let renderedJobsCount = 0;
+
+function buildJobRowHtml(j, hasHome) {
+  const selected = j.id === state.selectedJobId;
+  const checked = state.batchSelectedIds.has(j.id);
+  const isFav = Boolean(j.is_favorite);
+  const isFiltered = j.filter_status === "FILTERED";
+  const adv = j.apply_advice || j.match?.apply_advice || "REVISE_FIRST";
+  const isAi = Boolean(j.ai_enriched || j.match?.ai_enriched);
+  const scoreVal = isAi ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0);
+  const welfare = getWelfareTags(j).slice(0, 2).map((t) => `<span class="job-row-welfare-tag">${esc(t)}</span>`).join("");
+  const city = String(j.city || "").replace(/市$/, "").trim();
+  const commute = hasHome ? commuteText(j) : "";
+  const delivery = deliveryBadgeHtml(j);
+  const rowBtn = `
+    <div class="job-row" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
+      <div class="job-row-top">
+        <div class="job-row-title-wrap">
+          ${j.platform && j.platform !== "boss" ? platformBadgeHtml(j.platform) : ""}
+          <span class="job-row-title">${esc(j.job_title)}</span>
+        </div>
+        <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
+      </div>
+      <div class="job-row-sub"><span>${esc([j.company_name, j.scale, city].filter(Boolean).join(" · "))}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
+      <div class="job-row-meta">
+        ${isFiltered
+          ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
+          : `<span class="zone-tag advice-${esc(adv)}">${isAi ? "AI " : ""}${esc(scoreVal)} 分</span>`}
+        ${commute ? `<span class="job-row-commute">${esc(commute)}</span>` : ""}
+        ${delivery ? `<span class="job-row-delivery">${esc(delivery)}</span>` : ""}
+        <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
+      </div>
+    </div>
+  `;
+  if (!state.batchMode) return rowBtn;
+  return `
+    <div class="job-row-wrap">
+      <label class="batch-job-chk-wrap" title="勾选加入批量投递">
+        <input type="checkbox" class="batch-job-chk" data-batch-chk="${j.id}" ${checked ? "checked" : ""}>
+      </label>
+      ${rowBtn}
+    </div>
+  `;
+}
+
+function appendNextJobBatch() {
+  if (renderedJobsCount >= renderedJobsSnapshot.length) return;
+  const hasHome = Boolean(String(state.data?.settings?.home_address || "").trim());
+  const slice = renderedJobsSnapshot.slice(renderedJobsCount, renderedJobsCount + JOB_LIST_PAGE_SIZE);
+  renderedJobsCount += slice.length;
+  const moreEl = els.jobListPane.querySelector(".job-list-more");
+  if (moreEl) moreEl.remove();
+  const fragHtml = slice.map((j) => buildJobRowHtml(j, hasHome)).join("")
+    + (renderedJobsCount < renderedJobsSnapshot.length
+      ? `<button type="button" class="job-list-more btn btn-ghost btn-xs" data-load-more-jobs="1">继续加载剩余 ${renderedJobsSnapshot.length - renderedJobsCount} 个岗位…</button>`
+      : "");
+  els.jobListPane.insertAdjacentHTML("beforeend", fragHtml);
+}
+
+if (els.jobListPane && els.jobListPane.dataset.delegated !== "1") {
+  els.jobListPane.dataset.delegated = "1";
+  els.jobListPane.addEventListener("click", (e) => {
+    const loadMore = e.target.closest("[data-load-more-jobs]");
+    if (loadMore) {
+      appendNextJobBatch();
+      return;
+    }
+    const favBtn = e.target.closest("[data-toggle-fav]");
+    if (favBtn) {
+      e.stopPropagation();
+      toggleJobFavorite(Number(favBtn.dataset.toggleFav));
+      return;
+    }
+    if (e.target.closest(".batch-job-chk-wrap")) return;
+    const row = e.target.closest("[data-select-job]");
+    if (!row) return;
+    const nextId = Number(row.dataset.selectJob);
+    if (state.selectedJobId !== nextId) {
+      const prevEl = els.jobListPane.querySelector('[data-select-job][aria-selected="true"]');
+      if (prevEl) prevEl.setAttribute("aria-selected", "false");
+      row.setAttribute("aria-selected", "true");
+      state.selectedJobId = nextId;
+    }
+    renderInspector(false);
+  });
+  els.jobListPane.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const row = e.target.closest("[data-select-job]");
+    if (!row || e.target.closest("[data-toggle-fav]")) return;
+    e.preventDefault();
+    row.click();
+  });
+  els.jobListPane.addEventListener("change", (e) => {
+    const chk = e.target.closest("[data-batch-chk]");
+    if (!chk) return;
+    const id = Number(chk.dataset.batchChk);
+    if (chk.checked) state.batchSelectedIds.add(id);
+    else state.batchSelectedIds.delete(id);
+    state.batchQuickLimit = null;
+    updateBatchBarUi();
+  });
+  els.jobListPane.addEventListener("scroll", () => {
+    if (renderedJobsCount >= renderedJobsSnapshot.length) return;
+    const remaining = els.jobListPane.scrollHeight - els.jobListPane.scrollTop - els.jobListPane.clientHeight;
+    if (remaining < 240) appendNextJobBatch();
+  }, { passive: true });
+}
+
 function renderJobList() {
   const jobs = getFilteredSortedJobs();
+  renderedJobsSnapshot = jobs;
+  renderedJobsCount = 0;
   if (jobs.length === 0) {
     els.jobListPane.innerHTML = `<div class="empty-state">${state.activeFilter === "FAVORITES" ? "暂无收藏岗位，点击任意岗位右侧的星标即可加入收藏。" : "当前分类下暂无岗位。"}</div>`;
     return;
   }
   const hasHome = Boolean(String(state.data?.settings?.home_address || "").trim());
-
-  els.jobListPane.innerHTML = jobs
-    .map((j) => {
-      const selected = j.id === state.selectedJobId;
-      const checked = state.batchSelectedIds.has(j.id);
-      const isFav = Boolean(j.is_favorite);
-      const isFiltered = j.filter_status === "FILTERED";
-      const adv = j.apply_advice || j.match?.apply_advice || "REVISE_FIRST";
-      const welfare = getWelfareTags(j).slice(0, 2).map((t) => `<span class="job-row-welfare-tag">${esc(t)}</span>`).join("");
-      const city = String(j.city || "").replace(/市$/, "").trim();
-      const commute = hasHome ? commuteText(j) : "";
-      const delivery = deliveryBadgeHtml(j);
-      const rowBtn = `
-        <div class="job-row" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
-          <div class="job-row-top">
-            <div class="job-row-title-wrap">
-              ${j.platform && j.platform !== "boss" ? platformBadgeHtml(j.platform) : ""}
-              <span class="job-row-title">${esc(j.job_title)}</span>
-            </div>
-            <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
-          </div>
-          <div class="job-row-sub"><span>${esc([j.company_name, j.scale, city].filter(Boolean).join(" · "))}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
-          <div class="job-row-meta">
-            ${isFiltered
-              ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
-              : `<span class="zone-tag advice-${esc(adv)}">${(j.ai_enriched || j.match?.ai_enriched) ? "AI " : ""}${esc((j.ai_enriched || j.match?.ai_enriched) ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0))} 分</span>`}
-            ${commute ? `<span>${esc(commute)}</span>` : ""}
-            ${delivery ? `<span>${esc(delivery)}</span>` : ""}
-            <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
-          </div>
-        </div>
-      `;
-      if (!state.batchMode) return rowBtn;
-      return `
-        <div class="job-row-wrap">
-          <label class="batch-job-chk-wrap" title="勾选加入批量投递">
-            <input type="checkbox" class="batch-job-chk" data-batch-chk="${j.id}" ${checked ? "checked" : ""}>
-          </label>
-          ${rowBtn}
-        </div>
-      `;
-    })
-    .join("");
-
-  els.jobListPane.querySelectorAll("[data-toggle-fav]").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      toggleJobFavorite(Number(btn.dataset.toggleFav));
-    });
-  });
-
-  els.jobListPane.querySelectorAll("[data-batch-chk]").forEach((chk) => {
-    chk.addEventListener("change", () => {
-      const id = Number(chk.dataset.batchChk);
-      if (chk.checked) state.batchSelectedIds.add(id);
-      else state.batchSelectedIds.delete(id);
-      state.batchQuickLimit = null;
-      updateBatchBarUi();
-    });
-  });
-
-  els.jobListPane.querySelectorAll("[data-select-job]").forEach((btn) => {
-    const activate = () => {
-      const nextId = Number(btn.dataset.selectJob);
-      if (state.selectedJobId !== nextId) {
-        const prevEl = els.jobListPane.querySelector('[data-select-job][aria-selected="true"]');
-        if (prevEl) prevEl.setAttribute("aria-selected", "false");
-        btn.setAttribute("aria-selected", "true");
-        state.selectedJobId = nextId;
-      }
-      renderInspector(false);
-    };
-    btn.addEventListener("click", activate);
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        activate();
-      }
-    });
-  });
+  const selIdx = state.selectedJobId ? jobs.findIndex((x) => x.id === state.selectedJobId) : -1;
+  const initCount = selIdx >= JOB_LIST_PAGE_SIZE ? Math.min(jobs.length, selIdx + 20) : Math.min(jobs.length, JOB_LIST_PAGE_SIZE);
+  renderedJobsCount = initCount;
+  els.jobListPane.innerHTML = jobs.slice(0, initCount).map((j) => buildJobRowHtml(j, hasHome)).join("")
+    + (renderedJobsCount < jobs.length
+      ? `<button type="button" class="job-list-more btn btn-ghost btn-xs" data-load-more-jobs="1">继续加载剩余 ${jobs.length - renderedJobsCount} 个岗位…</button>`
+      : "");
 }
 
 function pickBestProfileForJob(job, tracks, profilePool) {
@@ -1015,18 +1104,28 @@ function intelSourceLinksHtml(sources, snippets) {
   return out.length ? out.join("") : `<span class="muted">暂无公开来源</span>`;
 }
 
+function isPlaceholderText(s) {
+  const t = String(s || "").trim();
+  return !t || t.includes("需配置 AI 模型") || t.includes("未知（未查到") || t === "未知";
+}
+
 function renderIntelTabHtml(job, intel, llmConfigured) {
   const report = intel?.company_report && typeof intel.company_report === "object" ? intel.company_report : {};
   const credit = intel?.credit || {};
   const reputation = intel?.reputation || {};
   const registered = String(intel?.registered_name || "").trim();
   const welfareTags = getWelfareTags(job);
-  const business = report.business || job.industry || "";
+  const business = report.business || job.company_intro || job.industry || "";
   const profitability = report.profitability || job.financing || "";
   const teamParts = [report.team_size, !report.team_size ? job.scale : "", credit.insured_count != null && !String(report.team_size || "").includes("参保") ? `工商参保 ${credit.insured_count} 人` : ""]
     .map((x) => String(x || "").trim()).filter(Boolean);
-  const schedule = [report.work_schedule, job.work_time_hint].map((x) => String(x || "").trim()).find(Boolean) || "";
-  const welfare = String(report.welfare || "").trim();
+  const rawSchedule = [report.work_schedule, job.work_time_hint].map((x) => String(x || "").trim()).find(Boolean) || "";
+  const rawWelfare = String(report.welfare || "").trim();
+  const schedule = isPlaceholderText(rawSchedule) ? "" : rawSchedule;
+  const welfare = isPlaceholderText(rawWelfare) ? "" : rawWelfare;
+  const dedupedWelfareText = (welfare && welfare !== schedule) ? welfare : "";
+  const hasRealWelfare = Boolean(schedule || dedupedWelfareText || welfareTags.length);
+
   const positiveTags = [
     ...(Array.isArray(reputation.positive_tags) ? reputation.positive_tags : []),
     ...(Array.isArray(report.highlights) ? report.highlights : []),
@@ -1042,66 +1141,90 @@ function renderIntelTabHtml(job, intel, llmConfigured) {
   const lookup = registered || job.company_name || "";
   const intro = String(job.company_intro || "").trim();
 
+  const cleanSummary = String(intel?.summary || "")
+    .replace(/查验信号[:：][^；;。]+[；;。]?/g, "")
+    .trim();
+  const cleanSources = (Array.isArray(report.sources) ? report.sources : [])
+    .filter((s) => s?.url && !/背调\s*OR\s*背景调查|百度图片/i.test(`${s.title || ""} ${s.url || ""}`));
+  const cleanSnippets = (Array.isArray(intel?.snippets) ? intel.snippets : [])
+    .filter((s) => s?.url && !/背调\s*OR\s*背景调查|百度图片/i.test(`${s.title || ""} ${s.url || ""}`));
+  const isAiReport = report.generated_by === "llm";
+
   return `
-    <section class="surface-box">
+    <section class="surface-box intel-surface">
       <div class="intel-head">
         <div>
-          <h3 class="intel-head-title">企业背调</h3>
+          <div class="intel-title-row">
+            <h3 class="intel-head-title">企业背调</h3>
+            ${isAiReport
+              ? `<span class="zone-tag zone-GREEN">AI 已提炼</span>`
+              : `<span class="zone-tag zone-SKIP">${llmConfigured ? "待 AI 提炼" : "基础工商与 Boss 信息"}</span>`}
+          </div>
           <p class="intel-head-meta">
-            <span>${esc(registered || "工商全称未知")}</span>
-            ${credit.established_year ? `<span>成立 ${esc(credit.established_year)} 年</span>` : ""}
+            <span>${esc(registered || job.company_name || "工商全称未知")}</span>
+            ${credit.established_year ? `<span>成立于 ${esc(credit.established_year)} 年</span>` : ""}
+            ${credit.paid_capital ? `<span>实缴 ${esc(credit.paid_capital)}</span>` : ""}
             ${credit.insured_count != null ? `<span>参保 ${esc(credit.insured_count)} 人</span>` : ""}
           </p>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="insp-refresh-intel">${llmConfigured ? "联网背调并分析" : "联网背调"}</button>
+        <button type="button" class="btn btn-primary btn-sm" id="insp-refresh-intel">${llmConfigured ? "联网背调并 AI 提炼" : "联网刷新背调"}</button>
       </div>
 
+      ${redFlags.length ? `
+        <div class="intel-risk-banner">
+          <span class="intel-risk-title">避雷提示</span>
+          <div class="intel-tags">${redFlags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}</div>
+        </div>` : ""}
+
       <div class="intel-grid">
-        <div class="intel-item">
-          <span class="intel-label">主营业务</span>
+        <div class="intel-item intel-item-wide">
+          <span class="intel-label">主营业务与核心产品</span>
           ${intelValueHtml(business)}
         </div>
         <div class="intel-item">
-          <span class="intel-label">盈利 / 融资</span>
+          <span class="intel-label">盈利 / 融资阶段</span>
           ${intelValueHtml(profitability)}
         </div>
         <div class="intel-item">
-          <span class="intel-label">团队规模</span>
-          ${intelValueHtml(teamParts.join("；"))}
+          <span class="intel-label">团队与参保规模</span>
+          ${intelValueHtml(teamParts.join(" · "))}
         </div>
         <div class="intel-item">
-          <span class="intel-label">双休与福利</span>
-          ${schedule ? intelValueHtml(schedule) : ""}
-          ${welfareTags.length
-            ? `<span class="intel-tags">${welfareTags.map((t) => `<span class="intel-tag">${esc(t)}</span>`).join("")}</span>`
-            : (welfare ? intelValueHtml(welfare) : `<span class="intel-value is-unknown">未知</span>`)}
+          <span class="intel-label">双休与员工福利</span>
+          ${hasRealWelfare ? `
+            ${schedule ? intelValueHtml(schedule) : ""}
+            ${welfareTags.length ? `<span class="intel-tags">${welfareTags.map((t) => `<span class="intel-tag">${esc(t)}</span>`).join("")}</span>` : ""}
+            ${dedupedWelfareText ? intelValueHtml(dedupedWelfareText) : ""}
+          ` : `<span class="intel-value is-unknown">${llmConfigured ? "暂未提取到双休/福利，点右上角「联网背调并 AI 提炼」获取" : "暂未披露，可点下方脉脉 / 知乎直查"}</span>`}
         </div>
         <div class="intel-item">
-          <span class="intel-label">口碑与避雷</span>
-          ${redFlags.length
-            ? intelTagsHtml(redFlags, "intel-tag-bad")
-            : `<span class="intel-value is-unknown">暂未发现负面信号</span>`}
-          ${positiveTags.length ? intelTagsHtml(positiveTags, "intel-tag-good") : ""}
+          <span class="intel-label">口碑亮点与避雷</span>
+          ${positiveTags.length
+            ? intelTagsHtml(positiveTags, "intel-tag-good")
+            : (!redFlags.length ? `<span class="intel-value is-unknown">暂未发现明显负面或亮点标签</span>` : `<span class="intel-value is-unknown">详见顶部避雷提示</span>`)}
         </div>
       </div>
 
-      ${intel?.summary ? `<p class="intel-summary">${esc(intel.summary)}</p>` : ""}
+      ${cleanSummary ? `<p class="intel-summary">${esc(cleanSummary)}</p>` : ""}
 
-      ${intro ? `
+      ${intro && intro !== business ? `
         <details class="intel-block">
-          <summary>公司简介</summary>
+          <summary>查看公司简介原文</summary>
           <p class="intel-summary">${esc(intro)}</p>
         </details>` : ""}
 
-      <div class="intel-block">
-        <span class="intel-label">查证来源与外链</span>
-        <div class="intel-links">
-          ${intelSourceLinksHtml(report.sources, intel?.snippets)}
+      <div class="intel-block intel-links-block">
+        <span class="intel-label">第三方权威核验入口</span>
+        <div class="intel-links-pills">
           ${INTEL_LINKS.map((l) => {
             const url = l.url(lookup);
-            return `<a href="${esc(url)}" data-open-https="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(l.name)}</a>`;
+            return `<a class="intel-link-pill" href="${esc(url)}" data-open-https="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(l.name)} ↗</a>`;
           }).join("")}
         </div>
+        ${(cleanSources.length || cleanSnippets.length) ? `
+          <div class="intel-sources-list">
+            ${intelSourceLinksHtml(cleanSources, cleanSnippets)}
+          </div>` : ""}
       </div>
     </section>
   `;
@@ -1392,10 +1515,24 @@ async function renderInspector(fetchFresh = false) {
         body: JSON.stringify({ runWebSearch, forceIntelRefresh: runWebSearch }),
       });
       const next = res?.job || res;
-      if (next && typeof next === "object" && next.id) state.jobDetailCache.set(job.id, next);
-      await refreshState();
-      await renderInspector(true);
-      els.liveLogLatest.textContent = "AI 分析已更新";
+      if (next && typeof next === "object" && next.id) {
+        state.jobDetailCache.set(job.id, next);
+        const listIdx = (state.data?.jobs || []).findIndex((x) => x.id === job.id);
+        if (listIdx >= 0) {
+          state.data.jobs[listIdx] = {
+            ...state.data.jobs[listIdx],
+            match_score: next.match_score ?? state.data.jobs[listIdx].match_score,
+            apply_advice: next.apply_advice ?? state.data.jobs[listIdx].apply_advice,
+            ai_enriched: Boolean(next.match?.ai_enriched || next.ai_enriched),
+            ai_verdict: next.match?.ai_verdict || next.ai_verdict || "",
+            ai_match_reason: next.match?.ai_match_reason || next.ai_match_reason || "",
+            match: { ...(state.data.jobs[listIdx].match || {}), ...(next.match || {}) },
+          };
+        }
+      }
+      renderJobList();
+      await renderInspector(false);
+      els.liveLogLatest.textContent = "AI 深度分析已更新";
     } catch (err) {
       if (/not found|404/i.test(err.message)) {
         alert("当前后端尚未支持 AI 分析接口（/api/jobs/:id/ai-enrich），请升级后端后重试。");
@@ -1453,11 +1590,18 @@ async function renderInspector(fetchFresh = false) {
 
   document.getElementById("insp-save-notes").addEventListener("click", async () => {
     const notes = document.getElementById("insp-notes").value;
+    const greeting = greetingEl.value.trim();
+    const listItem = (state.data?.jobs || []).find((x) => x.id === job.id);
+    if (listItem) listItem.notes = notes;
+    const cached = state.jobDetailCache.get(job.id);
+    if (cached) {
+      cached.notes = notes;
+      cached.custom_greeting = greeting;
+    }
     await api(`/api/jobs/${job.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ notes, custom_greeting: greetingEl.value.trim() }),
+      body: JSON.stringify({ notes, custom_greeting: greeting }),
     });
-    await refreshState();
     els.liveLogLatest.textContent = "已保存岗位备注";
   });
 
@@ -3756,7 +3900,7 @@ async function cancelActiveTask() {
     setWorkerBusy(false);
     await refreshState();
     const label = res.aborted?.abortedLabel;
-    els.liveLogLatest.textContent = label ? `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "⏹️ 已释放任务锁";
+    els.liveLogLatest.textContent = label ? `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "已释放任务锁";
   } catch (err) {
     alert(err.message);
   } finally {
@@ -3780,7 +3924,7 @@ els.verifyDismissBtn.addEventListener("click", () => { els.verifyBanner.hidden =
 
 function handleServerEvent(kind, p) {
   if (kind === "log" && p?.message) {
-    els.liveLogLatest.textContent = p.message;
+    els.liveLogLatest.textContent = String(p.message).replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\s]+/u, "");
   } else if (kind === "patrol-progress" && p) {
     if (p.done) {
       refreshState();

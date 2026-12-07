@@ -5,6 +5,7 @@ use crate::profiles::{
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 pub const DEFAULT_TARGET_ROLES: &[&str] = &[
     "AI应用测试",
@@ -58,11 +59,18 @@ fn cluster_label(cluster: &str) -> &'static str {
 }
 
 pub fn is_voice_outbound_job(job: &Value) -> bool {
+    static STRONG_RE: OnceLock<Regex> = OnceLock::new();
+    static WEAK_CN_RE: OnceLock<Regex> = OnceLock::new();
+    static VOICE_SEARCH_RE: OnceLock<Regex> = OnceLock::new();
+    static AI_CTX_RE: OnceLock<Regex> = OnceLock::new();
+
     let title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or("");
     let jd = job.get("jd_text").and_then(|v| v.as_str()).unwrap_or("");
     let query = job.get("matched_query").and_then(|v| v.as_str()).unwrap_or("");
     let hay = format!("{title}\n{jd}");
-    let strong_re = Regex::new(r"(?i)(?:AI|智能)?外呼|外呼机器人|语音机器人|智能音箱|语音助手|语音交互|智能语音|对话机器人|全双工|barge-in|freeswitch|sip\s*信令|voip|呼叫中心|语音合成|语音识别|语音唤醒|降噪.*语音|语音.*打断|asr.*tts|tts.*asr").unwrap();
+    let strong_re = STRONG_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:AI|智能)?外呼|外呼机器人|语音机器人|智能音箱|语音助手|语音交互|智能语音|对话机器人|全双工|barge-in|freeswitch|sip\s*信令|voip|呼叫中心|语音合成|语音识别|语音唤醒|降噪.*语音|语音.*打断|asr.*tts|tts.*asr").unwrap()
+    });
     if strong_re.is_match(&hay) {
         return true;
     }
@@ -70,10 +78,17 @@ pub fn is_voice_outbound_job(job: &Value) -> bool {
     let weak_ascii = ["asr", "tts", "vad", "wer", "cer", "sip", "webrtc"]
         .iter()
         .any(|tok| crate::profiles::contains_ascii_token_boundary(&hay_low, tok));
-    let weak_cn = Regex::new(r"语音测试|音频测试|智能客服|声学测试").unwrap().is_match(&hay);
-    let from_voice_search = Regex::new(r"语音|外呼|音箱|ASR|TTS|呼叫中心|对话机器人|智能客服").unwrap().is_match(query);
+    let weak_cn = WEAK_CN_RE
+        .get_or_init(|| Regex::new(r"语音测试|音频测试|智能客服|声学测试").unwrap())
+        .is_match(&hay);
+    let from_voice_search = VOICE_SEARCH_RE
+        .get_or_init(|| Regex::new(r"语音|外呼|音箱|ASR|TTS|呼叫中心|对话机器人|智能客服").unwrap())
+        .is_match(query);
     if (weak_ascii || weak_cn)
-        && (from_voice_search || Regex::new(r"(?i)ai|大模型|llm|机器人|音箱|智能体|agent|语音|对话").unwrap().is_match(&hay))
+        && (from_voice_search
+            || AI_CTX_RE
+                .get_or_init(|| Regex::new(r"(?i)ai|大模型|llm|机器人|音箱|智能体|agent|语音|对话").unwrap())
+                .is_match(&hay))
     {
         return true;
     }
@@ -85,9 +100,13 @@ fn has_capability(lower_text: &str, cap: &CapabilityItem) -> bool {
 }
 
 fn split_must_vs_bonus(jd_text: &str) -> (String, String, String) {
-    let split_re = Regex::new(r"[\r\n。；;]+").unwrap();
-    let bonus_re = Regex::new(r"加分|优先|了解即可|有.*经验者优先").unwrap();
-    let duty_re = Regex::new(r"负责|承担|设计|编写|执行|搭建|主导|推动|评测|优化").unwrap();
+    static SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    static BONUS_RE: OnceLock<Regex> = OnceLock::new();
+    static DUTY_RE: OnceLock<Regex> = OnceLock::new();
+
+    let split_re = SPLIT_RE.get_or_init(|| Regex::new(r"[\r\n。；;]+").unwrap());
+    let bonus_re = BONUS_RE.get_or_init(|| Regex::new(r"加分|优先|了解即可|有.*经验者优先").unwrap());
+    let duty_re = DUTY_RE.get_or_init(|| Regex::new(r"负责|承担|设计|编写|执行|搭建|主导|推动|评测|优化").unwrap());
 
     let mut must_lines = Vec::new();
     let mut bonus_lines = Vec::new();
