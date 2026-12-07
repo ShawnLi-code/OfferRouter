@@ -32,8 +32,6 @@ const state = {
   batchRunning: false,
   batchAbortRequested: false,
   jobDetailCache: new Map(),
-  companyTabFilters: { size: "", match: "", strength: "", risk: "" },
-  companyFilterJobId: null,
 };
 
 const els = {
@@ -65,9 +63,14 @@ const els = {
   verifyDesc: document.getElementById("verify-desc"),
   verifyDoneBtn: document.getElementById("verify-done-btn"),
   verifyDismissBtn: document.getElementById("verify-dismiss-btn"),
-  btnToggleWatchlist: document.getElementById("btn-toggle-watchlist"),
-  watchlistCountLabel: document.getElementById("watchlist-count-label"),
-  watchlistDrawer: document.getElementById("watchlist-drawer"),
+  btnToggleFilters: document.getElementById("btn-toggle-filters"),
+  filtersDrawer: document.getElementById("filters-drawer"),
+  filterCountDot: document.getElementById("filter-count-dot"),
+  jobCommuteFilterWrap: document.getElementById("job-commute-filter-wrap"),
+  jobSortCommuteOpt: document.getElementById("job-sort-commute-opt"),
+  customTagsGroup: document.getElementById("custom-tags-group"),
+  customTagChips: document.getElementById("custom-tag-chips"),
+  btnCalcCommute: document.getElementById("btn-calc-commute"),
   watchlistChips: document.getElementById("watchlist-chips"),
   newWatchlistKw: document.getElementById("new-watchlist-kw"),
   btnAddWatchlist: document.getElementById("btn-add-watchlist"),
@@ -80,17 +83,10 @@ const els = {
   btnPatrol: document.getElementById("btn-patrol"),
   btnScrape: document.getElementById("btn-scrape"),
   btnRecalcAll: document.getElementById("btn-recalc-all"),
-  btnCalcCommute: document.getElementById("btn-calc-commute"),
   cntAll: document.getElementById("cnt-all"),
   cntFavorites: document.getElementById("cnt-favorites"),
-  smartViewTabs: document.getElementById("smart-view-tabs"),
-  btnFilterSalaryIdeal: document.getElementById("btn-filter-salary-ideal"),
-  lblSalaryIdeal: document.getElementById("lbl-salary-ideal"),
-  cntSalaryIdeal: document.getElementById("cnt-salary-ideal"),
   cntContacted: document.getElementById("cnt-contacted"),
   cntFiltered: document.getElementById("cnt-filtered"),
-  cntDeliveryLogs: document.getElementById("cnt-delivery-logs"),
-  btnOpenPreflight: document.getElementById("btn-open-preflight"),
   btnOpenOnboarding: document.getElementById("btn-open-onboarding"),
   preflightModal: document.getElementById("preflight-modal"),
   preflightCards: document.getElementById("preflight-cards"),
@@ -150,6 +146,9 @@ const els = {
   btnBatchFavorite: document.getElementById("btn-batch-favorite"),
   btnBatchClear: document.getElementById("btn-batch-clear"),
   batchSelectedCount: document.getElementById("batch-selected-count"),
+  batchStyleWrap: document.getElementById("batch-style-wrap"),
+  batchGreetingWrap: document.getElementById("batch-greeting-wrap"),
+  batchGreetingInput: document.getElementById("batch-greeting-input"),
   batchTemplateStyle: document.getElementById("batch-template-style"),
   batchProfileSelect: document.getElementById("batch-profile-select"),
   batchSendImgChk: document.getElementById("batch-send-img-chk"),
@@ -247,16 +246,14 @@ async function api(url, options = {}) {
 
 function setWorkerBusy(busy, label = "") {
   els.workerPill.classList.toggle("status-busy", busy);
-  els.workerStatusText.textContent = busy ? (label || "Ego 执行中...") : "Ego 引擎空闲";
+  els.workerStatusText.textContent = busy ? (label || "Ego 执行中") : "Ego 空闲";
   if (els.btnScrape) els.btnScrape.disabled = busy;
   if (els.btnPatrol) els.btnPatrol.disabled = busy;
   const stopTopBtn = document.getElementById("btn-stop-patrol");
   const stopSideBtn = document.getElementById("btn-cancel-task");
   if (stopTopBtn) stopTopBtn.hidden = !busy;
   if (stopSideBtn) stopSideBtn.hidden = !busy;
-}
-
-function showVerifyBanner(payload) {
+}function showVerifyBanner(payload) {
   state.pendingVerifySpaceId = payload.taskSpaceId || null;
   els.verifyTitle.textContent = `需要人工安全验证（TaskSpace #${payload.taskSpaceId ?? "-"} · 已自动暂停保护账号）`;
   els.verifyDesc.textContent = payload.message || "请在 Ego 浏览器完成验证后点击右侧恢复。";
@@ -391,8 +388,10 @@ els.themeToggleBtn.addEventListener("click", () => {
 
 els.sideScrapeRetention?.addEventListener("click", () => switchView("funnel"));
 
-els.btnToggleWatchlist.addEventListener("click", () => {
-  els.watchlistDrawer.hidden = !els.watchlistDrawer.hidden;
+els.btnToggleFilters?.addEventListener("click", () => {
+  const open = els.filtersDrawer.hidden;
+  els.filtersDrawer.hidden = !open;
+  els.btnToggleFilters.setAttribute("aria-expanded", String(open));
 });
 
 function bindFilterSegButtons() {
@@ -403,9 +402,6 @@ function bindFilterSegButtons() {
       document.querySelectorAll(".seg-btn[data-filter]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       state.activeFilter = btn.dataset.filter;
-      els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || Number(els.cntFiltered.textContent || 0) === 0;
-      const retryBtn = document.getElementById("btn-retry-failed");
-      if (retryBtn) retryBtn.hidden = state.activeFilter !== "DELIVERY_LOGS" || getRetryableFailedJobIds().length === 0;
       renderCityFilterOptions();
       renderJobList();
       renderInspector(false);
@@ -424,18 +420,29 @@ els.jobCityFilter?.addEventListener("change", () => {
   state.cityFilter = els.jobCityFilter.value;
   renderJobList();
   renderInspector();
+  updateFilterIndicator();
 });
 
 els.jobCommuteFilter.addEventListener("change", () => {
   state.commuteMaxMin = els.jobCommuteFilter.value;
   renderJobList();
   renderInspector();
+  updateFilterIndicator();
 });
 
 els.jobSortSelect.addEventListener("change", () => {
   state.sortBy = els.jobSortSelect.value;
   renderJobList();
+  updateFilterIndicator();
 });
+
+function updateFilterIndicator() {
+  if (!els.filterCountDot) return;
+  const active = (state.cityFilter && state.cityFilter !== "all")
+    || state.commuteMaxMin !== "all"
+    || state.sortBy !== "match";
+  els.filterCountDot.hidden = !active;
+}
 
 function syncWatchlistFromSettings(settings = {}) {
   try {
@@ -502,7 +509,11 @@ function updateBatchBarUi() {
   if (!els.batchDeliverBar || !els.btnToggleBatch) return;
   els.batchDeliverBar.hidden = !state.batchMode;
   els.btnToggleBatch.classList.toggle("active", state.batchMode);
-  els.btnToggleBatch.textContent = state.batchMode ? "✅ 退出多选" : "☑️ 多选投递";
+  els.btnToggleBatch.textContent = state.batchMode ? "退出多选" : "多选批量投递";
+  // 未配置 AI 模型时批量不套用系统模板：隐藏话术类型，改为一条手写内容。
+  const llmReady = Boolean(state.data?.llmConfigured);
+  if (els.batchStyleWrap) els.batchStyleWrap.hidden = !llmReady;
+  if (els.batchGreetingWrap) els.batchGreetingWrap.hidden = llmReady;
 
   const count = state.batchSelectedIds.size;
   if (els.batchSelectedCount) els.batchSelectedCount.textContent = String(count);
@@ -512,8 +523,8 @@ function updateBatchBarUi() {
   if (els.btnBatchDeliver) {
     els.btnBatchDeliver.disabled = state.batchRunning || count === 0;
     els.btnBatchDeliver.textContent = state.batchRunning
-      ? "⏳ 批量投递中..."
-      : `🚀 批量一键打招呼 (${count})`;
+      ? "批量投递中..."
+      : `批量打招呼 (${count})`;
   }
   if (els.btnBatchFavorite) {
     els.btnBatchFavorite.disabled = state.batchRunning || count === 0;
@@ -546,11 +557,6 @@ function renderAll() {
 
 function renderCityFilterOptions() {
   if (!els.jobCityFilter || !state.data) return;
-  if (state.activeFilter === "DELIVERY_LOGS") {
-    els.jobCityFilter.hidden = true;
-    return;
-  }
-  els.jobCityFilter.hidden = false;
   const tabJobs = getJobsInActiveTab();
   const cityCounts = new Map();
   for (const j of tabJobs) {
@@ -579,9 +585,32 @@ function renderCitySelectControl() {
   els.scrapeCity.dataset.initialized = "1";
 }
 
-function renderSmartViewTabs(eligible = []) {
-  if (!els.smartViewTabs || !state.data) return;
-  const tags = Array.isArray(state.data.smart_tags) ? state.data.smart_tags : [];
+function getUserCustomTags() {
+  const raw = state.data?.settings?.custom_smart_tags;
+  if (!raw) return [];
+  // 预设自带的专题标签（如语音/外呼）不算用户自定义，不在筛选里出现。
+  const presetIds = new Set(
+    (state.data?.profile_presets || []).flatMap((p) => (p.defaultSmartTags || []).map((t) => String(t?.id || "")))
+  );
+  try {
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((t, idx) => ({
+        id: String(t?.id || `tag_${idx + 1}`),
+        label: String(t?.label || "").trim(),
+        keywords: Array.isArray(t?.keywords) ? t.keywords.map((k) => String(k).trim()).filter(Boolean) : [],
+      }))
+      .filter((t) => t.label && t.keywords.length > 0 && !presetIds.has(t.id));
+  } catch {
+    return [];
+  }
+}
+
+// 自定义专题标签只在用户自己在设置里填了才出现；预设标签（语音/外呼等）不再展示。
+function renderCustomTagChips(eligible = []) {
+  if (!els.customTagChips || !els.customTagsGroup) return;
+  const tags = getUserCustomTags();
   if (state.activeFilter.startsWith("SMART:")) {
     const tid = state.activeFilter.slice("SMART:".length);
     if (!tags.some((t) => t.id === tid)) {
@@ -589,13 +618,25 @@ function renderSmartViewTabs(eligible = []) {
       document.querySelector('.seg-btn[data-filter="ALL"]')?.classList.add("active");
     }
   }
-  els.smartViewTabs.innerHTML = tags.map((t) => {
+  els.customTagsGroup.hidden = tags.length === 0;
+  els.customTagChips.innerHTML = tags.map((t) => {
     const filterKey = `SMART:${t.id}`;
     const cnt = eligible.filter((j) => Array.isArray(j.smart_tag_ids) && j.smart_tag_ids.includes(t.id)).length;
     const isAct = state.activeFilter === filterKey;
-    return `<button type="button" class="seg-btn ${isAct ? "active" : ""}" data-filter="${esc(filterKey)}">${esc(t.label)} <span>${cnt}</span></button>`;
+    return `<button type="button" class="watch-chip ${isAct ? "active" : ""}" data-custom-tag="${esc(filterKey)}">${esc(t.label)} <span>${cnt}</span></button>`;
   }).join("");
-  bindFilterSegButtons();
+  els.customTagChips.querySelectorAll("[data-custom-tag]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeFilter = state.activeFilter === btn.dataset.customTag ? "ALL" : btn.dataset.customTag;
+      document.querySelectorAll(".seg-btn[data-filter]").forEach((b) => {
+        b.classList.toggle("active", b.dataset.filter === state.activeFilter);
+      });
+      renderCustomTagChips(eligible);
+      renderCityFilterOptions();
+      renderJobList();
+      renderInspector(false);
+    });
+  });
 }
 
 function renderSidebarSummary() {
@@ -614,45 +655,38 @@ function renderSidebarSummary() {
   }
   els.cntAll.textContent = eligible.length;
   if (els.cntFavorites) els.cntFavorites.textContent = jobs.filter((j) => j.is_favorite && j.filter_status !== "CHAT_ONLY").length;
-  renderSmartViewTabs(eligible);
+  renderCustomTagChips(eligible);
   renderCitySelectControl();
 
-  const salMin = Number(settings?.target_salary_min_k || 0);
-  const salMax = Number(settings?.target_salary_max_k || 0);
-  if (els.btnFilterSalaryIdeal) {
-    const hasIdealBand = salMin > 0 && salMax >= salMin;
-    els.btnFilterSalaryIdeal.hidden = !hasIdealBand;
-    if (hasIdealBand && els.lblSalaryIdeal) {
-      els.lblSalaryIdeal.textContent = `${salMin}-${salMax}K优先`;
-    } else if (!hasIdealBand && state.activeFilter === "SALARY_IDEAL") {
-      state.activeFilter = "ALL";
-      document.querySelector('.seg-btn[data-filter="ALL"]')?.classList.add("active");
-    }
-  }
-  els.cntSalaryIdeal.textContent = eligible.filter((j) => j.match?.salary_fit?.highlighted).length;
   els.cntContacted.textContent = contacted.length;
   els.cntFiltered.textContent = filtered.length;
-  if (els.jobCommuteFilter) {
-    const hasCommute = Boolean(String(settings?.home_address || "").trim()) || jobs.some((j) => j.commute?.status === "DONE");
-    els.jobCommuteFilter.hidden = !hasCommute;
-    if (!hasCommute) state.commuteMaxMin = "all";
+  // 未填居住地时彻底隐藏所有通勤选项。
+  const hasHome = Boolean(String(settings?.home_address || "").trim());
+  if (els.jobCommuteFilterWrap) els.jobCommuteFilterWrap.hidden = !hasHome;
+  if (els.jobSortCommuteOpt) els.jobSortCommuteOpt.hidden = !hasHome;
+  if (els.btnCalcCommute) els.btnCalcCommute.hidden = !hasHome;
+  if (!hasHome) {
+    state.commuteMaxMin = "all";
+    if (state.sortBy === "commute") {
+      state.sortBy = "match";
+      if (els.jobSortSelect) els.jobSortSelect.value = "match";
+    }
   }
   if (els.scrapeQuery && !els.scrapeQuery.value.trim() && state.watchlist.length > 0) {
     els.scrapeQuery.placeholder = `输入岗位词快采（默认：${state.watchlist[0]}）`;
   }
   renderCityFilterOptions();
-  if (els.cntDeliveryLogs) els.cntDeliveryLogs.textContent = getDeliveryAttemptLogs().length;
-  const retryFailedIds = getRetryableFailedJobIds();
-  const retryBtn = document.getElementById("btn-retry-failed");
-  const retryCnt = document.getElementById("cnt-retry-failed");
-  if (retryCnt) retryCnt.textContent = String(retryFailedIds.length);
-  if (retryBtn) retryBtn.hidden = state.activeFilter !== "DELIVERY_LOGS" || retryFailedIds.length === 0;
+  updateFilterIndicator();
   els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || filtered.length === 0;
 
   const t1 = tracks[0];
   if (t1 && els.sideALabel && els.sideAQuota) {
-    els.sideALabel.textContent = t1.profile_name || t1.profile_id;
-    els.sideAQuota.textContent = `${t1.today_delivered}/${t1.daily_limit || 180}${t1.breaker_active ? " 暂停" : ""}`;
+    const limit = Number(t1.daily_limit) || 180;
+    const used = Number(t1.today_delivered) || 0;
+    els.sideALabel.textContent = "今日打招呼";
+    els.sideAQuota.textContent = `${used} / ${limit}${t1.breaker_active ? " 暂停" : ""}`;
+    const fill = document.getElementById("side-quota-fill");
+    if (fill) fill.style.width = `${Math.min(100, Math.round((used / limit) * 100))}%`;
   }
 
   const st = state.data?.scrape_telemetry;
@@ -675,13 +709,12 @@ function renderSidebarSummary() {
 }
 
 function renderWatchlistChips() {
-  els.watchlistCountLabel.textContent = String(state.selectedWatchlist.size);
   els.watchlistChips.innerHTML = state.watchlist
     .map((kw) => {
       const active = state.selectedWatchlist.has(kw);
       return `
         <span class="watch-chip ${active ? "active" : ""}" data-toggle-kw="${esc(kw)}">
-          <span>${active ? "✓" : "+"} ${esc(kw)}</span>
+          <span>${esc(kw)}</span>
           <button type="button" class="chip-del" data-remove-kw="${esc(kw)}" aria-label="移除关键词">×</button>
         </span>
       `;
@@ -724,55 +757,36 @@ function renderProfileSelectors() {
   els.scrapeMode.innerHTML = options.join("");
 }
 
-function adviceTagHtml(advice, score) {
-  const key = advice || "REVISE_FIRST";
-  const label = ADVICE_LABELS[key] || "可沟通";
-  return `<span class="zone-tag advice-${esc(key)}">${esc(score)}分 · ${esc(label)}</span>`;
+function getWelfareTags(job = {}) {
+  const raw = job.welfare_tags ?? job.external_meta?.welfare_tags ?? job.parsed?.welfare_tags;
+  return Array.isArray(raw) ? raw.map((t) => String(t || "").trim()).filter(Boolean) : [];
 }
 
-function zoneTagHtml(zone, score) {
-  const map = { GREEN: "企业稳健", YELLOW: "常规留意", RED: "风险预警", SKIP: "黑名单拦截" };
-  const text = map[zone] || `风控 ${score}`;
-  return `<span class="zone-tag zone-${esc(zone)}"><span class="zone-dot" aria-hidden="true"></span>${esc(text)}</span>`;
-}
-
-function salaryTagHtml(job) {
-  const sf = job.match?.salary_fit;
-  if (!sf || !sf.highlighted) return "";
-  return `<span class="zone-tag salary-${esc(sf.tier || "TARGET_COVER")}">${esc(sf.label)}</span>`;
-}
-
-function commuteTagHtml(job) {
-  const c = job.commute;
-  if (!c || c.status !== "DONE" || c.effective_min == null) return "";
-  if (c.effective_min >= 900 || c.tier_label === "异地/超远") {
-    const distTxt = c.distance_km ? `·${c.distance_km}km` : "";
-    return `<span class="zone-tag commute-EXTREME">异地${esc(distTxt)}</span>`;
+function getUserQuickGreetings() {
+  const raw = state.data?.settings?.user_quick_greetings;
+  if (!raw) return [];
+  try {
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!Array.isArray(arr)) return [];
+    return arr.map((t) => String(t || "").trim()).filter(Boolean).slice(0, 3);
+  } catch {
+    return [];
   }
-  const modeTxt = c.prefer_direct_bike ? `骑行${c.effective_min}分` : `单车+地铁${c.effective_min}分`;
-  const distTxt = c.distance_km ? `·${c.distance_km}km` : "";
-  return `<span class="zone-tag commute-${esc(c.tier || "MODERATE")}">${esc(modeTxt + distTxt)}</span>`;
+}
+
+function commuteText(job) {
+  const c = job?.commute;
+  if (!c || c.status !== "DONE" || c.effective_min == null) return "";
+  if (c.effective_min >= 900 || c.tier_label === "异地/超远") return "异地";
+  const mode = c.mode === "bike" ? "骑行" : c.mode === "drive" ? "驾车" : "公交地铁";
+  return `${mode} ${c.effective_min} 分`;
 }
 
 function deliveryBadgeHtml(job) {
   const imgDel = job.tailored_resume?.image_delivery;
-  if (imgDel === "SENT") {
-    return `<span class="zone-tag zone-GREEN">已发送文字+图片</span>`;
-  }
-  if (CONTACTED_STATUSES.has(job.status)) {
-    return `<span class="zone-tag zone-GREEN">${esc(STATUS_LABELS[job.status] || "已发送文字")}</span>`;
-  }
-  return `<span class="muted" style="margin-left:auto;">${esc(STATUS_LABELS[job.status] || job.status)}</span>`;
-}
-
-function isVoiceOutboundJob(job = {}) {
-  if (typeof job.is_voice_outbound === "boolean") return job.is_voice_outbound;
-  const hay = `${job.job_title || ""}\n${job.jd_text || job.jd_snippet || ""}`;
-  const query = String(job.matched_query || "");
-  const strongVoice = /(?:AI|智能)?外呼|外呼机器人|语音机器人|智能音箱|语音助手|语音交互|智能语音|对话机器人|全双工|barge-in|freeswitch|sip\s*信令|voip|呼叫中心|语音合成|语音识别|语音唤醒|降噪.*语音|语音.*打断|asr.*tts|tts.*asr/i.test(hay);
-  const weakVoice = /\b(?:asr|tts|vad|wer|cer|sip|webrtc)\b|语音测试|音频测试|智能客服|声学测试/i.test(hay);
-  const fromVoiceSearch = /语音|外呼|音箱|ASR|TTS|呼叫中心|对话机器人|智能客服/.test(query);
-  return strongVoice || (weakVoice && (fromVoiceSearch || /ai|大模型|llm|机器人|音箱|智能体|agent|语音|对话/i.test(hay)));
+  if (imgDel === "SENT") return "已发文字+图片";
+  if (CONTACTED_STATUSES.has(job.status)) return STATUS_LABELS[job.status] || "已沟通";
+  return STATUS_LABELS[job.status] || job.status || "";
 }
 
 function getJobsInActiveTab() {
@@ -781,22 +795,16 @@ function getJobsInActiveTab() {
   return all.filter((j) => {
     const contacted = CONTACTED_STATUSES.has(j.status) || (Array.isArray(j.chat_messages) && j.chat_messages.length > 0);
     if (contacted && j.assigned_profile_id !== activeProfileId && j.source_profile_id !== activeProfileId) return false;
-    const isFiltered = j.filter_status === "FILTERED";
     if (state.activeFilter === "FAVORITES") {
       return Boolean(j.is_favorite) && j.filter_status !== "CHAT_ONLY";
     }
-    if (state.activeFilter === "FILTERED") {
-      return isFiltered;
-    }
-    if (state.activeFilter === "CONTACTED") {
-      return CONTACTED_STATUSES.has(j.status);
-    }
+    if (state.activeFilter === "FILTERED") return j.filter_status === "FILTERED";
+    if (state.activeFilter === "CONTACTED") return CONTACTED_STATUSES.has(j.status);
     if ((j.filter_status || "PASS") !== "PASS") return false;
     if (state.activeFilter.startsWith("SMART:")) {
       const tagId = state.activeFilter.slice("SMART:".length);
       return Array.isArray(j.smart_tag_ids) && j.smart_tag_ids.includes(tagId);
     }
-    if (state.activeFilter === "SALARY_IDEAL") return Boolean(j.match?.salary_fit?.highlighted);
     return true;
   });
 }
@@ -844,92 +852,6 @@ function getFilteredSortedJobs() {
   return list;
 }
 
-function getDeliveryAttemptLogs() {
-  return (state.data?.logs || []).filter(
-    (l) => l.action !== "BOSS_HISTORY_SYNC" && l.action !== "MANUAL_SYNC"
-  );
-}
-
-function getRetryableFailedJobIds() {
-  const latestByJob = new Map();
-  for (const l of getDeliveryAttemptLogs()) {
-    if (l.job_id && !latestByJob.has(l.job_id)) latestByJob.set(l.job_id, l);
-  }
-  const jobMap = new Map((state.data?.jobs || []).map((j) => [j.id, j]));
-  const ids = [];
-  for (const [jid, l] of latestByJob) {
-    if (l.status !== "FAILED") continue;
-    const job = jobMap.get(jid);
-    if (!job || job.blacklisted || CONTACTED_STATUSES.has(job.status)) continue;
-    ids.push(jid);
-  }
-  return ids;
-}
-
-function renderDeliveryAttemptRows() {
-  let rows = getDeliveryAttemptLogs();
-  if (state.searchText) {
-    rows = rows.filter((l) => {
-      const hay = `${l.job_title || ""} ${l.company_name || ""} ${profileDisplayName(l.profile_id)} ${l.detail || ""} ${l.greeting_text || ""}`.toLowerCase();
-      return hay.includes(state.searchText);
-    });
-  }
-  if (rows.length === 0) {
-    els.jobListPane.innerHTML = `<div class="empty-state">暂无投递记录；发起打招呼或批量投递后，成功与失败明细都会记录在这里。</div>`;
-    return;
-  }
-
-  const jobMap = new Map((state.data?.jobs || []).map((j) => [j.id, j]));
-  els.jobListPane.innerHTML = rows
-    .map((l) => {
-      const selected = l.job_id && Number(l.job_id) === state.selectedJobId;
-      const linkedJob = jobMap.get(l.job_id);
-      const salary = l.salary_range || linkedJob?.salary_range || "";
-      const isFailed = l.status === "FAILED";
-      const isVerify = l.status === "VERIFICATION";
-      const isPrepared = l.status === "PREPARED";
-      let statusBadge = "";
-      if (isFailed) {
-        statusBadge = `<span class="zone-tag zone-RED">❌ 失败</span>`;
-      } else if (isVerify) {
-        statusBadge = `<span class="zone-tag zone-YELLOW">⚠️ 待验证</span>`;
-      } else if (isPrepared) {
-        statusBadge = `<span class="zone-tag zone-YELLOW">📝 已预填待发</span>`;
-      } else {
-        const txtPart = l.text_sent ? `<span class="meta-pill">📝 已发文字</span>` : "";
-        const imgPart = l.image_sent
-          ? `<span class="zone-tag zone-GREEN">🖼️ 已发图片</span>`
-          : `<span class="meta-pill">🖼️ 未发图片</span>`;
-        statusBadge = `${txtPart} ${imgPart}`.trim();
-      }
-      const noteLine = l.detail ? `<div class="job-row-sub" style="margin-top:4px;color:${isFailed ? "var(--red-fg)" : "var(--text-muted)"};">${esc(l.detail)}</div>` : "";
-      return `
-        <button type="button" class="job-row" role="option" aria-selected="${selected}" data-select-job="${esc(l.job_id || "")}">
-          <div class="job-row-top">
-            <span class="job-row-title">${esc(l.job_title || "未知岗位")}</span>
-            <span class="job-row-salary">${esc(salary || (isFailed ? "未发出" : ""))}</span>
-          </div>
-          <div class="job-row-sub">${esc(l.company_name || "未知公司")} · ${esc(profileDisplayName(l.profile_id))} · ${esc(fmtTime(l.created_at))}</div>
-          ${noteLine}
-          <div class="job-row-meta">
-            ${statusBadge}
-          </div>
-        </button>
-      `;
-    })
-    .join("");
-
-  els.jobListPane.querySelectorAll("[data-select-job]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = Number(btn.dataset.selectJob);
-      if (!id) return;
-      state.selectedJobId = id;
-      renderJobList();
-      renderInspector(true);
-    });
-  });
-}
-
 async function toggleJobFavorite(jobId) {
   const job = (state.data?.jobs || []).find((x) => x.id === jobId);
   if (!job) return;
@@ -943,11 +865,11 @@ async function toggleJobFavorite(jobId) {
     const inspBtn = document.getElementById("insp-fav-btn");
     if (inspBtn) {
       inspBtn.className = `btn ${nextFav ? "btn-fav-active" : "btn-secondary"} btn-xs`;
-      inspBtn.textContent = nextFav ? "★ 已收藏" : "☆ 收藏岗位";
+      inspBtn.textContent = nextFav ? "已收藏" : "收藏";
     }
   }
   els.liveLogLatest.textContent = nextFav
-    ? `⭐ 已收藏「${job.company_name} · ${job.job_title}」，点击顶部「⭐ 已收藏」可快速查看`
+    ? `已收藏「${job.company_name} · ${job.job_title}」，可在「已收藏」分类中查看`
     : `已取消收藏「${job.company_name} · ${job.job_title}」`;
   try {
     await api(`/api/jobs/${jobId}`, {
@@ -964,56 +886,41 @@ async function toggleJobFavorite(jobId) {
 }
 
 function renderJobList() {
-  if (state.activeFilter === "DELIVERY_LOGS") {
-    renderDeliveryAttemptRows();
-    return;
-  }
   const jobs = getFilteredSortedJobs();
   if (jobs.length === 0) {
-    els.jobListPane.innerHTML = `<div class="empty-state">${state.activeFilter === "FAVORITES" ? "暂无收藏岗位，点击任意岗位标题旁的 ☆ 或详情右上角「☆ 收藏岗位」即可加入收藏夹。" : "当前分类下暂无岗位。"}</div>`;
+    els.jobListPane.innerHTML = `<div class="empty-state">${state.activeFilter === "FAVORITES" ? "暂无收藏岗位，点击任意岗位右侧的星标即可加入收藏。" : "当前分类下暂无岗位。"}</div>`;
     return;
   }
+  const hasHome = Boolean(String(state.data?.settings?.home_address || "").trim());
 
   els.jobListPane.innerHTML = jobs
     .map((j) => {
       const selected = j.id === state.selectedJobId;
       const checked = state.batchSelectedIds.has(j.id);
       const isFav = Boolean(j.is_favorite);
+      const isFiltered = j.filter_status === "FILTERED";
       const adv = j.apply_advice || j.match?.apply_advice || "REVISE_FIRST";
-      const salaryIdeal = j.filter_status !== "FILTERED" && Boolean(j.match?.salary_fit?.highlighted);
-      const cityPrefix = String(j.city || "").replace(/市$/, "").trim();
-      const areaOnly = j.area_district || (j.work_address ? j.work_address.slice(0, 14) : "");
-      const locSub = cityPrefix && areaOnly && !areaOnly.startsWith(cityPrefix) ? `${cityPrefix}·${areaOnly}` : (areaOnly || cityPrefix);
-      const smartTagMap = new Map((state.data?.smart_tags || []).map((t) => [t.id, t.label]));
-      const smartBadges = (j.smart_tag_ids || [])
-        .map((id) => smartTagMap.get(id))
-        .filter(Boolean)
-        .slice(0, 2)
-        .map((lbl) => `<span class="meta-pill" style="background:rgba(15,118,110,0.12);color:var(--accent-teal);">${esc(lbl)}</span>`)
-        .join("");
-      const platTag = (j.platform && j.platform !== "boss") ? platformBadgeHtml(j.platform) : "";
-      const crossHits = (j.company_history || []).filter((h) => h.status !== "DRAFT" && (h.platform || "boss") !== (j.platform || "boss"));
-      const crossPill = crossHits.length > 0
-        ? `<span class="meta-pill" style="background:var(--yellow-bg);color:var(--yellow-fg);">已投${esc([...new Set(crossHits.map((h) => platformShortLabel(h.platform)))].join("/"))}</span>`
-        : "";
+      const welfare = getWelfareTags(j).slice(0, 2).map((t) => `<span class="job-row-tag">${esc(t)}</span>`).join("");
+      const city = String(j.city || "").replace(/市$/, "").trim();
+      const commute = hasHome ? commuteText(j) : "";
+      const delivery = deliveryBadgeHtml(j);
       const rowBtn = `
-        <div class="job-row ${salaryIdeal ? "job-row-salary-ideal" : ""}" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
+        <div class="job-row" role="option" tabindex="0" aria-selected="${selected}" data-select-job="${j.id}">
           <div class="job-row-top">
             <div class="job-row-title-wrap">
-              <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}">${isFav ? "★" : "☆"}</button>
-              ${platTag}
+              ${j.platform && j.platform !== "boss" ? platformBadgeHtml(j.platform) : ""}
               <span class="job-row-title">${esc(j.job_title)}</span>
             </div>
-            <span class="job-row-salary ${salaryIdeal ? "is-ideal" : ""}">${esc(j.salary_range || "面议")}</span>
+            <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
           </div>
-          <div class="job-row-sub">${esc(j.company_name)}${locSub ? ` · ${esc(locSub)}` : ""} · ${esc(j.experience_req || "经验不限")} · ${esc(j.recruiter_active || j.recruiter_title || "HR")}</div>
+          <div class="job-row-sub">${esc([j.company_name, j.scale, city].filter(Boolean).join(" · "))}${welfare}</div>
           <div class="job-row-meta">
-            ${j.filter_status === "FILTERED" ? `<span class="meta-pill">${esc(j.filter_reason || "已过滤")}</span>` : adviceTagHtml(adv, j.match_score || 0)}
-            ${smartBadges}
-            ${crossPill}
-            ${commuteTagHtml(j)}
-            ${zoneTagHtml(j.zone, j.risk_score)}
-            <span style="margin-left:auto;">${deliveryBadgeHtml(j)}</span>
+            ${isFiltered
+              ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
+              : `<span class="zone-tag advice-${esc(adv)}">${esc(j.match?.ai_enriched ? j.match?.ai_score ?? j.match_score ?? 0 : j.match_score || 0)} 分</span>`}
+            ${commute ? `<span>${esc(commute)}</span>` : ""}
+            ${delivery ? `<span>${esc(delivery)}</span>` : ""}
+            <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
           </div>
         </div>
       `;
@@ -1071,696 +978,133 @@ function pickBestProfileForJob(job, tracks, profilePool) {
   return tracks?.[0]?.profile_id || profilePool?.[0]?.id || getPrimaryProfileId();
 }
 
-// ---------- 岗位详情第三栏：公司评价与背景 ----------
+// ---------- 岗位详情：企业背调（结构化卡片） ----------
 
-const COMPANY_FILTER_GROUPS = [
-  { key: "size", short: "规模", label: "人员规模", options: ["小型", "中型", "大型", "未知"] },
-  { key: "match", short: "行业", label: "行业匹配", options: ["同行业", "相关行业", "跨行业", "未知"] },
-  { key: "strength", short: "实力", label: "综合实力", options: ["强", "中", "弱", "未知"] },
-  { key: "risk", short: "口碑", label: "口碑/风险", options: ["良好", "一般", "注意", "未知"] },
+const INTEL_LINKS = [
+  { name: "爱企查", url: (q) => `https://aiqicha.baidu.com/s?q=${encodeURIComponent(q)}` },
+  { name: "天眼查", url: (q) => `https://www.tianyancha.com/search?key=${encodeURIComponent(q)}` },
+  { name: "企查查", url: (q) => `https://www.qcc.com/web/search?key=${encodeURIComponent(q)}` },
+  { name: "脉脉", url: (q) => `https://maimai.cn/web/search_center?type=company&query=${encodeURIComponent(q)}` },
+  { name: "知乎", url: (q) => `https://www.zhihu.com/search?q=${encodeURIComponent(`${q} 公司 怎么样`)}` },
 ];
 
-const COMPANY_ALL_SIZES = ["小型", "中型", "大型", "未知"];
-const COMPANY_ALL_MATCHES = ["同行业", "相关行业", "跨行业", "未知"];
-const COMPANY_ALL_STRENGTHS = ["强", "中", "弱", "未知"];
-const COMPANY_ALL_RISKS = ["良好", "一般", "注意", "未知"];
+function intelValueHtml(text) {
+  const v = String(text || "").trim();
+  if (!v) return `<span class="intel-value is-unknown">未知</span>`;
+  const unknown = /^未知/.test(v) || /需配置 AI 模型/.test(v);
+  return `<span class="intel-value${unknown ? " is-unknown" : ""}">${esc(v)}</span>`;
+}
 
-const COMPANY_STATUS_META = {
-  good: { text: "好" },
-  fair: { text: "一般" },
-  warn: { text: "注意" },
-  unknown: { text: "未知" },
-};
+function intelTagsHtml(items, cls = "") {
+  const list = (Array.isArray(items) ? items : []).map((t) => String(t || "").trim()).filter(Boolean);
+  if (!list.length) return `<span class="intel-value is-unknown">暂无</span>`;
+  return `<span class="intel-tags">${list.map((t) => `<span class="intel-tag ${cls}">${esc(t)}</span>`).join("")}</span>`;
+}
 
-const COMPANY_INDUSTRY_CORE = [
-  "互联网", "计算机", "软件", "信息技术", "it服务", "人工智能", "大数据", "云计算",
-  "通信", "电子", "游戏", "企业服务", "saas", "数据服务", "电子商务", "电商", "网络",
-];
-const COMPANY_INDUSTRY_RELATED = [
-  "金融", "银行", "保险", "证券", "教育", "医疗", "医药", "健康", "制造", "汽车",
-  "零售", "消费", "物流", "传媒", "娱乐", "咨询", "广告", "文化", "旅游", "餐饮",
-  "生活服务", "批发", "贸易", "能源", "地产", "房地产", "建筑",
-];
-
-// 6~10 条常用的公司调查/背调提示词；占位符在复制时替换为当前岗位上下文
-const COMPANY_PROMPT_LIBRARY = [
-  {
-    title: "资深猎头顾问 · 综合背调",
-    text: "你是一位资深猎头顾问，请从人员规模、融资情况、行业地位、员工口碑、加班与裁员情况调查【{company}】（行业：{industry}；规模：{scale}；城市：{city}），并给出是否值得去【{company}】做【{job}】的结论，按「机会 / 风险 / 建议」三段输出。",
-    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
-  },
-  {
-    title: "脉脉 / 职Q · 员工真实评价",
-    text: "帮我查【{company}】在脉脉、职Q（智联招聘）、知乎上的真实员工评价，重点看管理风格、加班强度、薪资兑现、裁员与离职率；请区分在职员工与离职员工的说法，列出 3 条正面、3 条负面并标注可信度。",
-    tags: { size: ["中型", "大型"], match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["良好", "一般", "注意"] },
-  },
-  {
-    title: "外包 / 派遣身份识别",
-    text: "【{company}】是外包或人力派遣公司吗？岗位【{job}】在 {city} 是甲方编制还是外包驻场？请从招聘 JD 措辞、工商经营范围、员工评价三个方面判断，并说明入职后可能遇到的甲方变更、项目结束、社保缴纳主体风险。",
-    tags: { size: COMPANY_ALL_SIZES, match: ["相关行业", "跨行业"], strength: COMPANY_ALL_STRENGTHS, risk: ["一般", "注意"] },
-  },
-  {
-    title: "薪资水平 · 市场对标",
-    text: "帮我分析【{company}】在【{city}】给【{job}】开 {salary} 在市场上处于什么水平、是否真实：拆解底薪/绩效/提成/年终奖比例，对比同城同岗位 25/50/75 分位，并指出招聘薪资可能虚高的信号。",
-    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: ["中", "弱"], risk: ["一般", "注意"] },
-  },
-  {
-    title: "加班 / 裁员 / 劳动纠纷",
-    text: "调查【{company}】近两年的加班情况、裁员传闻和劳动仲裁记录：查裁判文书网、天眼查司法风险、脉脉爆料，重点看是否有拖欠工资、违法解除、大小周或单休，最后给出「可接受 / 需谨慎 / 高风险」的结论。",
-    tags: { size: ["中型", "大型"], match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["一般", "注意"] },
-  },
-  {
-    title: "工商与经营风险",
-    text: "请查询【{company}】的工商信息：成立时间、注册资本与实缴、参保人数、股东与实控人、对外投资、经营异常与行政处罚；结合规模 {scale}、融资阶段「{financing}」判断这家公司的经营稳定性和持续经营风险。",
-    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
-  },
-  {
-    title: "行业地位与竞品对比",
-    text: "分析【{company}】在「{industry}」行业中的位置：主要产品与客户、营收体量、竞争对手、近一年融资或上市进展；对比 2-3 家同城同业公司，说明去这家做【{job}】对履历的加成。",
-    tags: { size: ["小型", "中型", "大型"], match: ["同行业", "相关行业"], strength: ["强", "中"], risk: ["良好", "一般", "注意"] },
-  },
-  {
-    title: "面试反问 · 团队实况",
-    text: "我准备面试【{company}】的【{job}】，请基于公开信息帮我拟 6 个面试反问，覆盖团队规模与汇报线、岗位 KPI、加班与出差频率、试用期与转正标准、薪资结构、最近离职原因，并提示哪些回答是危险信号。",
-    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: ["良好", "一般"] },
-  },
-  {
-    title: "社保 / 劳动合同合规",
-    text: "帮我核实【{company}】的用工合规：是否按实际工资缴纳五险一金、公积金比例、劳动合同签约主体（总公司/子公司/第三方）、试用期时长与工资折扣；如果工商参保人数偏少（当前记录：{insured}），请说明可能存在的风险。",
-    tags: { size: ["小型", "中型"], match: COMPANY_ALL_MATCHES, strength: ["中", "弱"], risk: ["良好", "一般", "注意"] },
-  },
-  {
-    title: "去 or 不去 · 综合决策",
-    text: "综合【{company}】的规模（{scale}）、行业（{industry}）、融资（{financing}）、员工口碑与风险分，以及【{job}】的薪资 {salary}，帮我做一张决策表：列出 5 个去的理由、5 个不去的理由，最后给一句明确建议（去 / 谨慎 / 不去）。",
-    tags: { size: COMPANY_ALL_SIZES, match: COMPANY_ALL_MATCHES, strength: COMPANY_ALL_STRENGTHS, risk: COMPANY_ALL_RISKS },
-  },
-];
-
-function parseCompanyScale(scaleText) {
-  const raw = String(scaleText || "").trim();
-  if (!raw) {
-    return { bucket: "未知", label: "未知", detail: "岗位记录未提供人员规模，建议到工商或招聘页核实" };
-  }
-  const nums = (raw.match(/\d+/g) || []).map(Number).filter((n) => Number.isFinite(n));
-  const upper = nums.length ? Math.max(...nums) : 0;
-  let bucket = "未知";
-  if (nums.length) {
-    if (/少于|小于|不到|以下/.test(raw) || upper < 100) bucket = "小型";
-    else if (upper < 1000) bucket = "中型";
-    else bucket = "大型";
-  }
-  const detailMap = {
-    小型: "小团队决策快，但抗风险能力偏弱，重点看现金流与社保",
-    中型: "中型团队，制度相对成型，兼顾稳定与成长空间",
-    大型: "大型企业，流程完善，但岗位边界可能更细",
-    未知: "规模未知，建议先查工商参保人数",
+function intelSourceLinksHtml(sources, snippets) {
+  const out = [];
+  const seen = new Set();
+  const push = (title, url) => {
+    const safe = String(url || "").trim();
+    if (!safe.startsWith("https://") || seen.has(safe)) return;
+    seen.add(safe);
+    out.push(`<a href="${esc(safe)}" data-open-https="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(String(title || "").trim() || "公开来源")}</a>`);
   };
-  return { bucket, label: bucket === "未知" ? raw : `${raw} · ${bucket}`, detail: detailMap[bucket] };
+  for (const s of Array.isArray(sources) ? sources : []) push(s?.title, s?.url);
+  for (const s of Array.isArray(snippets) ? snippets : []) push(s?.title, s?.url);
+  return out.length ? out.join("") : `<span class="muted">暂无公开来源</span>`;
 }
 
-function classifyCompanyIndustry(industryText) {
-  const raw = String(industryText || "").trim();
-  if (!raw) return { bucket: "未知", label: "未知", detail: "岗位记录未提供行业，建议查工商经营范围" };
-  const low = raw.toLowerCase();
-  if (COMPANY_INDUSTRY_CORE.some((k) => low.includes(k))) {
-    return { bucket: "同行业", label: `${raw} · 同行业`, detail: "与你的目标方向同赛道，行业经验可复用" };
-  }
-  if (COMPANY_INDUSTRY_RELATED.some((k) => low.includes(k))) {
-    return { bucket: "相关行业", label: `${raw} · 相关行业`, detail: "相邻行业，业务逻辑可迁移，需确认岗位实际内容" };
-  }
-  return { bucket: "跨行业", label: `${raw} · 跨行业`, detail: "与目标方向跨度较大，重点确认岗位是否偏业务或销售" };
-}
-
-function classifyCompanyStrength(job, intel) {
-  const scale = parseCompanyScale(job.scale);
-  const fin = String(job.financing || "").trim();
-  const upperFin = fin.toUpperCase();
-  const insured = Number(intel?.credit?.insured_count || 0);
-  if (/上市|IPO|新三板|北交所/.test(upperFin) || /国企|央企|事业单位|国有/.test(fin)) {
-    return { bucket: "强", label: `${fin || "上市 / 国资"} · 强`, detail: "资本与经营背书较强，抗风险能力高" };
-  }
-  if (/B轮|C轮|D轮|E轮|战略融资|已融资/.test(fin)) {
-    const bucket = scale.bucket === "小型" ? "中" : "强";
-    return {
-      bucket,
-      label: `${fin} · ${bucket}`,
-      detail: bucket === "强" ? "已跑出早期阶段，业务与团队相对稳定" : "处于扩张期，增长快但组织仍在磨合",
-    };
-  }
-  if (/A轮|天使|种子/.test(fin)) {
-    const bucket = scale.bucket === "大型" ? "中" : "弱";
-    return { bucket, label: `${fin} · ${bucket}`, detail: "早期融资阶段，现金流与业务模式需重点核实" };
-  }
-  if (/不需要融资/.test(fin)) {
-    const bucket = scale.bucket === "大型" || scale.bucket === "中型" ? "中" : "弱";
-    return { bucket, label: `${fin} · ${bucket}`, detail: "不依赖外部融资，经营稳定性看自身现金流" };
-  }
-  if (scale.bucket === "大型" || insured >= 500) {
-    return { bucket: "中", label: `${fin || "规模较大"} · 中`, detail: "体量不小，但缺少融资 / 上市信息，实力需进一步核实" };
-  }
-  if (scale.bucket === "中型" || insured >= 100) {
-    return { bucket: "中", label: `${fin || "中型规模"} · 中`, detail: "中等体量，建议结合参保人数与注册资本判断" };
-  }
-  if (scale.bucket === "小型") {
-    return { bucket: "弱", label: `${fin || "小型规模"} · 弱`, detail: "体量偏小，重点关注现金流、社保与裁员风险" };
-  }
-  return { bucket: "未知", label: "未知", detail: "缺少规模与融资信息，建议先做工商背调" };
-}
-
-function classifyCompanyReputation(job, intel) {
-  const riskScore = Number(job.risk_score || 0);
-  const rep = intel?.reputation || {};
-  const negatives = Array.isArray(rep.negative_tags) ? rep.negative_tags.filter(Boolean) : [];
-  const hasIntel = Boolean(intel && Object.keys(intel).length);
-  // Thresholds mirror the app's own risk zones (RED >= 60, YELLOW >= 30) so this tab never
-  // contradicts the risk badge on the job. hit_background_check is informational only
-  // ("仅提示不扣分" in scoring) and must not count as a risk signal here.
-  if (negatives.length || riskScore >= 60) {
-    return {
-      bucket: "注意",
-      label: `风险分 ${riskScore} · 注意`,
-      detail: negatives.length ? `舆情预警：${negatives.join("、")}` : "风险分已进入红区，入职前需重点核实",
-    };
-  }
-  if (riskScore >= 30) {
-    return { bucket: "一般", label: `风险分 ${riskScore} · 一般`, detail: "存在少量风险信号，建议面试时确认加班与社保" };
-  }
-  // risk_score is NOT NULL with a baseline of 10, so a bare 10 with no intel means "not looked
-  // at yet"; a real 0 is an evaluated low-risk company and must not read as unknown.
-  if (riskScore > 0 && riskScore <= 10 && !hasIntel && !negatives.length) {
-    return { bucket: "未知", label: "未知", detail: "尚无风险数据，建议点「联网深查」或下方入口核实" };
-  }
-  return { bucket: "良好", label: `风险分 ${riskScore} · 良好`, detail: "暂未发现明显负面信号，仍建议查员工口碑" };
-}
-
-function describeCompanyNature(job) {
-  const fin = String(job.financing || "").trim();
-  if (/国企|央企|事业单位|国有/.test(fin)) return { value: fin || "国有", note: "国资 / 体制内背景，稳定性较强" };
-  if (/外资|外商|合资/.test(fin)) return { value: fin, note: "外资 / 合资背景，流程规范但决策链较长" };
-  if (/上市|IPO/.test(fin)) return { value: `${fin}（上市）`, note: "上市公司，信息披露相对透明" };
-  if (fin) return { value: fin, note: "民营 / 市场化主体，需结合融资阶段判断稳定性" };
-  return { value: "未知", note: "岗位记录未提供公司性质或融资信息，建议查工商信息" };
-}
-
-function buildCompanyEvaluationPoints(job, intel, settings, scale, industry, strength, reputation) {
-  const jdText = `${job.job_title || ""}\n${job.jd_text || ""}\n${job.company_intro || ""}`;
-  const hit = (re) => re.test(jdText);
+function renderIntelTabHtml(job, intel, llmConfigured) {
+  const report = intel?.company_report && typeof intel.company_report === "object" ? intel.company_report : {};
   const credit = intel?.credit || {};
-  const insuredText = credit.insured_count != null ? `${credit.insured_count} 人` : "未知";
-  const salaryText = String(job.salary_range || "").trim();
-  const salaryNums = (salaryText.match(/\d+(?:\.\d+)?/g) || []).map(Number);
-  const salaryLow = salaryNums.length ? Math.min(...salaryNums.slice(0, 2)) : 0;
-  const salaryHigh = salaryNums.length >= 2 ? Math.max(...salaryNums.slice(0, 2)) : salaryLow;
-  const targetMin = Number(settings?.target_salary_min_k || 0);
-
-  const scaleStatus = scale.bucket === "大型" ? "good" : scale.bucket === "中型" ? "fair" : scale.bucket === "小型" ? "warn" : "unknown";
-  const matchStatus = industry.bucket === "同行业" ? "good" : industry.bucket === "相关行业" ? "fair" : industry.bucket === "跨行业" ? "warn" : "unknown";
-  const strengthStatus = strength.bucket === "强" ? "good" : strength.bucket === "中" ? "fair" : strength.bucket === "弱" ? "warn" : "unknown";
-  const reputationStatus = reputation.bucket === "良好" ? "good" : reputation.bucket === "一般" ? "fair" : reputation.bucket === "注意" ? "warn" : "unknown";
-
-  let overtimeStatus = "unknown";
-  let overtimeText = "岗位记录未提及作息，面试时确认是否双休、是否有大小周。";
-  // Check the positive branch first: negated phrases like "不加班 / 禁止加班" contain "加班" and
-  // would otherwise always fall into the warn branch below.
-  if (hit(/双休|弹性工作|不加班|无需加班|禁止加班|杜绝加班|严禁加班|不提倡加班|拒绝加班|965|work.?life/i)) {
-    overtimeStatus = "good";
-    overtimeText = "JD 提及双休 / 弹性作息，但仍建议向在职员工核实真实下班时间。";
-  } else if (hit(/大小周|单休|996|995|007|加班|轮班|排班|值班|倒班/)) {
-    overtimeStatus = "warn";
-    overtimeText = "JD / 公司简介出现「加班、大小周、单休、轮班」等字样，面试务必确认实际作息与调休。";
-  }
-
-  let salaryStatus = "unknown";
-  let salaryNote = "薪资结构未知，建议用下方「薪资水平」提示词做市场对标。";
-  if (salaryText) {
-    if (targetMin && salaryHigh && salaryHigh < targetMin) {
-      salaryStatus = "warn";
-      salaryNote = `${salaryText} 上限低于你的期望 ${targetMin}K，谈薪空间可能有限。`;
-    } else if (/提成|绩效|佣金|奖金包/.test(salaryText) && !/无责底薪/.test(salaryText)) {
-      salaryStatus = "fair";
-      salaryNote = `${salaryText} 含绩效 / 提成成分，需确认底薪占比与兑现条件。`;
-    } else if (/K/i.test(salaryText) && salaryLow >= targetMin) {
-      salaryStatus = "good";
-      salaryNote = `${salaryText} 达到你的期望区间，仍需确认是全额底薪还是含绩效。`;
-    } else {
-      salaryStatus = "fair";
-      salaryNote = `${salaryText}，建议对比同城同岗位分位并问清薪资构成。`;
-    }
-  }
-
-  let outsourceStatus = "good";
-  let outsourceText = "JD、公司名称与行业均未出现外包 / 派遣 / 驻场字样。";
-  if (/外包|派遣|驻场|劳务|BPO|人力服务|人力资源服务/i.test(`${job.company_name || ""}\n${job.industry || ""}\n${jdText}`)) {
-    outsourceStatus = "warn";
-    outsourceText = "岗位或公司信息出现外包 / 派遣 / 驻场 / 人力资源服务字样，入职前确认劳动合同主体与甲方。";
-  } else if (!job.industry && !job.jd_text) {
-    outsourceStatus = "unknown";
-    outsourceText = "缺少行业与 JD 信息，无法判断是否外包 / 派遣。";
-  }
-
-  let prospectStatus = "unknown";
-  let prospectText = "缺少规模 / 融资 / 行业信息，难以判断发展前景。";
-  if (strength.bucket === "强" && industry.bucket === "同行业") {
-    prospectStatus = "good";
-    prospectText = "资本与行业赛道都不错，这段岗位经历对下一份工作有加成。";
-  } else if (strength.bucket === "弱" || industry.bucket === "跨行业") {
-    prospectStatus = "warn";
-    prospectText = "公司体量或行业匹配偏弱，建议把它当作保底选项，先确认业务能否持续。";
-  } else if (strength.bucket === "中" || industry.bucket === "相关行业") {
-    prospectStatus = "fair";
-    prospectText = "公司与行业处于中等水平，发展空间取决于团队与直属领导。";
-  }
-
-  const st = (status) => COMPANY_STATUS_META[status]?.text || "未知";
-  const summaryText = intel?.summary ? ` 背调摘要：${intel.summary}` : "";
-
-  return [
-    {
-      title: "规模与稳定性",
-      status: scaleStatus,
-      statusText: st(scaleStatus),
-      text: `规模「${job.scale || "未知"}」判定为${scale.bucket}：${scale.detail}。${credit.insured_count != null ? `工商参保人数约 ${insuredText}。` : ""}`,
-      tags: { size: [scale.bucket], strength: [strength.bucket] },
-    },
-    {
-      title: "行业匹配度",
-      status: matchStatus,
-      statusText: st(matchStatus),
-      text: `行业「${job.industry || "未知"}」判定为${industry.bucket}：${industry.detail}。目标岗位方向为「${job.job_title || "未知"}」。`,
-      tags: { match: [industry.bucket], strength: [strength.bucket] },
-    },
-    {
-      title: "综合实力",
-      status: strengthStatus,
-      statusText: st(strengthStatus),
-      text: `融资 / 性质「${job.financing || "未知"}」判定为${strength.bucket}：${strength.detail}。${credit.registered_capital ? `注册资本 ${credit.registered_capital}。` : ""}`,
-      tags: { strength: [strength.bucket], size: [scale.bucket] },
-    },
-    {
-      title: "口碑与劳动纠纷",
-      status: reputationStatus,
-      statusText: st(reputationStatus),
-      text: `${reputation.detail}${summaryText}`,
-      tags: { risk: [reputation.bucket], strength: [strength.bucket] },
-    },
-    {
-      title: "加班文化",
-      status: overtimeStatus,
-      statusText: st(overtimeStatus),
-      text: overtimeText,
-      tags: { risk: [reputation.bucket], size: [scale.bucket] },
-    },
-    {
-      title: "薪资构成真实性",
-      status: salaryStatus,
-      statusText: st(salaryStatus),
-      text: salaryNote,
-      tags: { strength: [strength.bucket], risk: [reputation.bucket] },
-    },
-    {
-      title: "外包 / 派遣风险",
-      status: outsourceStatus,
-      statusText: st(outsourceStatus),
-      text: outsourceText,
-      tags: { match: [industry.bucket], risk: [reputation.bucket] },
-    },
-    {
-      title: "发展前景",
-      status: prospectStatus,
-      statusText: st(prospectStatus),
-      text: prospectText,
-      tags: { strength: [strength.bucket], size: [scale.bucket], match: [industry.bucket] },
-    },
-  ];
-}
-
-function buildCompanyPromptContext(job, settings, intel, companyName) {
-  return {
-    company: companyName || "该公司",
-    registered: String(intel?.registered_name || "").trim() || companyName || "未知",
-    job: String(job.job_title || "").trim() || "该岗位",
-    industry: String(job.industry || "").trim() || "未知行业",
-    city: String(job.city || settings?.search_city_name || "").trim() || "所在城市",
-    salary: String(job.salary_range || "").trim() || "薪资面议",
-    scale: String(job.scale || "").trim() || "规模未知",
-    financing: String(job.financing || "").trim() || "融资未知",
-    insured: intel?.credit?.insured_count != null ? String(intel.credit.insured_count) : "未知",
-  };
-}
-
-function fillCompanyPrompt(template, ctx) {
-  return String(template).replace(/\{(\w+)\}/g, (m, key) => (ctx[key] != null && ctx[key] !== "" ? String(ctx[key]) : "未知"));
-}
-
-function parseExpectedCities(settings) {
-  try {
-    const list = JSON.parse(settings?.expected_cities || "[]");
-    return Array.isArray(list) ? list.filter(Boolean).map(String) : [];
-  } catch {
-    return [];
-  }
-}
-
-function buildCompanyTabPayload(job, settings, intel, allJobs) {
-  const scale = parseCompanyScale(job.scale);
-  const industry = classifyCompanyIndustry(job.industry);
-  const strength = classifyCompanyStrength(job, intel);
-  const reputation = classifyCompanyReputation(job, intel);
-  const nature = describeCompanyNature(job);
-  const companyName = String(job.company_name || "").trim() || "未知公司";
-  const registeredName = String(intel?.registered_name || "").trim();
-  const currentValues = {
-    size: scale.bucket,
-    match: industry.bucket,
-    strength: strength.bucket,
-    risk: reputation.bucket,
-  };
-
-  const ctx = buildCompanyPromptContext(job, settings, intel, companyName);
-  const prompts = COMPANY_PROMPT_LIBRARY.map((tpl, idx) => ({
-    idx,
-    title: tpl.title,
-    tags: tpl.tags,
-    text: fillCompanyPrompt(tpl.text, ctx),
-  }));
-  const points = buildCompanyEvaluationPoints(job, intel, settings, scale, industry, strength, reputation);
-
-  const expectedCities = parseExpectedCities(settings);
-  const cityName = String(job.city || settings?.search_city_name || "").trim();
-  const isTargetCity = Boolean(
-    cityName && (expectedCities.some((c) => cityName.includes(c)) || cityName === String(settings?.search_city_name || ""))
-  );
-  const targetMin = Number(settings?.target_salary_min_k || 0);
-  const targetMax = Number(settings?.target_salary_max_k || 0);
-  const salaryText = String(job.salary_range || "").trim();
-
-  const profileItems = [
-    {
-      label: "公司名称",
-      value: companyName,
-      note: registeredName && registeredName !== companyName
-        ? `工商全称：${registeredName}`
-        : registeredName
-          ? "招聘名与工商全称一致"
-          : "未深查工商全称，可在下方「背景调查入口」核实",
-    },
-    { label: "人员规模", value: String(job.scale || "").trim() ? `${job.scale} · ${scale.bucket}` : "未知", note: scale.detail },
-    { label: "所属行业", value: String(job.industry || "").trim() ? `${job.industry} · ${industry.bucket}` : "未知", note: industry.detail },
-    { label: "公司性质 / 融资", value: nature.value, note: nature.note },
-    {
-      label: "所在城市",
-      value: cityName || "未知",
-      note: cityName
-        ? (isTargetCity ? "目标城市 · 通勤可接受" : "非目标城市 · 需评估通勤或搬迁")
-        : "城市未知，建议面试时确认办公地点",
-    },
-    {
-      label: "招聘人",
-      value: `${job.recruiter_title || "HR"}${job.recruiter_name ? ` · ${job.recruiter_name}` : ""}`,
-      note: `${job.recruiter_active || "活跃度未知"} · 可直接在${platformShortLabel(job.platform)}上沟通，留意是否为猎头或外包`,
-    },
-    {
-      label: "经营口碑",
-      value: `风险分 ${Number(job.risk_score || 0)}`,
-      note: reputation.detail,
-    },
-    {
-      label: "岗位薪资",
-      value: salaryText || "未知",
-      note: targetMin ? `你的期望 ${targetMin}-${targetMax || "?"}K，可用下方薪资提示词做市场对标` : "未设置期望薪资，可在设置中补充",
-    },
-  ];
-
-  const pool = Array.isArray(allJobs) ? allJobs : [];
-  const companyKey = job.normalized_company || companyName;
-  const sameSize = scale.bucket !== "未知" ? pool.filter((j) => parseCompanyScale(j.scale).bucket === scale.bucket).length : 0;
-  const sameIndustry = job.industry ? pool.filter((j) => String(j.industry || "") === String(job.industry)).length : 0;
-  const sameCompany = companyKey ? pool.filter((j) => String(j.normalized_company || j.company_name || "") === String(companyKey)).length : 0;
-  const historyCount = Array.isArray(job.company_history) ? job.company_history.length : 0;
-  const summary = [
-    scale.bucket !== "未知" ? `同规模（${scale.bucket}）岗位 ${sameSize} 个` : "同规模岗位：规模未知",
-    job.industry ? `同行业（${job.industry}）岗位 ${sameIndustry} 个` : "同行业岗位：行业未知",
-    `同公司岗位 ${sameCompany} 个`,
-    `本公司沟通记录 ${historyCount} 次`,
-    `本岗位风险分 ${Number(job.risk_score || 0)}`,
-  ];
-
-  const searchBiz = registeredName || companyName;
-  const links = [
-    { name: "天眼查", desc: "工商 / 股权 / 司法风险", url: `https://www.tianyancha.com/search?key=${encodeURIComponent(searchBiz)}` },
-    { name: "爱企查", desc: "工商 / 参保人数 / 经营异常", url: `https://aiqicha.baidu.com/s?q=${encodeURIComponent(searchBiz)}` },
-    { name: "企查查", desc: "行政处罚 / 案件 / 股权穿透", url: `https://www.qcc.com/web/search?key=${encodeURIComponent(searchBiz)}` },
-    { name: "职Q 公司点评", desc: "员工点评 / 面试经验 / 公司评分", url: `https://zhiq.zhaopin.com/gongsidianping?keyword=${encodeURIComponent(companyName)}` },
-    { name: "脉脉", desc: "在职爆料 / 团队氛围 / 裁员", url: `https://maimai.cn/web/search_center?type=company&query=${encodeURIComponent(companyName)}` },
-    { name: "知乎", desc: "真实评价 / 避雷帖 / 行业讨论", url: `https://www.zhihu.com/search?q=${encodeURIComponent(companyName + " 公司 怎么样")}` },
-  ];
-
-  const introFull = String(job.company_intro || "").trim();
-  return {
-    job,
-    companyName,
-    registeredName,
-    scale,
-    industry,
-    strength,
-    reputation,
-    nature,
-    companyIntro: introFull.length > 160 ? `${introFull.slice(0, 160)}…` : introFull,
-    profileItems,
-    points,
-    prompts,
-    links,
-    summary,
-    currentValues,
-  };
-}
-
-function companyTagsMatch(tags, filters) {
-  return COMPANY_FILTER_GROUPS.every((group) => {
-    const selected = filters?.[group.key];
-    if (!selected) return true;
-    const values = tags?.[group.key];
-    return Array.isArray(values) && values.includes(selected);
-  });
-}
-
-function companyTagBadgesHtml(tags, currentValues) {
-  const shortMap = Object.fromEntries(COMPANY_FILTER_GROUPS.map((g) => [g.key, g.short]));
-  return Object.entries(tags || {})
-    .flatMap(([key, values]) =>
-      (Array.isArray(values) ? values : [])
-        .filter((v) => v && (!currentValues || currentValues[key] === v))
-        .map((v) => `<span class="company-tag">${esc(shortMap[key] || key)} · ${esc(v)}</span>`)
-    )
-    .join("");
-}
-
-function companyPointsHtml(points, currentValues) {
-  if (!points.length) {
-    return `<div class="company-empty">当前筛选组合下暂无评价要点，点「全部」或「重置筛选」查看全部。</div>`;
-  }
-  return points
-    .map((p) => `
-      <div class="company-point">
-        <div class="company-point-head">
-          <span class="company-point-title">${esc(p.title)}</span>
-          <span class="company-status company-status-${esc(p.status)}">${esc(p.statusText)}</span>
-        </div>
-        <p class="company-point-text">${esc(p.text)}</p>
-        <div class="company-point-tags">${companyTagBadgesHtml(p.tags, currentValues)}</div>
-      </div>`)
-    .join("");
-}
-
-function companyPromptsHtml(prompts, currentValues) {
-  if (!prompts.length) {
-    return `<div class="company-empty">当前筛选组合下暂无提示词，点「全部」或「重置筛选」查看全部。</div>`;
-  }
-  return prompts
-    .map((p) => `
-      <div class="company-prompt">
-        <div class="company-prompt-head">
-          <span class="company-prompt-title">${esc(p.title)}</span>
-          <button type="button" class="btn btn-secondary btn-xs company-prompt-copy" data-prompt-idx="${p.idx}">一键复制</button>
-        </div>
-        <div class="company-prompt-tags">${companyTagBadgesHtml(p.tags, currentValues)}</div>
-        <p class="company-prompt-preview">${esc(p.text)}</p>
-      </div>`)
-    .join("");
-}
-
-function companyFilterChipsHtml(filters, currentValues) {
-  return COMPANY_FILTER_GROUPS.map((group) => {
-    const options = ["", ...group.options];
-    return `
-      <div class="company-filter-row">
-        <span class="company-filter-label">${esc(group.label)}</span>
-        <div class="company-filter-chips" data-group="${esc(group.key)}">
-          ${options
-            .map((value) => {
-              const active = (filters?.[group.key] || "") === value;
-              const isCurrent = Boolean(value) && currentValues?.[group.key] === value;
-              const label = value || "全部";
-              return `<button type="button" class="company-chip${active ? " active" : ""}" data-group="${esc(group.key)}" data-value="${esc(value)}" aria-pressed="${active}">${esc(label)}${isCurrent ? '<span class="company-chip-now">当前</span>' : ""}</button>`;
-            })
-            .join("")}
-        </div>
-      </div>`;
-  }).join("");
-}
-
-function renderCompanyTabHtml(payload) {
-  const filters = state.companyTabFilters || {};
-  const visiblePoints = payload.points.filter((p) => companyTagsMatch(p.tags, filters));
-  const visiblePrompts = payload.prompts.filter((p) => companyTagsMatch(p.tags, filters));
+  const reputation = intel?.reputation || {};
+  const registered = String(intel?.registered_name || "").trim();
+  const welfareTags = getWelfareTags(job);
+  const business = report.business || job.industry || "";
+  const profitability = report.profitability || job.financing || "";
+  const teamParts = [report.team_size, !report.team_size ? job.scale : "", credit.insured_count != null && !String(report.team_size || "").includes("参保") ? `工商参保 ${credit.insured_count} 人` : ""]
+    .map((x) => String(x || "").trim()).filter(Boolean);
+  const schedule = [report.work_schedule, job.work_time_hint].map((x) => String(x || "").trim()).find(Boolean) || "";
+  const welfare = String(report.welfare || "").trim();
+  const highlights = Array.isArray(report.highlights) ? report.highlights : [];
+  const redFlags = [
+    ...(Array.isArray(report.red_flags) ? report.red_flags : []),
+    ...(Array.isArray(reputation.negative_tags) ? reputation.negative_tags : []),
+  ].filter((v, i, arr) => v && arr.indexOf(v) === i);
+  const positives = Array.isArray(reputation.positive_tags) ? reputation.positive_tags : [];
+  const lookup = registered || job.company_name || "";
+  const intro = String(job.company_intro || "").trim();
 
   return `
-    <div class="company-summary-strip">
-      <span class="summary-title">按公司维度</span>
-      ${payload.summary.map((s) => `<span class="meta-pill">${esc(s)}</span>`).join("")}
-    </div>
+    <section class="surface-box">
+      <div class="intel-head">
+        <div>
+          <h3 class="intel-head-title">企业背调</h3>
+          <p class="intel-head-meta">
+            <span>${esc(registered || "工商全称未知")}</span>
+            ${credit.established_year ? `<span>成立 ${esc(credit.established_year)} 年</span>` : ""}
+            ${credit.insured_count != null ? `<span>参保 ${esc(credit.insured_count)} 人</span>` : ""}
+          </p>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="insp-refresh-intel">${llmConfigured ? "联网背调并分析" : "联网背调"}</button>
+      </div>
 
-    <div class="surface-box">
-      <div class="company-section-head">
-        <h3>公司画像</h3>
-        <span class="muted">来自岗位记录与工商背调，缺失项显示「未知」</span>
+      <div class="intel-grid">
+        <div class="intel-item">
+          <span class="intel-label">主营业务</span>
+          ${intelValueHtml(business)}
+        </div>
+        <div class="intel-item">
+          <span class="intel-label">盈利 / 融资</span>
+          ${intelValueHtml(profitability)}
+        </div>
+        <div class="intel-item">
+          <span class="intel-label">团队规模</span>
+          ${intelValueHtml(teamParts.join("；"))}
+        </div>
+        <div class="intel-item">
+          <span class="intel-label">双休与福利</span>
+          ${schedule ? intelValueHtml(schedule) : ""}
+          ${welfareTags.length
+            ? `<span class="intel-tags">${welfareTags.map((t) => `<span class="intel-tag">${esc(t)}</span>`).join("")}</span>`
+            : (welfare ? intelValueHtml(welfare) : `<span class="intel-value is-unknown">未知</span>`)}
+        </div>
+        <div class="intel-item">
+          <span class="intel-label">口碑与避雷</span>
+          ${redFlags.length
+            ? intelTagsHtml(redFlags, "intel-tag-bad")
+            : `<span class="intel-value is-unknown">暂未发现负面信号</span>`}
+          ${positives.length ? intelTagsHtml(positives, "intel-tag-good") : ""}
+          ${highlights.length ? intelTagsHtml(highlights, "intel-tag-good") : ""}
+        </div>
       </div>
-      <div class="company-profile-grid">
-        ${payload.profileItems
-          .map(
-            (it) => `
-          <div class="company-profile-item">
-            <span class="company-profile-label">${esc(it.label)}</span>
-            <strong class="company-profile-value">${esc(it.value)}</strong>
-            <span class="company-profile-note">${esc(it.note)}</span>
-          </div>`
-          )
-          .join("")}
-      </div>
-      ${payload.companyIntro ? `<p class="company-intro">公司简介：${esc(payload.companyIntro)}</p>` : ""}
-    </div>
 
-    <div class="surface-box company-filter-box">
-      <div class="company-filter-head">
-        <strong>分类筛选</strong>
-        <span class="muted">点选分类会同时过滤「评价要点」与「提示词库」；标注「当前」的是该岗位实际分类</span>
-        <button type="button" class="btn btn-ghost btn-xs" id="company-filter-reset">重置筛选</button>
-      </div>
-      ${companyFilterChipsHtml(filters, payload.currentValues)}
-    </div>
+      ${intel?.summary ? `<p class="intel-summary">${esc(intel.summary)}</p>` : ""}
 
-    <div class="surface-box">
-      <div class="company-section-head">
-        <h3>评价要点</h3>
-        <span class="muted"><strong id="company-points-count">${visiblePoints.length}</strong> 条</span>
-      </div>
-      <div class="company-points" id="company-points-list">${companyPointsHtml(visiblePoints, payload.currentValues)}</div>
-    </div>
+      ${intro ? `
+        <details class="intel-block">
+          <summary>公司简介</summary>
+          <p class="intel-summary">${esc(intro)}</p>
+        </details>` : ""}
 
-    <div class="surface-box">
-      <div class="company-section-head">
-        <h3>背调提示词库</h3>
-        <span class="muted"><strong id="company-prompts-count">${visiblePrompts.length}</strong> 条 · 复制内容会自动带上当前公司 / 岗位上下文</span>
+      <div class="intel-block">
+        <span class="intel-label">查证来源与外链</span>
+        <div class="intel-links">
+          ${intelSourceLinksHtml(report.sources, intel?.snippets)}
+          ${INTEL_LINKS.map((l) => {
+            const url = l.url(lookup);
+            return `<a href="${esc(url)}" data-open-https="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(l.name)}</a>`;
+          }).join("")}
+        </div>
       </div>
-      <div class="company-prompts" id="company-prompts-list">${companyPromptsHtml(visiblePrompts, payload.currentValues)}</div>
-    </div>
-
-    <div class="surface-box">
-      <div class="company-section-head">
-        <h3>背景调查入口</h3>
-        <span class="muted">新窗口打开 · 搜索词：${esc(payload.registeredName || payload.companyName)}</span>
-      </div>
-      <div class="company-links">
-        ${payload.links
-          .map(
-            (l) => `<a class="company-link-tile" href="${esc(l.url)}" data-open-https="${esc(l.url)}" rel="noopener noreferrer">
-              <span class="company-link-name">${esc(l.name)}<span class="company-link-arrow">↗</span></span>
-              <span class="company-link-desc">${esc(l.desc)}</span>
-            </a>`
-          )
-          .join("")}
-      </div>
-    </div>
+    </section>
   `;
-}
-
-function wireCompanyTab(payload) {
-  const pane = els.jobInspectorPane;
-  if (!pane) return;
-  const filters = state.companyTabFilters;
-  const pointsBox = pane.querySelector("#company-points-list");
-  const promptsBox = pane.querySelector("#company-prompts-list");
-  const pointsCount = pane.querySelector("#company-points-count");
-  const promptsCount = pane.querySelector("#company-prompts-count");
-  if (!pointsBox || !promptsBox) return;
-
-  const bindCopyButtons = () => {
-    pane.querySelectorAll("[data-prompt-idx]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const item = payload.prompts[Number(btn.dataset.promptIdx)];
-        if (!item) return;
-        try {
-          await navigator.clipboard.writeText(item.text);
-          const original = btn.textContent;
-          btn.textContent = "已复制 ✓";
-          setTimeout(() => { btn.textContent = original || "一键复制"; }, 1600);
-          els.liveLogLatest.textContent = `已复制「${item.title}」提示词（已带上 ${payload.companyName} 与岗位上下文）`;
-        } catch {
-          alert("复制失败，请手动选中提示词文本复制");
-        }
-      });
-    });
-  };
-
-  const applyFilters = () => {
-    const points = payload.points.filter((p) => companyTagsMatch(p.tags, filters));
-    const prompts = payload.prompts.filter((p) => companyTagsMatch(p.tags, filters));
-    pointsBox.innerHTML = companyPointsHtml(points, payload.currentValues);
-    promptsBox.innerHTML = companyPromptsHtml(prompts, payload.currentValues);
-    if (pointsCount) pointsCount.textContent = String(points.length);
-    if (promptsCount) promptsCount.textContent = String(prompts.length);
-    bindCopyButtons();
-  };
-
-  // Tauri WebView does not open `target="_blank"` itself, so route these through the backend.
-  pane.querySelectorAll(".company-link-tile[data-open-https]").forEach((link) => {
-    link.addEventListener("click", (e) => {
-      e.preventDefault();
-      openExternalHttpsUrl(link.dataset.openHttps);
-    });
-  });
-
-  pane.querySelectorAll(".company-chip").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const group = chip.dataset.group;
-      const value = chip.dataset.value || "";
-      if (!group) return;
-      filters[group] = (filters[group] || "") === value ? "" : value;
-      pane.querySelectorAll(`.company-chip[data-group="${group}"]`).forEach((x) => {
-        const on = (filters[group] || "") === (x.dataset.value || "");
-        x.classList.toggle("active", on);
-        x.setAttribute("aria-pressed", String(on));
-      });
-      applyFilters();
-    });
-  });
-
-  pane.querySelector("#company-filter-reset")?.addEventListener("click", () => {
-    COMPANY_FILTER_GROUPS.forEach((g) => { filters[g.key] = ""; });
-    pane.querySelectorAll(".company-chip").forEach((x) => {
-      const on = (x.dataset.value || "") === "";
-      x.classList.toggle("active", on);
-      x.setAttribute("aria-pressed", String(on));
-    });
-    applyFilters();
-  });
-
-  bindCopyButtons();
 }
 
 async function renderInspector(fetchFresh = false) {
   if (!state.selectedJobId) {
-    els.jobInspectorPane.innerHTML = `<div class="empty-state">在左侧选择一个岗位，即可一键发送打招呼语和图片简历。</div>`;
+    els.jobInspectorPane.innerHTML = `<div class="empty-state">在左侧选择一个岗位，即可查看匹配摘要、打招呼与企业背调。</div>`;
     return;
   }
 
@@ -1792,106 +1136,126 @@ async function renderInspector(fetchFresh = false) {
   const settings = state.data?.settings || {};
   const tracks = state.data?.tracks || [];
   const resumeImg = state.data?.resume_image || { exists: false };
+  const llmConfigured = Boolean(state.data?.llmConfigured);
   const profilePool = tracks.length
     ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
     : [{ id: getPrimaryProfileId(), name: "主力账号" }];
   const preferredProfile = pickBestProfileForJob(job, tracks, profilePool);
 
   const matchObj = job.match || {};
-  const dims = matchObj.dimensions || {};
-  const dimList = [
-    dims.work_content || { score: Math.round((job.match_score || 0) * 0.35), max: 35, label: "工作内容重合" },
-    dims.tech_stack || { score: Math.round((job.match_score || 0) * 0.25), max: 25, label: "技能栈命中" },
-    dims.role_alignment || { score: Math.round((job.match_score || 0) * 0.15), max: 15, label: "方向契合" },
-    dims.hard_gate || { score: Math.round((job.match_score || 0) * 0.15), max: 15, label: "资历门槛" },
-    dims.project_context || { score: Math.round((job.match_score || 0) * 0.1), max: 10, label: "项目场景" },
-  ];
-
-  const applyAdvice = job.apply_advice || matchObj.apply_advice || "REVISE_FIRST";
-  const adviceLabel = matchObj.advice_label || ADVICE_LABELS[applyAdvice] || "匹配良好";
-  const adviceSummary = matchObj.advice_summary || "";
-  const templates = Array.isArray(matchObj.greeting_templates) ? matchObj.greeting_templates : [];
+  const aiEnriched = Boolean(matchObj.ai_enriched);
+  const aiScore = matchObj.ai_score ?? job.match_score ?? 0;
+  const aiVerdict = matchObj.ai_verdict || matchObj.advice_label || ADVICE_LABELS[job.apply_advice || matchObj.apply_advice] || "匹配良好";
+  const aiReason = matchObj.ai_match_reason || matchObj.advice_summary || "";
+  const hits = (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : matchObj.matched_keywords) || [];
+  const concerns = (Array.isArray(matchObj.ai_concerns) ? matchObj.ai_concerns : matchObj.missing_must_haves) || [];
+  const eligibility = matchObj.eligibility || {};
+  const gateText = eligibility.eligible === false
+    ? `硬门槛未过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`
+    : `硬门槛通过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`;
+  const probeQuestions = (Array.isArray(matchObj.ai_probe_questions) ? matchObj.ai_probe_questions : [])
+    .map((q) => String(q || "").trim()).filter(Boolean);
+  const quickGreetings = getUserQuickGreetings();
   const intel = job.intel || {};
-  const snippets = intel.snippets || [];
-  const regName = intel.registered_name || "";
-  const credit = intel.credit || {};
-  const rep = intel.reputation || {};
   const commute = job.commute || {};
-  const lookupEntity = regName || job.company_name;
   const currentPlat = job.platform || "boss";
   const allHist = job.company_history || [];
   const activeHist = allHist.filter((h) => h.status !== "DRAFT");
-  const draftHist = allHist.filter((h) => h.status === "DRAFT");
   const sameAccountHistory = activeHist.find((h) => (h.platform || "boss") === currentPlat && (!h.profile_id || h.profile_id === preferredProfile));
   const crossPlatformHistory = activeHist.filter((h) => (h.platform || "boss") !== currentPlat);
 
+  const hasHome = Boolean(String(settings.home_address || "").trim());
   const defaultAutoSend = settings.deliver_auto_send !== "false";
   const defaultSendImg = settings.deliver_send_image !== "false" && resumeImg.exists;
   const imgDeliveryState = job.tailored_resume?.image_delivery || "NONE";
   const alreadyContacted = CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory);
   const crossPlatNames = [...new Set(crossPlatformHistory.map((h) => platformFullLabel(h.platform || "boss")))];
-
-  if (state.companyFilterJobId !== job.id) {
-    state.companyFilterJobId = job.id;
-    state.companyTabFilters = { size: "", match: "", strength: "", risk: "" };
-  }
-  const companyPayload = buildCompanyTabPayload(job, settings, intel, state.data?.jobs || []);
+  // 未配置 AI 模型时绝不展示系统模板：输入框保持空白手写区。
+  const greetingText = llmConfigured ? (job.custom_greeting || "") : "";
+  const greetingPlaceholder = llmConfigured
+    ? "点击「AI 生成」按 JD 生成专属招呼语，也可直接手写"
+    : "输入打招呼内容，或点击下方你的个人常用语；配置 AI 模型后可按 JD 自动生成";
 
   els.jobInspectorPane.innerHTML = `
     <div class="inspector-head">
       <div>
-        <h2 class="inspector-title">${esc(job.job_title)} · ${esc(job.company_name)}${regName && regName !== job.company_name ? ` <span class="muted" style="font-size:12px;font-weight:500;">(${esc(regName)})</span>` : ""}</h2>
+        <h2 class="inspector-title">${esc(job.job_title)} · ${esc(job.company_name)}</h2>
         <p class="inspector-sub">
-          <strong style="color:var(--accent-teal);">${esc(job.salary_range || "薪资面议")}</strong> · ${esc(job.experience_req || "经验不限")} · ${esc(job.education_req || "学历不限")} · ${esc(job.scale || "规模未知")} · ${esc(job.recruiter_title || "HR")} (${esc(job.recruiter_active || "近期活跃")})
+          <span class="salary">${esc(job.salary_range || "薪资面议")}</span> · ${esc(job.experience_req || "经验不限")} · ${esc(job.education_req || "学历不限")} · ${esc(job.scale || "规模未知")} · ${esc(job.recruiter_title || "HR")}（${esc(job.recruiter_active || "近期活跃")}）
         </p>
       </div>
       <div class="inspector-controls">
-        ${adviceTagHtml(applyAdvice, job.match_score || 0)}
-        ${commuteTagHtml(job)}
-        ${zoneTagHtml(job.zone, job.risk_score)}
-        <button type="button" class="btn ${job.is_favorite ? "btn-fav-active" : "btn-secondary"} btn-xs" id="insp-fav-btn">${job.is_favorite ? "★ 已收藏" : "☆ 收藏岗位"}</button>
-        ${alreadyContacted ? `<button type="button" class="btn btn-primary btn-xs" id="insp-open-followup">💬 连续沟通/回复模板</button>` : ""}
-        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-chrome" title="直接用本地 Google Chrome 打开查看 JD，不启动 Ego 引擎">🌐 谷歌看 JD</button>
-        <button type="button" class="btn btn-ghost btn-xs" id="insp-open-page" title="使用已登录的 Ego 浏览器打开岗位页">在 Ego 打开</button>
-        ${job.filter_status === "FILTERED" ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-restore-btn">放回精选</button>` : `<button type="button" class="btn btn-ghost btn-xs" id="insp-filter-out-btn">移入杂岗</button>`}
+        <button type="button" class="btn ${job.is_favorite ? "btn-fav-active" : "btn-secondary"} btn-xs" id="insp-fav-btn">${job.is_favorite ? "已收藏" : "收藏"}</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-chrome" title="用本机 Google Chrome 打开岗位原页">打开原页</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="insp-open-page" title="用已登录的 Ego 浏览器打开岗位原页">Ego 打开</button>
+        ${job.filter_status === "FILTERED" ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-restore-btn">放回</button>` : `<button type="button" class="btn btn-ghost btn-xs" id="insp-filter-out-btn">移入杂岗</button>`}
         <button type="button" class="btn btn-ghost btn-xs" id="insp-ban-btn">拉黑公司</button>
+        ${alreadyContacted ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-open-followup">连续沟通</button>` : ""}
       </div>
     </div>
 
     ${job.filter_status === "FILTERED" ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>已过滤原因：</strong>${esc(job.filter_reason || "非目标岗位")}</span></div>` : ""}
     ${job.blacklisted ? `<div class="conflict-alert">黑名单公司拦截：${esc(job.blacklisted.company_name)}（${esc(job.blacklisted.reason)}）</div>` : ""}
-    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>🛡️ 防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认，若仅需发送图片简历请点「🖼️ 补发图片简历」。</span></div>` : ""}
-    ${crossPlatformHistory.length > 0 ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>🌐 跨平台防重复提示：</strong>该公司此前已在 <strong>${esc(crossPlatNames.join("、"))}</strong> 投递过（最近：${esc((crossPlatformHistory[0]?.created_at || "").slice(0, 10))}）；点击打招呼将先弹窗拦截确认，确认后方可跨平台强投。</span></div>` : ""}
-    ${draftHist.length > 0 && !alreadyContacted && crossPlatformHistory.length === 0 ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>✉️ 邮件草稿提示：</strong>163 邮箱中存有该公司的冷邮件草稿（尚未发送，不拦截 Boss 投递）。</span></div>` : ""}
+    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认。</span></div>` : ""}
+    ${crossPlatformHistory.length > 0 ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>跨平台防重复提示：</strong>该公司此前已在 <strong>${esc(crossPlatNames.join("、"))}</strong> 投递过；点击打招呼将先弹窗拦截确认。</span></div>` : ""}
 
     <div class="inspector-tabs" role="tablist" aria-label="岗位详情切换">
-      <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">一键打招呼与岗位详情</button>
-      <button type="button" role="tab" id="itab-risk" aria-selected="${state.inspectorTab === "risk"}">公司排雷与回复后追问</button>
-      <button type="button" role="tab" id="itab-company" aria-selected="${state.inspectorTab === "company"}">公司评价与背景</button>
+      <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">岗位与打招呼</button>
+      <button type="button" role="tab" id="itab-intel" aria-selected="${state.inspectorTab === "intel"}">企业背调</button>
     </div>
 
     <div role="tabpanel" aria-labelledby="itab-match" ${state.inspectorTab === "match" ? "" : "hidden"}>
       <div class="panel-inner">
-        <!-- 核心一键打招呼卡片（置顶最顺手） -->
+        <section class="match-summary">
+          <div class="match-summary-main">
+            ${aiEnriched
+              ? `
+                <div class="match-score-line"><span class="score">${esc(aiScore)}</span>分 · ${esc(aiVerdict)}</div>
+                ${aiReason ? `<p class="match-reason">${esc(aiReason)}</p>` : ""}`
+              : `
+                <div class="match-score-line">${esc(gateText)}</div>
+                ${hits.length ? `<p class="match-reason">命中技能词：${esc(hits.join("、"))}</p>` : ""}`}
+            ${(aiEnriched && (hits.length || concerns.length)) ? `
+              <div class="match-points">
+                ${hits.length ? `<span><strong>命中点</strong> ${esc(hits.join("、"))}</span>` : ""}
+                ${concerns.length ? `<span class="match-point-warn"><strong>关注点</strong> ${esc(concerns.join("、"))}</span>` : ""}
+              </div>` : ""}
+          </div>
+          <div class="match-summary-side">
+            ${llmConfigured
+              ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-ai-analyze">${aiEnriched ? "AI 重新分析" : "AI 深度分析"}</button>`
+              : `<button type="button" class="btn btn-ghost btn-xs" id="insp-goto-ai-settings">配置模型解锁 AI 评分</button>`}
+          </div>
+        </section>
+
+        ${hasHome ? `
+        <div class="commute-strip">
+          <div>
+            <strong>通勤</strong>
+            <span>${esc(job.work_address || job.area_district || "暂未获取详细街道")}</span>
+            <p class="muted">${esc(commute.status === "DONE" ? commute.summary : "尚未测算")}</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" style="flex:none;">测算通勤</button>
+        </div>` : ""}
+
         <section class="greet-action-card">
           <div class="greet-card-head">
             <span class="greet-card-title">
-              <span>专属打招呼话术</span>
-              <span class="muted" style="font-weight:500;">(<strong id="insp-greeting-len">${(job.custom_greeting || "").length}</strong>/120 字)</span>
+              <span>打招呼</span>
+              <span class="muted" style="font-weight:500;">(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)</span>
             </span>
-            <div class="template-chips">
-              ${templates
-                .map(
-                  (t, idx) =>
-                    `<button type="button" class="tpl-btn ${t.text === job.custom_greeting ? "active" : ""}" data-tpl-idx="${idx}">${esc(t.label)}</button>`
-                )
-                .join("")}
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-regen-greeting" title="重新生成或切换话术">🔄 换一版</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">复制文字</button>
-            </div>
+            ${llmConfigured ? `
+            <div class="greet-card-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting">${greetingText ? "换一版" : "AI 生成"}</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">复制</button>
+            </div>` : ""}
           </div>
 
-          <textarea id="insp-greeting" class="greet-textarea" rows="3" maxlength="120" placeholder="输入或选择打招呼话术...">${esc(job.custom_greeting || "")}</textarea>
+          ${!llmConfigured ? (quickGreetings.length
+            ? `<div class="quick-greetings">${quickGreetings.map((t, i) => `<button type="button" class="btn btn-secondary btn-xs" data-quick-greeting="${i}">${esc(t)}</button>`).join("")}</div>`
+            : `<div class="inline-note"><span>去设置保存个人常用语 / 配置 AI 模型</span><button type="button" class="btn-text" id="insp-goto-greeting-settings">前往设置</button></div>`) : ""}
+
+          <textarea id="insp-greeting" class="greet-textarea" rows="4" maxlength="120" placeholder="${esc(greetingPlaceholder)}">${esc(greetingText)}</textarea>
 
           <div class="greet-footer">
             <div class="greet-options">
@@ -1908,134 +1272,56 @@ async function renderInspector(fetchFresh = false) {
 
               <label class="check-label" for="insp-send-img-chk">
                 <input type="checkbox" id="insp-send-img-chk" ${defaultSendImg ? "checked" : ""} ${resumeImg.exists ? "" : "disabled"}>
-                <span>顺带发图片简历</span>
+                <span>附图片简历</span>
               </label>
               ${resumeImg.exists
-                ? `<button type="button" class="btn-text" id="insp-preview-img-btn" style="color:var(--accent-teal);">预览图片简历</button>`
-                : `<button type="button" class="btn-text" id="insp-goto-resume-upload" style="color:var(--yellow-fg);">去上传图片简历 →</button>`}
+                ? `<button type="button" class="btn-text" id="insp-preview-img-btn">预览图片简历</button>`
+                : `<button type="button" class="btn-text" id="insp-goto-resume-upload">去上传图片简历</button>`}
 
-              <label class="check-label" for="insp-auto-send-chk" title="取消勾选则只填好话术停在聊天页，由你亲自按回车">
+              <label class="check-label" for="insp-auto-send-chk" title="取消勾选则只填好内容停在聊天页，由你亲自发送">
                 <input type="checkbox" id="insp-auto-send-chk" ${defaultAutoSend ? "checked" : ""}>
-                <span>自动发出</span>
+                <span>自动发送</span>
               </label>
             </div>
 
             <div class="greet-cta-group">
-              ${resumeImg.exists ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-copy-img-btn" title="复制高清图片简历到剪贴板，在任意聊天框可直接 Ctrl+V 粘贴">📋 复制图片简历</button>` : ""}
               ${(alreadyContacted && imgDeliveryState !== "SENT" && resumeImg.exists)
-                ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-send-img-only" ${job.blacklisted ? "disabled" : ""}>🖼️ 补发图片简历</button>`
+                ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-send-img-only" ${job.blacklisted ? "disabled" : ""}>补发图片简历</button>`
                 : ""}
-              <button type="button" class="btn btn-boss btn-lg" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>
-                ${alreadyContacted ? "🔁 再次打招呼（已沟通过）" : `💬 一键打招呼${defaultSendImg ? "（附图片简历）" : ""}`}
-              </button>
+              <button type="button" class="btn btn-primary btn-lg" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>一键打招呼</button>
             </div>
           </div>
 
-          ${imgDeliveryState === "PENDING_REPLY" ? `<div class="muted" style="font-size:12px;color:var(--yellow-fg);">💡 上次已成功发出招呼语；因对方回复前 Boss 暂锁首图，待 HR 回复后点击右侧「🖼️ 补发图片简历」或直接 Ctrl+V 即可发出。</div>` : ""}
+          ${imgDeliveryState === "PENDING_REPLY" ? `<p class="muted">上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。</p>` : ""}
         </section>
 
-        <!-- 匹配亮点与通勤精简卡 -->
-        <div class="verdict-box">
-          <div class="verdict-head">
-            <strong>匹配度 ${esc(job.match_score || 0)}/100 · ${esc(adviceLabel)}</strong>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <span class="muted">状态：</span>
-              <select id="insp-status-select" class="input-compact" style="padding:3px 8px;font-size:12px;">
-                ${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${esc(k)}" ${job.status === k ? "selected" : ""}>${esc(v)}</option>`).join("")}
-              </select>
-            </div>
+        <section>
+          <div class="section-head">
+            <h3>岗位 JD</h3>
+            <span class="muted">${esc(job.matched_query || "")}${job.updated_at ? ` · ${esc(fmtTime(job.updated_at))}` : ""}</span>
           </div>
-          ${adviceSummary ? `<div class="muted">${esc(adviceSummary)}</div>` : ""}
-          <div class="dim-grid">
-            ${dimList
-              .map((d) => {
-                const pct = d.max > 0 ? Math.min(100, Math.round((d.score / d.max) * 100)) : 0;
-                return `
-                  <div class="dim-card" title="${esc(d.note || "")}">
-                    <div class="dim-top">
-                      <span class="dim-label">${esc(d.label)}</span>
-                      <span class="dim-score">${esc(d.score)}/${esc(d.max)}</span>
-                    </div>
-                    <div class="dim-bar"><div class="dim-bar-fill" style="width:${pct}%"></div></div>
-                  </div>
-                `;
-              })
-              .join("")}
-          </div>
-          <div style="font-size:12.5px;">
-            <strong>命中亮点：</strong>${esc((matchObj.matched_keywords || []).join("、") || "基础软件测试")}
-            ${matchObj.missing_must_haves?.length ? `<span style="margin-left:12px;color:var(--yellow-fg);"><strong>JD 额外提及：</strong>${esc(matchObj.missing_must_haves.join("、"))}</span>` : ""}
-          </div>
-        </div>
-
-        <div class="commute-strip">
-          <div>
-            <strong>📍 办公地点与通勤：</strong>
-            <span>${esc(job.work_address || job.area_district || "暂未获取详细街道")}</span>
-            <span class="muted" style="margin-left:8px;">${esc(commute.status === "DONE" ? commute.summary : "点击右侧测算单车+地铁耗时")}</span>
-          </div>
-          <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" style="flex:none;">测算通勤</button>
-        </div>
-
-        <!-- 同屏直接看完整 JD（免切标签页） -->
-        <div class="surface-box">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <h3>岗位职责与要求 (JD)</h3>
-            <span class="muted">来源词：${esc(job.matched_query || "-")} · ${esc(fmtTime(job.updated_at || job.created_at))}</span>
-          </div>
-          <div class="code-box" style="max-height:320px;background:var(--bg-canvas);">${esc(job.jd_text || "暂无详细 JD 文本")}</div>
-          <div style="display:flex;gap:8px;align-items:center;">
-            <input type="text" id="insp-notes" placeholder="随手记一句跟进备注（如：HR已回、周四下午面试）..." value="${esc(job.notes || "")}">
+          <p class="jd-text">${esc(job.jd_text || "暂无详细 JD 文本")}</p>
+          <div class="range-inline" style="margin-top:12px;">
+            <input type="text" id="insp-notes" placeholder="随手记一句跟进备注" value="${esc(job.notes || "")}">
             <button type="button" class="btn btn-secondary btn-sm" id="insp-save-notes" style="flex:none;">保存备注</button>
           </div>
-        </div>
+        </section>
+
+        <section>
+          <div class="section-head">
+            <h3>AI 针对性追问</h3>
+            ${probeQuestions.length ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">一键复制</button>` : ""}
+          </div>
+          ${probeQuestions.length
+            ? `<ol class="probe-list" id="insp-probe-text">${probeQuestions.map((q) => `<li>${esc(q)}</li>`).join("")}</ol>`
+            : `<p class="muted">${llmConfigured ? "点击上方「AI 深度分析」后生成针对性追问" : "配置 AI 模型后，可按岗位与公司底细自动生成针对性追问"}</p>`}
+        </section>
       </div>
     </div>
 
-    <div role="tabpanel" aria-labelledby="itab-risk" ${state.inspectorTab === "risk" ? "" : "hidden"}>
-      <div class="panel-inner">
-        <div class="surface-box">
-          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <strong>企业工商排雷与口碑（风险分 ${esc(job.risk_score)}）</strong>
-            <div class="intel-links">
-              <a class="btn btn-ghost btn-xs" href="https://aiqicha.baidu.com/s?q=${encodeURIComponent(lookupEntity)}" target="_blank" rel="noreferrer">爱企查</a>
-              <a class="btn btn-ghost btn-xs" href="https://www.tianyancha.com/search?key=${encodeURIComponent(lookupEntity)}" target="_blank" rel="noreferrer">天眼查</a>
-              <a class="btn btn-ghost btn-xs" href="https://www.zhihu.com/search?q=${encodeURIComponent(lookupEntity + " 怎么样")}" target="_blank" rel="noreferrer">知乎评价</a>
-              <button type="button" class="btn btn-secondary btn-xs" id="insp-refresh-intel">联网深查</button>
-            </div>
-          </div>
-          <div style="font-size:12.5px;display:flex;flex-wrap:wrap;gap:8px;">
-            <span class="meta-pill">工商全称：${esc(regName || "点击「联网深查」获取")}</span>
-            ${credit.established_year ? `<span class="meta-pill">成立：${esc(credit.established_year)}年</span>` : ""}
-            ${credit.registered_capital ? `<span class="meta-pill">注册资本：${esc(credit.registered_capital)}</span>` : ""}
-            ${credit.paid_capital ? `<span class="meta-pill">实缴：${esc(credit.paid_capital)}</span>` : ""}
-            ${credit.insured_count != null ? `<span class="meta-pill">参保：${esc(credit.insured_count)}人</span>` : ""}
-            ${rep.negative_tags?.length ? `<span class="zone-tag zone-RED">舆情预警：${esc(rep.negative_tags.join("、"))}</span>` : ""}
-          </div>
-          <ul class="evidence-list">
-            ${(job.evidence || []).map((ev) => `<li>${esc(ev)}</li>`).join("")}
-          </ul>
-          <p class="muted">结论：${esc(intel.summary || job.intel_summary || "常规企业")}</p>
-          ${snippets.length ? `<ul class="evidence-list">${snippets.map((s) => `<li><a href="${esc(s.url)}" target="_blank" rel="noreferrer">${esc(s.title)}</a><br><span class="muted">${esc(s.snippet)}</span></li>`).join("")}</ul>` : ""}
-        </div>
-
-        <div class="surface-box">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-            <strong>HR 回复后探底 4 连问（防单休 / 压薪 / 杂活）</strong>
-            <button type="button" class="btn btn-secondary btn-xs" id="insp-copy-probe">一键复制 4 问</button>
-          </div>
-          <div class="code-box" id="insp-probe-text" style="max-height:none;background:var(--bg-canvas);">您好，进一步沟通前想确认几个基础问题方便双向评估：
-1. 该岗位日常核心工作主要是软件/AI测试本身，还是会涉及跨岗杂活？
-2. 团队目前作息是标准双休吗？
-3. 五险一金是入职即按实际薪资还是最低基数缴纳？
-4. 薪资 ${esc(job.salary_range || "9-12K")} 是全额固定底薪，还是含绩效浮动？谢谢！</div>
-        </div>
-      </div>
-    </div>
-
-    <div role="tabpanel" aria-labelledby="itab-company" ${state.inspectorTab === "company" ? "" : "hidden"}>
+    <div role="tabpanel" aria-labelledby="itab-intel" ${state.inspectorTab === "intel" ? "" : "hidden"}>
       <div class="panel-inner company-tab">
-        ${renderCompanyTabHtml(companyPayload)}
+        ${renderIntelTabHtml(job, intel, llmConfigured)}
       </div>
     </div>
   `;
@@ -2051,7 +1337,13 @@ async function renderInspector(fetchFresh = false) {
     });
   });
 
-  wireCompanyTab(companyPayload);
+  // Tauri WebView does not open `target="_blank"` itself, so route these through the backend.
+  els.jobInspectorPane.querySelectorAll("[data-open-https]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      openExternalHttpsUrl(link.dataset.openHttps);
+    });
+  });
 
   const greetingEl = document.getElementById("insp-greeting");
   const lenEl = document.getElementById("insp-greeting-len");
@@ -2060,18 +1352,16 @@ async function renderInspector(fetchFresh = false) {
   const mainDeliverBtn = document.getElementById("insp-deliver-main");
 
   const updateDeliverBtnText = () => {
-    const auto = autoSendChk.checked;
-    const withImg = sendImgChk.checked && resumeImg.exists;
     if (alreadyContacted) {
-      mainDeliverBtn.textContent = "🔁 再次打招呼（已沟通过）";
+      mainDeliverBtn.textContent = "再次打招呼";
       return;
     }
-    if (!auto) {
-      mainDeliverBtn.textContent = "↗ 跳转聊天页（预填话术）";
-    } else if (withImg) {
-      mainDeliverBtn.textContent = "💬 一键打招呼（附图片简历）";
+    if (!autoSendChk.checked) {
+      mainDeliverBtn.textContent = "跳转聊天页（预填内容）";
+    } else if (sendImgChk.checked && resumeImg.exists) {
+      mainDeliverBtn.textContent = "一键打招呼（附图片简历）";
     } else {
-      mainDeliverBtn.textContent = "💬 一键打招呼";
+      mainDeliverBtn.textContent = "一键打招呼";
     }
   };
   sendImgChk.addEventListener("change", updateDeliverBtnText);
@@ -2080,44 +1370,61 @@ async function renderInspector(fetchFresh = false) {
 
   greetingEl.addEventListener("input", () => { lenEl.textContent = greetingEl.value.length; });
 
-  els.jobInspectorPane.querySelectorAll("[data-tpl-idx]").forEach((btn) => {
+  els.jobInspectorPane.querySelectorAll("[data-quick-greeting]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.tplIdx);
-      const tpl = templates[idx];
-      if (!tpl) return;
-      greetingEl.value = tpl.text;
-      lenEl.textContent = tpl.text.length;
-      els.jobInspectorPane.querySelectorAll("[data-tpl-idx]").forEach((x) => x.classList.remove("active"));
-      btn.classList.add("active");
+      const text = quickGreetings[Number(btn.dataset.quickGreeting)];
+      if (!text) return;
+      greetingEl.value = text;
+      lenEl.textContent = text.length;
     });
   });
 
-  document.getElementById("insp-regen-greeting").addEventListener("click", async () => {
-    const curIdx = templates.findIndex((t) => t.text === greetingEl.value.trim());
-    const profileId = document.getElementById("insp-profile-select").value;
-    if (state.data?.llmConfigured) {
-      setWorkerBusy(true, "正在结合 JD 重新生成招呼语...");
-      try {
-        const res = await api(`/api/jobs/${job.id}/evaluate`, { method: "POST", body: JSON.stringify({ profileId, useLlm: true }) });
-        greetingEl.value = res.job?.custom_greeting || greetingEl.value;
-        lenEl.textContent = greetingEl.value.length;
-        els.liveLogLatest.textContent = "已重新生成专属打招呼话术";
-      } finally {
-        setWorkerBusy(false);
+  const runAiEnrich = async ({ runWebSearch = false, label = "正在结合 JD 与公司底细生成 AI 分析..." } = {}) => {
+    setWorkerBusy(true, label);
+    try {
+      const res = await api(`/api/jobs/${job.id}/ai-enrich`, {
+        method: "POST",
+        body: JSON.stringify({ runWebSearch, forceIntelRefresh: runWebSearch }),
+      });
+      const next = res?.job || res;
+      if (next && typeof next === "object" && next.id) state.jobDetailCache.set(job.id, next);
+      await refreshState();
+      await renderInspector(true);
+      els.liveLogLatest.textContent = "AI 分析已更新";
+    } catch (err) {
+      if (/not found|404/i.test(err.message)) {
+        alert("当前后端尚未支持 AI 分析接口（/api/jobs/:id/ai-enrich），请升级后端后重试。");
+      } else {
+        alert(err.message);
       }
-    } else if (templates.length > 0) {
-      const nextTpl = templates[(curIdx + 1) % templates.length];
-      greetingEl.value = nextTpl.text;
-      lenEl.textContent = nextTpl.text.length;
-      els.jobInspectorPane.querySelectorAll("[data-tpl-idx]").forEach((x, i) => x.classList.toggle("active", i === (curIdx + 1) % templates.length));
-      els.liveLogLatest.textContent = `已切换至「${nextTpl.label}」话术`;
+    } finally {
+      setWorkerBusy(false);
+    }
+  };
+
+  document.getElementById("insp-ai-analyze")?.addEventListener("click", () => runAiEnrich());
+  document.getElementById("insp-goto-ai-settings")?.addEventListener("click", () => switchView("settings"));
+  document.getElementById("insp-goto-greeting-settings")?.addEventListener("click", () => switchView("settings"));
+
+  document.getElementById("insp-regen-greeting")?.addEventListener("click", async () => {
+    const profileId = document.getElementById("insp-profile-select").value;
+    setWorkerBusy(true, "正在结合 JD 重新生成招呼语...");
+    try {
+      const res = await api(`/api/jobs/${job.id}/evaluate`, { method: "POST", body: JSON.stringify({ profileId, useLlm: true }) });
+      greetingEl.value = res.job?.custom_greeting || greetingEl.value;
+      lenEl.textContent = greetingEl.value.length;
+      els.liveLogLatest.textContent = "已重新生成专属打招呼语";
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setWorkerBusy(false);
     }
   });
 
-  document.getElementById("insp-copy-greeting").addEventListener("click", async () => {
+  document.getElementById("insp-copy-greeting")?.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(greetingEl.value);
-      els.liveLogLatest.textContent = "已复制打招呼话术到剪贴板";
+      els.liveLogLatest.textContent = "已复制打招呼内容到剪贴板";
     } catch {}
   });
 
@@ -2131,30 +1438,12 @@ async function renderInspector(fetchFresh = false) {
     switchView("resumes");
   });
 
-  document.getElementById("insp-copy-img-btn")?.addEventListener("click", async () => {
-    try {
-      await copyResumeImageToClipboard();
-      const pasteShortcut = /mac/i.test(navigator.platform) ? "Cmd+V" : "Ctrl+V";
-      els.liveLogLatest.textContent = `✅ 已将高清图片简历复制进剪贴板，在聊天框按 ${pasteShortcut} 即可直接粘贴发送！`;
-    } catch (err) {
-      alert(err.message);
-    }
-  });
-
   document.getElementById("insp-copy-probe")?.addEventListener("click", async () => {
-    const txt = document.getElementById("insp-probe-text")?.textContent || "";
+    const txt = [...document.querySelectorAll("#insp-probe-text li")].map((li, i) => `${i + 1}. ${li.textContent}`).join("\n");
     try {
       await navigator.clipboard.writeText(txt);
-      els.liveLogLatest.textContent = "已复制 HR 探底 4 连问到剪贴板";
+      els.liveLogLatest.textContent = "已复制针对性追问到剪贴板";
     } catch {}
-  });
-
-  document.getElementById("insp-status-select").addEventListener("change", async (e) => {
-    await api(`/api/jobs/${job.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status: e.target.value, custom_greeting: greetingEl.value.trim() }),
-    });
-    await refreshState();
   });
 
   document.getElementById("insp-save-notes").addEventListener("click", async () => {
@@ -2178,7 +1467,7 @@ async function renderInspector(fetchFresh = false) {
   document.getElementById("insp-open-chrome")?.addEventListener("click", async () => {
     try {
       const res = await api(`/api/jobs/${job.id}/open-chrome`, { method: "POST", body: "{}" });
-      els.liveLogLatest.textContent = `🌐 已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`;
+      els.liveLogLatest.textContent = `已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`;
     } catch (err) {
       alert(err.message);
     }
@@ -2214,18 +1503,24 @@ async function renderInspector(fetchFresh = false) {
   });
 
   document.getElementById("insp-refresh-intel")?.addEventListener("click", async () => {
+    if (llmConfigured) {
+      await runAiEnrich({ runWebSearch: true, label: "正在联网背调并生成 AI 分析..." });
+      return;
+    }
     setWorkerBusy(true, "正在联网核查工商、参保与口碑...");
     try {
       await api(`/api/jobs/${job.id}/intel`, { method: "POST" });
       await refreshState();
       await renderInspector(true);
+    } catch (err) {
+      alert(err.message);
     } finally {
       setWorkerBusy(false);
     }
   });
 
   document.getElementById("insp-calc-commute")?.addEventListener("click", async () => {
-    setWorkerBusy(true, "正在测算单车+地铁通勤耗时...");
+    setWorkerBusy(true, "正在测算通勤耗时...");
     try {
       await api(`/api/jobs/${job.id}/commute`, { method: "POST" });
       await refreshState();
@@ -2241,10 +1536,15 @@ async function renderInspector(fetchFresh = false) {
     const profileId = document.getElementById("insp-profile-select").value;
     const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
     const crossRepeat = !onlySendImage && !sameRepeat && crossPlatformHistory.length > 0;
-    if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？\n\n（如果只是补发简历图片，请点取消并直接点击左侧「🖼️ 补发图片简历」）`)) {
+    if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`)) {
       return;
     }
-    if (crossRepeat && !confirm(`跨平台防重复提醒：该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要在 Boss 跨平台补投吗？`)) {
+    if (crossRepeat && !confirm(`跨平台防重复提醒：该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`)) {
+      return;
+    }
+    if (!onlySendImage && !greetingEl.value.trim()) {
+      alert("请先输入打招呼内容");
+      greetingEl.focus();
       return;
     }
     const autoSend = onlySendImage ? true : autoSendChk.checked;
@@ -2267,8 +1567,7 @@ async function renderInspector(fetchFresh = false) {
       if (res.status === "VERIFICATION_REQUIRED") {
         showVerifyBanner(res);
       } else {
-        const msg = res.delivery?.message || "已完成打招呼操作";
-        els.liveLogLatest.textContent = msg;
+        els.liveLogLatest.textContent = res.delivery?.message || "已完成打招呼操作";
         if (res.delivery?.status === "SENT_TEXT_PENDING_IMAGE" && resumeImg.exists) {
           await copyResumeImageToClipboard().catch(() => {});
         }
@@ -2334,11 +1633,11 @@ function renderResumes() {
               <button type="button" class="boss-link-btn" data-edit-sec="base">编辑</button>
             </div>
             <div class="boss-hero-meta">
-              <span>💼 ${esc(r.years_label || "1年经验")}</span>
+              <span>${esc(r.years_label || "1年经验")}</span>
               <span>·</span>
-              <span>🎓 ${esc(degreeTxt)}</span>
+              <span>${esc(degreeTxt)}</span>
               <span>·</span>
-              <span>🟢 在职-考虑机会 / 最快一周到岗</span>
+              <span>在职 · 考虑机会 · 最快一周到岗</span>
             </div>
           </div>
           <div class="boss-avatar" aria-hidden="true">${esc(avatarChar)}</div>
@@ -2456,7 +1755,7 @@ function renderResumes() {
     <aside class="boss-resume-sider">
       <div class="boss-sider-card">
         <h3>
-          <span>🖼️ 图片简历（打招呼专用）</span>
+          <span>图片简历（打招呼专用）</span>
           ${resumeImg.exists ? `<span class="zone-tag zone-GREEN">已就绪</span>` : `<span class="zone-tag zone-YELLOW">待上传</span>`}
         </h3>
         <p class="muted">上传 PDF 简历或图片后，系统自动生成高清长图简历；点击打招呼时可一键发给 HR。</p>
@@ -2472,14 +1771,14 @@ function renderResumes() {
 
         <input type="file" id="resume-asset-file-input" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden>
         <div class="stack-sm">
-          <button type="button" class="btn btn-boss btn-sm" id="btn-upload-resume-asset">📄 上传 PDF / 图片简历</button>
-          ${resumeImg.exists ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-resume-img">📋 复制图片到剪贴板</button>` : ""}
+          <button type="button" class="btn btn-boss btn-sm" id="btn-upload-resume-asset">上传 PDF / 图片简历</button>
+          ${resumeImg.exists ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-resume-img">复制图片到剪贴板</button>` : ""}
           <button type="button" class="btn btn-ghost btn-xs" id="btn-render-from-online">由左侧在线简历生成长图</button>
         </div>
       </div>
 
       <div class="boss-sider-card">
-        <h3>💡 为什么用图片简历？</h3>
+        <h3>为什么用图片简历？</h3>
         <p class="muted" style="line-height:1.65;">
           Boss 直聘默认需对方点同意才能发 PDF 附件；而聊天窗口的「发送图片」在对方主动打招呼或回复后可直接发出高清大图，HR 手机端点开即看、无需下载，回复率更高。
         </p>
@@ -2546,7 +1845,7 @@ function renderResumes() {
         body: JSON.stringify({ filename: file.name, dataBase64 }),
       });
       await refreshState();
-      els.liveLogLatest.textContent = `✅ 已更新高清图片简历（${file.name}）`;
+      els.liveLogLatest.textContent = `已更新高清图片简历（${file.name}）`;
     } catch (err) {
       alert(`上传生成失败：${err.message}`);
     } finally {
@@ -2558,7 +1857,7 @@ function renderResumes() {
   document.getElementById("btn-copy-resume-img")?.addEventListener("click", async () => {
     try {
       await copyResumeImageToClipboard();
-      els.liveLogLatest.textContent = "✅ 已复制高清图片简历到剪贴板";
+      els.liveLogLatest.textContent = "已复制高清图片简历到剪贴板";
     } catch (err) {
       alert(err.message);
     }
@@ -2569,7 +1868,7 @@ function renderResumes() {
     try {
       await api("/api/resume-assets/generate-from-online", { method: "POST", body: JSON.stringify({}) });
       await refreshState();
-      els.liveLogLatest.textContent = "✅ 已生成高清图片简历";
+      els.liveLogLatest.textContent = "已生成高清图片简历";
     } catch (err) {
       alert(err.message);
     } finally {
@@ -2806,9 +2105,9 @@ function renderScrapeTelemetry() {
       <div class="muted">留存率 ${st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0}%</div>
     </div>
     <div class="funnel-card">
-      <strong>9-12K 黄金薪资岗</strong>
+      <strong>命中理想薪资</strong>
       <div style="font-size:15px;font-weight:700;">${esc(st.salary_ideal_count)} 条</div>
-      <div class="muted">在岗位页点「9-12K优先」直达</div>
+      <div class="muted">在设置里填写理想薪资范围后自动高亮</div>
     </div>
   `;
 
@@ -2993,7 +2292,10 @@ function renderSettings() {
   }
 
   if (form.job_profile_preset) form.job_profile_preset.value = settings.job_profile_preset || "general";
-  if (form.company_risk_mode) form.company_risk_mode.value = settings.company_risk_mode || "balanced";
+  if (form.company_risk_mode) {
+    const modeKeys = riskModes.map((m) => m.key);
+    form.company_risk_mode.value = modeKeys.includes(settings.company_risk_mode) ? settings.company_risk_mode : (modeKeys[0] || "balanced");
+  }
   form.watchlist_text.value = state.watchlist.join("、");
   if (form.expected_cities_text) {
     try {
@@ -3005,11 +2307,35 @@ function renderSettings() {
   }
   form.home_address.value = settings.home_address || "";
   form.home_city.value = settings.home_city || "";
+  if (form.commute_mode) form.commute_mode.value = ["transit", "bike", "drive"].includes(settings.commute_mode) ? settings.commute_mode : "transit";
   if (form.custom_include_keywords) form.custom_include_keywords.value = settings.custom_include_keywords || "";
   if (form.custom_exclude_keywords) form.custom_exclude_keywords.value = settings.custom_exclude_keywords || "";
   if (form.custom_smart_tags_text) {
-    const tags = Array.isArray(state.data?.smart_tags) ? state.data.smart_tags : [];
-    form.custom_smart_tags_text.value = tags.map((t) => `${t.label}: ${(t.keywords || []).join(", ")}`).join("\n");
+    form.custom_smart_tags_text.value = getUserCustomTags().map((t) => `${t.label}: ${t.keywords.join(", ")}`).join("\n");
+  }
+  const quickGreetings = getUserQuickGreetings();
+  for (let i = 1; i <= 3; i++) {
+    const el = form[`user_quick_greeting_${i}`];
+    if (el) el.value = quickGreetings[i - 1] || "";
+  }
+  if (form.auto_ai_enrich_on_scrape) form.auto_ai_enrich_on_scrape.value = settings.auto_ai_enrich_on_scrape ?? "true";
+  if (form.reply_sync_enabled) form.reply_sync_enabled.value = settings.reply_sync_enabled ?? "false";
+  if (form.reply_sync_interval_min) form.reply_sync_interval_min.value = settings.reply_sync_interval_min || "15";
+  if (form.reply_sync_mode) form.reply_sync_mode.value = settings.reply_sync_mode === "full" ? "full" : "incremental";
+  if (form.reply_sync_active_hours) form.reply_sync_active_hours.value = settings.reply_sync_active_hours || "09:00-21:30";
+  const syncBadge = document.getElementById("reply-sync-badge");
+  if (syncBadge) {
+    const on = settings.reply_sync_enabled === "true";
+    syncBadge.className = `zone-tag ${on ? "zone-GREEN" : "zone-SKIP"}`;
+    syncBadge.textContent = on ? "已开启" : "已关闭";
+  }
+  const syncStatus = document.getElementById("reply-sync-status");
+  if (syncStatus) {
+    const lastAt = settings.last_reply_sync_at;
+    const summary = settings.last_reply_sync_summary;
+    syncStatus.textContent = lastAt
+      ? `上次自动同步：${fmtTime(lastAt)}${summary ? ` · ${summary}` : ""}`
+      : "上次自动同步：暂无";
   }
   if (form.deliver_auto_send) form.deliver_auto_send.value = settings.deliver_auto_send ?? "true";
   if (form.deliver_send_image) form.deliver_send_image.value = settings.deliver_send_image ?? "true";
@@ -3046,8 +2372,8 @@ function renderSettings() {
   const badge = document.getElementById("llm-config-badge");
   if (badge) {
     const ready = Boolean(state.data?.llmConfigured);
-    badge.className = `zone-tag ${ready ? "zone-GREEN" : "zone-RED"}`;
-    badge.textContent = ready ? "✅ 已保存 Key · 默认 AI 生成回复" : "⚠️ 未保存 Key · 填入后点「测试并保存启用」";
+    badge.className = `zone-tag ${ready ? "zone-GREEN" : "zone-SKIP"}`;
+    badge.textContent = ready ? "已配置" : "未配置";
   }
   if (settings.min_hr_active && els.scrapeHrActive) els.scrapeHrActive.value = settings.min_hr_active;
 }
@@ -3185,12 +2511,12 @@ function deliveryConvBadgesHtml(c) {
   const stageBadge = `<span class="zone-tag ${stageColor}">${esc(stageText)}</span>`;
   let materialBadge = "";
   if (c.isDraft) {
-    materialBadge = `<span class="meta-pill">✉️ 草稿待发</span>`;
+    materialBadge = `<span class="meta-pill">草稿待发</span>`;
   } else if ((c.platform || "boss") === "boss") {
     materialBadge = c.hasImg
-      ? `<span class="zone-tag zone-GREEN">🖼️ 已发送文字+图片</span>`
+      ? `<span class="zone-tag zone-GREEN">已发送文字+图片</span>`
       : c.hasText
-        ? `<span class="meta-pill">📝 已发送文字</span>`
+        ? `<span class="meta-pill">已发送文字</span>`
         : `<span class="meta-pill">HR主动发来</span>`;
   }
 
@@ -3231,7 +2557,7 @@ function renderPlatformHealthStrip() {
       `;
     })
     .join("")
-    + (unnotified.length > 0 ? `<span class="zone-tag zone-YELLOW" style="margin-left:auto;">🔔 ${esc(unnotified.length)} 条未确认新动态</span>` : "");
+    + (unnotified.length > 0 ? `<span class="zone-tag zone-YELLOW" style="margin-left:auto;">${esc(unnotified.length)} 条未确认新动态</span>` : "");
 
   els.platformHealthStrip.querySelectorAll("[data-clear-plat-breaker]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -3349,12 +2675,12 @@ function renderDeliveries() {
       const isBoss = (c.platform || "boss") === "boss";
       const canSendImg = Boolean(isBoss && c.job_id && hasResumeImg && !c.hasImg);
       const quoteLabel = c.isDraft
-        ? "✉️ 邮件草稿主题："
+        ? "邮件草稿主题："
         : c.lastSender === "ME"
-          ? "📤 我方最近发出："
+          ? "我方最近发出："
           : c.hrInitiated
-            ? "📩 HR主动发来："
-            : "📩 对方最新动态：";
+            ? "HR主动发来："
+            : "对方最新动态：";
       return `
         <article class="delivery-card">
           <div class="delivery-card-head">
@@ -3376,11 +2702,11 @@ function renderDeliveries() {
           <div class="delivery-card-actions">
             <span class="muted" style="font-size:12px;">${esc(c.detail || "")}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? "💬 连续沟通/回复模板" : "📖 查看动态/生成回复"}</button>` : ""}
+              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? "连续沟通" : "查看动态/生成回复"}</button>` : ""}
               ${isBoss && c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">查看岗位详情</button>` : ""}
-              ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">🖼️ 发送图片简历</button>` : ""}
+              ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">发送图片简历</button>` : ""}
               ${isBoss && c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">在 Ego 打开</button>` : ""}
-              ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">↗ 原平台打开</a>` : ""}
+              ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" data-open-https="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">原平台打开</a>` : ""}
             </div>
           </div>
         </article>
@@ -3395,6 +2721,13 @@ function renderDeliveries() {
         body: JSON.stringify({ boss_stage: sel.value }),
       });
       await refreshState();
+    });
+  });
+
+  els.deliveriesList.querySelectorAll("[data-open-https]").forEach((link) => {
+    link.addEventListener("click", (e) => {
+      e.preventDefault();
+      openExternalHttpsUrl(link.dataset.openHttps);
     });
   });
 
@@ -3497,7 +2830,7 @@ els.btnSyncAllPlatforms?.addEventListener("click", async () => {
     if (newCnt > 0) summaryParts.push(`发现 ${newCnt} 条新动态/回复`);
     else summaryParts.push("各平台均已是最新状态");
     if (brokenList.length > 0) summaryParts.push(`单平台熔断：${brokenList.join("、")}`);
-    const msg = `🌐 全平台只读同步完成：${summaryParts.join("；")}`;
+    const msg = `全平台只读同步完成：${summaryParts.join("；")}`;
     els.liveLogLatest.textContent = msg;
     alert(msg);
     await refreshState();
@@ -3533,8 +2866,8 @@ els.btnSyncBossChats?.addEventListener("click", async () => {
       const nNew = res.syncedCount || 0;
       const nUpd = res.updatedCount || 0;
       const msg = (nNew > 0 || nUpd > 0)
-        ? `🔄 同步完成：新增 ${nNew} 条、更新 ${nUpd} 条最新回复/状态（${(res.matchedCompanies || []).slice(0, 4).join("、")}）`
-        : "🔄 同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「💬 连续沟通/回复模板」即可自动拉取。";
+        ? `同步完成：新增 ${nNew} 条、更新 ${nUpd} 条最新回复/状态（${(res.matchedCompanies || []).slice(0, 4).join("、")}）`
+        : "同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「连续沟通」即可自动拉取。";
       els.liveLogLatest.textContent = msg;
       alert(msg);
     }
@@ -3561,24 +2894,24 @@ function renderFollowupModalBody() {
   if (els.followupSendBtn) els.followupSendBtn.hidden = !isBoss;
   if (els.followupSendImgWrap) els.followupSendImgWrap.hidden = !isBoss;
   if (els.followupOpenExtLink) {
-    const hasUrl = !isBoss && Boolean(job.job_url && /^https?:\/\//i.test(job.job_url));
+    const hasUrl = !isBoss && Boolean(job.job_url && /^https:\/\//i.test(job.job_url));
     els.followupOpenExtLink.hidden = !hasUrl;
     if (hasUrl) els.followupOpenExtLink.href = job.job_url;
   }
   els.followupImgUnlockPill.textContent = !isBoss
-    ? `🔒 ${platformShortLabel(job.platform)} 只读监控模式（复制后去原平台回复）`
+    ? `${platformShortLabel(job.platform)} 只读监控模式（复制后去原平台回复）`
     : !hasImgAsset
       ? "未配置图片简历"
       : state.followupCanSendImg
-        ? "🖼️ Boss已解锁发图"
+        ? "Boss已解锁发图"
         : msgs.some((m) => m.sender === "HR")
-          ? "🖼️ HR已回，可尝试发图"
-          : "⏳ 对方回复前 Boss 暂锁首图";
+          ? "HR已回，可尝试发图"
+          : "对方回复前 Boss 暂锁首图";
 
   if (msgs.length === 0) {
     els.followupChatThread.innerHTML = isBoss
-      ? `<div class="muted" style="text-align:center;margin:auto;">暂无本地缓存对话，点击右上角「🔄 拉取最新 Boss 对话」或在下方手动贴入 HR 回复。</div>`
-      : `<div class="muted" style="text-align:center;margin:auto;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成 3 套参考话术。</div>`;
+      ? `<div class="muted" style="text-align:center;margin:auto;">暂无本地缓存对话，点击右上角「拉取最新 Boss 对话」或在下方手动贴入 HR 回复。</div>`
+      : `<div class="muted" style="text-align:center;margin:auto;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成参考回复。</div>`;
   } else {
     els.followupChatThread.innerHTML = msgs
       .map((m) => {
@@ -3598,7 +2931,7 @@ function renderFollowupModalBody() {
         const imgHtml = isImg && (primaryImgSrc || needsLocalImg)
           ? `<div class="chat-bubble-img-wrap"><img class="chat-bubble-img" src="${esc(primaryImgSrc)}" referrerpolicy="no-referrer" alt="聊天图片"${fallbackAttr}${localAttr} data-preview-chat-img></div>`
           : isImg
-            ? `<div class="muted" style="font-size:12px;">🖼️ [聊天图片未加载，点击右上角「🔄 拉取最新 Boss 对话」查看原图]</div>`
+            ? `<div class="muted" style="font-size:12px;">[聊天图片未加载，点击右上角「拉取最新 Boss 对话」查看原图]</div>`
             : "";
         const showText = cleanBody && !(isImg && isImgPlaceholder);
         return `
@@ -3636,21 +2969,20 @@ function renderFollowupModalBody() {
 
   const adv = state.followupAdvice;
   if (adv) {
-    const modelTag = adv.used_llm
-      ? `（${adv.llm_model || "DeepSeek AI"} 实时定制）`
-      : "（未启用 AI，暂展示兜底参考）";
-    els.followupIntentTitle.textContent = `🎯 识别对方意图：${adv.intent_label || "待分析"}${modelTag}`;
-    const noticeHtml = !adv.used_llm && adv.llm_notice
-      ? `<div style="margin-top:4px;color:var(--yellow-fg);">${esc(adv.llm_notice)} <button type="button" id="followup-goto-settings-btn" class="btn btn-ghost btn-xs" style="padding:1px 6px;">去填 API Key</button></div>`
-      : "";
-    els.followupStrategyTip.innerHTML = `${esc(adv.strategy_tip || "")}${noticeHtml}`;
-    document.getElementById("followup-goto-settings-btn")?.addEventListener("click", () => {
-      els.followupModal?.close();
-      switchView("settings");
-    });
+    const modelTag = adv.used_llm ? `（${adv.llm_model || "AI"} 实时定制）` : "";
+    els.followupIntentTitle.textContent = `识别对方意图：${adv.intent_label || "待分析"}${modelTag}`;
+    els.followupStrategyTip.innerHTML = esc(adv.strategy_tip || "");
     const curText = els.followupReplyTextarea.value.trim();
-    els.followupTemplatesList.innerHTML = (adv.templates || [])
-      .map((t, idx) => `
+    const templates = Array.isArray(adv.templates) ? adv.templates : [];
+    const quickGreetings = getUserQuickGreetings();
+    const noTemplate = templates.length === 0;
+    // 后端明确要求模型且未给模板时：安静地提示，不报错、不塞假模板。
+    const quietHint = adv.requires_llm && noTemplate
+      ? `<div class="inline-note"><span>未配置 AI 模型，可直接手写回复或点击个人常用语</span><button type="button" class="btn-text" id="followup-goto-settings-btn">前往设置</button></div>`
+      : "";
+    els.followupTemplatesList.innerHTML = quietHint
+      + templates
+        .map((t, idx) => `
         <button type="button" class="reply-tpl-card ${curText === t.text ? "active" : ""}" data-followup-tpl="${idx}">
           <div class="reply-tpl-head">
             <span>${esc(t.label)}</span>
@@ -3659,15 +2991,30 @@ function renderFollowupModalBody() {
           <div class="muted" style="font-size:12px;line-height:1.45;">${esc(t.text)}</div>
         </button>
       `)
-      .join("");
+        .join("")
+      + (noTemplate && quickGreetings.length
+        ? `<div class="quick-greetings">${quickGreetings.map((t, i) => `<button type="button" class="btn btn-secondary btn-xs" data-followup-quick="${i}">${esc(t)}</button>`).join("")}</div>`
+        : "");
+    document.getElementById("followup-goto-settings-btn")?.addEventListener("click", () => {
+      els.followupModal?.close();
+      switchView("settings");
+    });
     els.followupTemplatesList.querySelectorAll("[data-followup-tpl]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const tpl = adv.templates[Number(btn.dataset.followupTpl)];
+        const tpl = templates[Number(btn.dataset.followupTpl)];
         if (!tpl) return;
         els.followupReplyTextarea.value = tpl.text;
         els.followupReplyLen.textContent = String(tpl.text.length);
         els.followupTemplatesList.querySelectorAll("[data-followup-tpl]").forEach((b) => b.classList.remove("active"));
         btn.classList.add("active");
+      });
+    });
+    els.followupTemplatesList.querySelectorAll("[data-followup-quick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const text = quickGreetings[Number(btn.dataset.followupQuick)];
+        if (!text) return;
+        els.followupReplyTextarea.value = text;
+        els.followupReplyLen.textContent = String(text.length);
       });
     });
   }
@@ -3718,8 +3065,8 @@ async function openFollowupModal(jobId, profileId) {
 async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
   if (!state.followupJobId) return;
   els.followupSyncBtn.disabled = true;
-  els.followupStrategyTip.textContent = "正在自动拉取 Boss 实时完整对话并匹配回复模板...";
-  setWorkerBusy(true, "正在从 Boss 拉取真实对话记录并对齐回复模板...");
+  els.followupStrategyTip.textContent = "正在自动拉取 Boss 实时完整对话并生成参考回复...";
+  setWorkerBusy(true, "正在从 Boss 拉取真实对话记录并生成参考回复...");
   try {
     const res = await api(`/api/jobs/${state.followupJobId}/chat/sync`, {
       method: "POST",
@@ -3787,8 +3134,8 @@ els.followupCopyBtn?.addEventListener("click", async () => {
   const txt = els.followupReplyTextarea.value.trim();
   if (!txt) return;
   await navigator.clipboard.writeText(txt);
-  els.followupCopyBtn.textContent = "✅ 已复制";
-  setTimeout(() => { els.followupCopyBtn.textContent = "📋 复制回复"; }, 1400);
+  els.followupCopyBtn.textContent = "已复制";
+  setTimeout(() => { els.followupCopyBtn.textContent = "复制回复"; }, 1400);
 });
 
 els.followupPreviewImgBtn?.addEventListener("click", async () => {
@@ -3857,7 +3204,7 @@ document.querySelectorAll("[data-batch-top]").forEach((btn) => {
     updateBatchBarUi();
     renderJobList();
     els.liveLogLatest.textContent = picked.length > 0
-      ? `☑️ 已按当前排序选中前 ${picked.length} 个待沟通岗位`
+      ? `已按当前排序选中前 ${picked.length} 个待沟通岗位`
       : "当前筛选条件下暂无可批量打招呼的待沟通岗位";
   });
 });
@@ -3887,7 +3234,7 @@ els.btnBatchFavorite?.addEventListener("click", async () => {
     } else {
       await refreshState();
     }
-    els.liveLogLatest.textContent = `⭐ 已批量收藏 ${res.updated ?? ids.length} 个岗位，点击顶部「⭐ 已收藏」即可集中查看`;
+    els.liveLogLatest.textContent = `已批量收藏 ${res.updated ?? ids.length} 个岗位，可在「已收藏」分类中查看`;
   } catch (err) {
     alert(`批量收藏失败：${err.message}`);
   }
@@ -3905,7 +3252,7 @@ els.btnBatchStop?.addEventListener("click", () => {
   state.batchAbortRequested = true;
   if (els.batchProgressText) {
     els.batchProgressText.hidden = false;
-    els.batchProgressText.textContent = "⏹️ 正在停止批量投递，当前条完成后将中止队列...";
+    els.batchProgressText.textContent = "正在停止批量投递，当前条完成后将中止队列...";
   }
 });
 
@@ -3920,12 +3267,19 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
   const targets = [...visibleOrdered, ...extraTargets];
   if (targets.length === 0) return;
 
-  const templateStyle = els.batchTemplateStyle?.value || "auto";
-  const styleLabel = els.batchTemplateStyle?.selectedOptions?.[0]?.textContent || templateStyle;
+  // 未配置模型时不下发 templateStyle，避免后端套用系统模板；改为统一发送手写内容。
+  const llmReady = Boolean(state.data?.llmConfigured);
+  const templateStyle = llmReady ? (els.batchTemplateStyle?.value || "auto") : "";
+  const greetingText = llmReady ? "" : String(els.batchGreetingInput?.value || "").trim();
   const profileId = els.batchProfileSelect?.value || getPrimaryProfileId();
   const sendImageResume = Boolean(els.batchSendImgChk?.checked && state.data?.resume_image?.exists);
 
-  if (!confirm(`确认按「${styleLabel}」批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`)) {
+  if (!llmReady && !greetingText) {
+    alert("未配置 AI 模型，请先填写批量使用的打招呼内容");
+    els.batchGreetingInput?.focus();
+    return;
+  }
+  if (!confirm(`确认批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`)) {
     return;
   }
 
@@ -3950,19 +3304,20 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
       if (latestJob.blacklisted || CONTACTED_STATUSES.has(latestJob.status) || sameAccountContacted) {
         skippedCount++;
         state.batchSelectedIds.delete(latestJob.id);
-        if (els.batchProgressText) els.batchProgressText.textContent = `⏭️ ${stepLabel}：黑名单或此前已沟通，已自动防重跳过`;
+        if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel}：黑名单或此前已沟通，已自动防重跳过`;
         continue;
       }
 
       setWorkerBusy(true, `批量打招呼 ${stepLabel} (${profileId})`);
-      if (els.batchProgressText) els.batchProgressText.textContent = `🚀 正在投递 ${stepLabel}（话术：${styleLabel}，账号：${profileDisplayName(profileId)}）...`;
+      if (els.batchProgressText) els.batchProgressText.textContent = `正在投递 ${stepLabel}（账号：${profileDisplayName(profileId)}）...`;
 
       try {
         const res = await api(`/api/jobs/${latestJob.id}/deliver`, {
           method: "POST",
           body: JSON.stringify({
             profileId,
-            templateStyle,
+            ...(templateStyle ? { templateStyle } : {}),
+            ...(greetingText ? { greetingText } : {}),
             autoSend: true,
             sendImageResume,
           }),
@@ -3970,7 +3325,7 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
         if (res.status === "VERIFICATION_REQUIRED") {
           verifyHalted = true;
           showVerifyBanner(res);
-          if (els.batchProgressText) els.batchProgressText.textContent = `⚠️ ${stepLabel} 触发验证，已停止队列保护账号`;
+          if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel} 触发验证，已停止队列保护账号`;
           break;
         }
         okCount++;
@@ -3983,14 +3338,14 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
           state.batchSelectedIds.delete(latestJob.id);
         } else {
           failedCount++;
-          if (els.batchProgressText) els.batchProgressText.textContent = `❌ ${stepLabel} 失败：${err.message}`;
+          if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel} 失败：${err.message}`;
           if (/防封熔断|安全上限/.test(err.message)) break;
         }
       }
 
       if (i < targets.length - 1 && !state.batchAbortRequested && !verifyHalted) {
         const waitMs = 4500 + Math.floor(Math.random() * 3000);
-        if (els.batchProgressText) els.batchProgressText.textContent = `⏳ 已完成 ${okCount} 条，防风控冷却 ${(waitMs / 1000).toFixed(1)}s 后继续下一条...`;
+        if (els.batchProgressText) els.batchProgressText.textContent = `已完成 ${okCount} 条，防风控冷却 ${(waitMs / 1000).toFixed(1)}s 后继续下一条...`;
         await sleep(waitMs);
       }
     }
@@ -4000,34 +3355,14 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
     setWorkerBusy(false);
     await refreshState();
     const summary = verifyHalted
-      ? `⚠️ 批量队列因安全验证已暂停：成功 ${okCount} 条、防重跳过 ${skippedCount} 条`
+      ? `批量队列因安全验证已暂停：成功 ${okCount} 条、防重跳过 ${skippedCount} 条`
       : state.batchAbortRequested
-        ? `⏹️ 已手动停止批量投递：成功 ${okCount} 条、跳过 ${skippedCount} 条、失败 ${failedCount} 条`
-        : `✅ 批量投递完成：成功 ${okCount} 条、防重/黑名单跳过 ${skippedCount} 条、失败 ${failedCount} 条${failedCount > 0 ? "\n\n可切到「投递记录」Tab 查看每条原因，并点「🔄 重选失败岗」一键重投。" : ""}`;
+        ? `已手动停止批量投递：成功 ${okCount} 条、跳过 ${skippedCount} 条、失败 ${failedCount} 条`
+        : `批量投递完成：成功 ${okCount} 条、防重/黑名单跳过 ${skippedCount} 条、失败 ${failedCount} 条${failedCount > 0 ? "\n\n可在「沟通跟进」查看每条原因。" : ""}`;
     if (els.batchProgressText) els.batchProgressText.textContent = summary;
     els.liveLogLatest.textContent = summary;
     alert(summary);
   }
-});
-
-document.getElementById("btn-retry-failed")?.addEventListener("click", () => {
-  const ids = getRetryableFailedJobIds();
-  if (ids.length === 0) {
-    alert("当前没有可重试的失败岗位。");
-    return;
-  }
-  state.batchMode = true;
-  state.batchSelectedIds = new Set(ids);
-  document.querySelectorAll(".seg-btn[data-filter]").forEach((b) => {
-    b.classList.toggle("active", b.dataset.filter === "ALL");
-  });
-  state.activeFilter = "ALL";
-  const retryBtn = document.getElementById("btn-retry-failed");
-  if (retryBtn) retryBtn.hidden = true;
-  updateBatchBarUi();
-  renderJobList();
-  renderInspector(true);
-  els.liveLogLatest.textContent = `🔄 已选中 ${ids.length} 个此前失败岗位，确认话术与账号后点右侧「批量一键打招呼」即可重试`;
 });
 
 // Watchlist drawer handlers
@@ -4290,6 +3625,12 @@ els.settingsForm.addEventListener("submit", async (e) => {
   });
   rawObj.custom_smart_tags = JSON.stringify(parsedTags);
 
+  const quickList = [1, 2, 3]
+    .map((i) => String(rawObj[`user_quick_greeting_${i}`] || "").trim())
+    .filter(Boolean);
+  for (let i = 1; i <= 3; i++) delete rawObj[`user_quick_greeting_${i}`];
+  rawObj.user_quick_greetings = JSON.stringify(quickList);
+
   rawObj.filter_exclude_non_qa = rawObj.job_profile_preset === "qa_ai" && rawObj.filter_exclude_off_domain !== "false" ? "true" : "false";
   if (Number(rawObj.delay_min_ms) < 3000) rawObj.delay_min_ms = "3000";
   await api("/api/settings", { method: "POST", body: JSON.stringify(rawObj) });
@@ -4297,7 +3638,7 @@ els.settingsForm.addEventListener("submit", async (e) => {
     if (els.settingsForm?.[name]) els.settingsForm[name].dataset.dirty = "0";
   });
   await refreshState();
-  els.liveLogLatest.textContent = "✅ 设置已保存生效";
+  els.liveLogLatest.textContent = "设置已保存生效";
 });
 
 ["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt"].forEach((name) => {
@@ -4320,7 +3661,7 @@ async function saveAiConfigOnly() {
     if (form[name]) form[name].dataset.dirty = "0";
   });
   await refreshState();
-  els.liveLogLatest.textContent = "✅ AI 模型配置与提示词已保存启用";
+  els.liveLogLatest.textContent = "AI 模型配置与提示词已保存启用";
 }
 
 document.getElementById("btn-save-ai")?.addEventListener("click", async () => {
@@ -4329,11 +3670,41 @@ document.getElementById("btn-save-ai")?.addEventListener("click", async () => {
   btn.disabled = true;
   try {
     await saveAiConfigOnly();
-    alert("✅ AI 模型与提示词已保存！现在打开「连续沟通/回复模板」将默认使用大模型生成回复。");
+    alert("AI 模型与提示词已保存，现在打开「连续沟通」将默认使用大模型生成回复。");
   } catch (err) {
     alert(err.message);
   } finally {
     btn.disabled = false;
+  }
+});
+
+document.getElementById("btn-fetch-models")?.addEventListener("click", async () => {
+  const form = els.settingsForm;
+  const btn = document.getElementById("btn-fetch-models");
+  const list = document.getElementById("llm-models-datalist");
+  const hint = document.getElementById("llm-models-hint");
+  if (!form || !btn || !list) return;
+  btn.disabled = true;
+  btn.textContent = "拉取中...";
+  try {
+    const res = await api("/api/settings/fetch-models", {
+      method: "POST",
+      body: JSON.stringify({
+        llm_base_url: String(form.llm_base_url?.value || "").trim(),
+        llm_api_key: String(form.llm_api_key?.value || "").trim(),
+      }),
+    });
+    const models = (Array.isArray(res?.models) ? res.models : [])
+      .map((m) => String(typeof m === "string" ? m : m?.id || "").trim())
+      .filter(Boolean);
+    list.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+    if (hint) hint.textContent = models.length ? `已拉取 ${models.length} 个模型，可下拉选择或自由手填` : "未拉取到模型，可自由手填";
+    els.liveLogLatest.textContent = models.length ? `已拉取 ${models.length} 个模型` : "未拉取到模型";
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "拉取模型";
   }
 });
 
@@ -4361,12 +3732,12 @@ document.getElementById("btn-test-llm")?.addEventListener("click", async () => {
       }),
     });
     await saveAiConfigOnly();
-    alert(`✅ ${res.message || "模型连接成功！"} 已自动保存并设为默认回复引擎。`);
+    alert(`${res.message || "模型连接成功"} 已自动保存并设为默认回复引擎。`);
   } catch (err) {
     alert(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "🔌 测试并保存启用";
+    btn.textContent = "测试并保存启用";
   }
 });
 
@@ -4380,7 +3751,7 @@ async function cancelActiveTask() {
     setWorkerBusy(false);
     await refreshState();
     const label = res.aborted?.abortedLabel;
-    els.liveLogLatest.textContent = label ? `⏹️ 已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "⏹️ 已释放任务锁";
+    els.liveLogLatest.textContent = label ? `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "⏹️ 已释放任务锁";
   } catch (err) {
     alert(err.message);
   } finally {
@@ -4452,7 +3823,7 @@ document.addEventListener("click", async (e) => {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    els.liveLogLatest.textContent = "✅ 已导出本地备份 JSON";
+    els.liveLogLatest.textContent = "已导出本地备份 JSON";
   } catch (err) {
     alert(`导出失败：${err.message}`);
   }
@@ -4533,7 +3904,7 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
       <div class="ego-os-panel-body">
         <ul class="ego-steps-list ego-steps-bullets">
           <li><strong>官方支持说明</strong>：Ego Lite 目前官方安装包主推 Windows / macOS，Linux 暂未提供标准安装器（可前往 <strong>lite.ego.app</strong> 关注后续构建）。</li>
-          <li><strong>无 Ego 也能直接用</strong>：点下方「下一步」即可零门槛使用<strong>离线导入 JD、9 赛道 5 维匹配、3 档企业风控、简历编辑、AI 助聊、本地 Chrome 打开 JD 与 <code>--cli</code> 无头模式</strong>。</li>
+          <li><strong>无 Ego 也能直接用</strong>：点下方「下一步」即可零门槛使用<strong>离线导入 JD、赛道匹配、企业背调、简历编辑、AI 助聊、本地 Chrome 打开 JD 与 <code>--cli</code> 无头模式</strong>。</li>
           <li><strong>自定义二进制</strong>：若本机已有自建或容器版 <code>ego-browser</code>，展开下方填入路径或设置环境变量 <code>EGO_BROWSER_BIN</code> 即可接通。</li>
         </ul>
       </div>
@@ -4543,8 +3914,8 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
     <div class="ego-setup-box">
       <div class="ego-setup-actions">
         <button type="button" class="btn btn-primary btn-xs" data-open-https="${esc(officialUrl)}">↗ 打开 Ego Lite 官网 (lite.ego.app)</button>
-        <button type="button" class="btn btn-secondary btn-xs" data-ego-recheck="1">🔄 我装好了，重新检测</button>
-        <span class="ego-offline-pill">✓ 不安装也可离线体验筛选与 AI 助聊</span>
+        <button type="button" class="btn btn-secondary btn-xs" data-ego-recheck="1">我装好了，重新检测</button>
+        <span class="ego-offline-pill">不安装也可离线体验筛选与 AI 助聊</span>
       </div>
       ${installedTip}
       <div class="ego-os-tablist" role="tablist" aria-label="按操作系统查看 Ego Lite 配置指引">
@@ -4738,7 +4109,6 @@ async function openPreflightModal(probeProfiles = true) {
   await runPreflightCheck({ probeProfiles, targetEl: els.preflightCards });
 }
 
-els.btnOpenPreflight?.addEventListener("click", () => openPreflightModal(true));
 els.workerPill?.addEventListener("click", () => openPreflightModal(true));
 els.workerPill?.addEventListener("keydown", (e) => {
   if (e.key === "Enter" || e.key === " ") {
@@ -4836,8 +4206,9 @@ function populateOnboardingControls() {
   }
   const riskSel = document.getElementById("ob-risk-mode");
   if (riskSel && riskModes.length) {
-    riskSel.innerHTML = riskModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)} — ${esc(m.desc)}</option>`).join("");
-    riskSel.value = settings.company_risk_mode || "balanced";
+    riskSel.innerHTML = riskModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)}${m.desc ? ` — ${esc(m.desc)}` : ""}</option>`).join("");
+    const modeKeys = riskModes.map((m) => m.key);
+    riskSel.value = modeKeys.includes(settings.company_risk_mode) ? settings.company_risk_mode : modeKeys[0];
   }
   const minSal = document.getElementById("ob-min-salary");
   if (minSal) minSal.value = settings.filter_min_salary_k ?? "0";
@@ -4940,7 +4311,7 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
     if (res.state) state.data = res.state;
     els.onboardingModal?.close();
     await refreshState();
-    els.liveLogLatest.textContent = "✅ 个性化求职画像已就绪！点击左上角「一键每日巡检」即可开始抓取岗位。";
+    els.liveLogLatest.textContent = "求职画像已就绪，点击左上角「巡检新岗」即可开始抓取岗位。";
   } catch (err) {
     alert(`保存引导配置失败：${err.message}`);
   } finally {
