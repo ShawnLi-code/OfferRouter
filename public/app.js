@@ -930,6 +930,45 @@ function deliveryBadgeHtml(job) {
   return STATUS_LABELS[job.status] || job.status || "";
 }
 
+function deliveryStatusClass(job) {
+  const imgDel = job.tailored_resume?.image_delivery;
+  const st = String(job.status || "").toUpperCase();
+  if (st === "INTERVIEW") return "status-interview";
+  if (st === "REPLIED") return "status-replied";
+  if (imgDel === "SENT" || st === "DELIVERED" || st === "PREPARED") return "status-sent";
+  if (st === "NEW") return "status-new";
+  if (st === "DRAFT") return "status-draft";
+  if (st === "REJECTED" || st === "SKIP") return "status-closed";
+  return "status-neutral";
+}
+
+const ROW_OUTSOURCE_VENDORS = [
+  "软通", "中软", "博彦", "文思海辉", "法本", "德科", "科锐", "诚迈",
+  "华钦", "佰钧成", "润和", "宇信", "长亮", "神州信息", "东软", "柯莱特",
+  "中电金信", "高伟达", "新致软件", "信雅达", "赢时胜", "亿达", "微创软件",
+];
+
+function rowRiskBadgeHtml(job) {
+  if (!job || job.filter_status === "FILTERED") return "";
+  const company = String(job.company_name || "");
+  const title = String(job.job_title || "");
+  const jd = String(job.jd_text || job.jd_snippet || "");
+  const negStrip = /(?:绝非|并非|不是|不做|不涉及|没有|无需|不用|非|不|无|免|零)\s*(?:外包|驻场|人力外派|劳务派遣|外派|驻点|外协|OD)/gi;
+  const cleanedTitle = title.replace(negStrip, "");
+  const cleanedText = `${cleanedTitle} ${jd.replace(negStrip, "")}`;
+  const isOutsourceVendor = ROW_OUTSOURCE_VENDORS.some((v) => company.includes(v));
+  const isOutsourceText = /(?:外包|驻场|人力外派|劳务派遣|外派至|驻点|外协)/.test(cleanedText)
+    || /(?:^|[^a-z0-9])od(?:[^a-z0-9]|$)/i.test(cleanedTitle)
+    || /华为\s*od/i.test(cleanedText);
+  if (isOutsourceVendor || isOutsourceText) {
+    return `<span class="job-row-risk is-outsource" title="识别到外包/驻场特征，建议重点核查用工形式与企业背调">外包预警</span>`;
+  }
+  if (String(job.zone || "").toUpperCase() === "RED") {
+    return `<span class="job-row-risk is-red" title="企业风险等级偏高，建议先查看右侧企业背调">高风险提示</span>`;
+  }
+  return "";
+}
+
 function escapeRegExp(str) {
   return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -1147,6 +1186,8 @@ function buildJobRowHtml(j, hasHome) {
   const city = String(j.city || "").replace(/市$/, "").trim();
   const commute = hasHome ? commuteText(j) : "";
   const delivery = deliveryBadgeHtml(j);
+  const deliveryCls = deliveryStatusClass(j);
+  const riskBadge = rowRiskBadgeHtml(j);
   const titleHtml = highlightMatchHtml(j.job_title, state.searchText);
   const companyMetaParts = [
     highlightMatchHtml(j.company_name, state.searchText),
@@ -1167,8 +1208,9 @@ function buildJobRowHtml(j, hasHome) {
         ${isFiltered
           ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
           : `<span class="zone-tag advice-${esc(adv)}">${isAi ? "AI " : ""}${esc(scoreVal)} 分</span>`}
+        ${delivery ? `<span class="job-row-delivery ${deliveryCls}">${esc(delivery)}</span>` : ""}
+        ${riskBadge}
         ${commute ? `<span class="job-row-commute">${esc(commute)}</span>` : ""}
-        ${delivery ? `<span class="job-row-delivery">${esc(delivery)}</span>` : ""}
         <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
       </div>
     </div>

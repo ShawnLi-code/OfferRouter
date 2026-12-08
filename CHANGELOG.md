@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.6] - 2026-12-08
+
+### Changed
+- **岗位列表状态标签语义化高亮**：将列表行的「待沟通 / 已打招呼 / 已发文字+图片 / HR已回复 / 已约面试 / 草稿待发 / 不合适·结束」从普通灰字升级为带 `5px` 状态圆点的轻量语义色胶囊，明暗主题下均可一眼扫清跟进进度。
+- **列表行外包与高风险微标提示**：对识别到外包厂商（如法本、亿达、中软、软通、德科等）或岗位/JD 明确含外包、驻场、OD 特征的岗位，以及高风险企业岗位，直接在列表行展示紧凑的「外包预警」/「高风险提示」微标（自动排除「非外包」等否定表述）。
+
+### Fixed
+- **修复发版工作流 CHANGELOG 提取正则缺陷**：将 `.github/workflows/release.yml` 中 `publish-manifest` 的正则匹配改为确定性逐行切片提取，解决 `/m` 模式下 `$` 误匹配行尾导致 Release 与 `latest.json` 退回通用模板的问题。
+
 ## [1.1.5] - 2026-12-08
 
 ### Changed
