@@ -457,8 +457,8 @@ where
         tokio::select! {
             maybe = rx.recv() => {
                 match maybe {
-                    Some((line, is_err)) => {
-                        if is_err || !line.starts_with("RESULT_JSON:") {
+                    Some((line, _is_err)) => {
+                        if !line.trim_start().starts_with("RESULT_JSON:") {
                             on_line(&line);
                         }
                         combined_lines.push(line);

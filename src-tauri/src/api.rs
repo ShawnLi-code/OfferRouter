@@ -252,6 +252,41 @@ fn is_likely_outsource_job(job: &Value) -> bool {
     od_re.is_match(&cleaned)
 }
 
+fn hydrate_job_detail(state: &AppState, mut job: Value) -> Value {
+    let cname = job
+        .get("company_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let db_intel = state
+        .db
+        .get_company_intel(&cname)
+        .unwrap_or_else(|| json!({}));
+    let stored_intel = job
+        .get("intel_json")
+        .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut merged_intel = db_intel;
+    if let (Some(target), Some(source)) = (merged_intel.as_object_mut(), stored_intel.as_object()) {
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    if merged_intel
+        .pointer("/company_report")
+        .and_then(|v| v.as_object())
+        .map(|o| o.is_empty())
+        .unwrap_or(true)
+    {
+        merged_intel["company_report"] = build_raw_company_report(&job, Some(&merged_intel));
+    }
+    job["intel"] = merged_intel;
+    job["company_history"] = json!(state.db.get_company_delivery_history(&cname));
+    job["blacklisted"] = state.db.check_blacklisted(&cname).unwrap_or(Value::Null);
+    job
+}
+
 fn normalize_ai_scope(raw: Option<&str>) -> &'static str {
     match raw.unwrap_or("all").trim().to_ascii_lowercase().as_str() {
         "intel" | "company" | "company_intel" => "intel",
@@ -449,6 +484,7 @@ async fn enrich_stored_job(
             .unwrap_or("")
             .to_string();
         let elapsed_ms = total_started.elapsed().as_millis() as i64;
+        // Re-read freshest match/greeting state isn't needed here because intel only patches intel_json & intel_summary
         let (report, _sources_count) = finalize_company_report_into_intel(
             state,
             job,
@@ -469,10 +505,10 @@ async fn enrich_stored_job(
         return state
             .db
             .update_job_fields(job_id, &patch)
-            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+            .map(|updated| hydrate_job_detail(state, updated.unwrap_or_else(|| job.clone())));
     }
 
-    // SCOPE 2: 仅 AI 定制打招呼语（绝不修改评分、追问与企业背调）
+    // SCOPE 2: 仅 AI 定制打招呼语（绝不修改评分、追问与企业背调；重读最新 match 防并发写覆盖）
     if eff_scope == "greeting" {
         let llm_res = generate_greeting_with_llm(job, &resume, Some(&intel), &settings).await;
         if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
@@ -494,45 +530,39 @@ async fn enrich_stored_job(
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let elapsed_ms = total_started.elapsed().as_millis() as i64;
-        match_obj.insert(
+        let fresh_job = state.db.get_job_by_id(job_id).unwrap_or_else(|| job.clone());
+        let mut fresh_match = fresh_job
+            .get("match")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        fresh_match.insert(
             "ai_greeting_fact_guard".to_string(),
             llm_res
                 .get("greeting_fact_guard")
                 .cloned()
                 .unwrap_or_else(|| json!({})),
         );
-        match_obj.insert(
+        fresh_match.insert(
             "ai_greeting_generated".to_string(),
             json!(!greeting_out.trim().is_empty()),
         );
-        match_obj.insert("ai_greeting_model".to_string(), json!(used_model));
-        match_obj.insert("ai_greeting_updated_at".to_string(), json!(now_iso()));
-        match_obj.insert("ai_greeting_elapsed_ms".to_string(), json!(elapsed_ms));
+        fresh_match.insert("ai_greeting_model".to_string(), json!(used_model));
+        fresh_match.insert("ai_greeting_updated_at".to_string(), json!(now_iso()));
+        fresh_match.insert("ai_greeting_elapsed_ms".to_string(), json!(elapsed_ms));
 
         let mut patch = Map::new();
         if !greeting_out.trim().is_empty() {
             patch.insert("custom_greeting".into(), json!(greeting_out));
         }
-        patch.insert("match".into(), Value::Object(match_obj));
+        patch.insert("match".into(), Value::Object(fresh_match));
         return state
             .db
             .update_job_fields(job_id, &patch)
-            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+            .map(|updated| hydrate_job_detail(state, updated.unwrap_or_else(|| job.clone())));
     }
 
-    // Preserve pre-AI rule score so UI can always show "初筛 X 分 vs AI Y 分" side by side
-    if !match_obj.contains_key("rule_score") {
-        let was_ai = match_obj.get("ai_enriched").and_then(|v| v.as_bool()).unwrap_or(false);
-        let baseline = if !was_ai {
-            job.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
-        } else {
-            let re_rule = match_resume_to_job(job, &resume, &settings);
-            re_rule.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
-        };
-        match_obj.insert("rule_score".to_string(), json!(baseline));
-    }
-
-    // SCOPE 3: 仅 AI 岗位深度评估 + 3 条追问（绝不覆写招呼语或企业背调）
+    // SCOPE 3: 仅 AI 岗位深度评估 + 3 条追问（绝不覆写招呼语或企业背调；重读最新 match 防并发写覆盖）
     if eff_scope == "analysis" {
         let llm_started = std::time::Instant::now();
         let llm_res = analyze_job_with_llm(job, &resume, Some(&intel), &settings).await;
@@ -558,36 +588,64 @@ async fn enrich_stored_job(
             .unwrap_or(0);
         let matched_pts = llm_res.get("matched_points").cloned().unwrap_or(json!([]));
         let gap_pts = llm_res.get("gap_points").cloned().unwrap_or(json!([]));
-        match_obj.insert("ai_enriched".to_string(), json!(true));
-        if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
-            match_obj.insert("ai_score".to_string(), json!(sc));
+        let fresh_job = state.db.get_job_by_id(job_id).unwrap_or_else(|| job.clone());
+        let mut fresh_match = fresh_job
+            .get("match")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        if !fresh_match.contains_key("rule_score") {
+            let was_ai = fresh_match.get("ai_enriched").and_then(|v| v.as_bool()).unwrap_or(false);
+            let baseline = if !was_ai {
+                fresh_job.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+            } else {
+                let re_rule = match_resume_to_job(&fresh_job, &resume, &settings);
+                re_rule.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+            };
+            fresh_match.insert("rule_score".to_string(), json!(baseline));
         }
-        match_obj.insert("ai_match_reason".to_string(), llm_res.get("match_reason").cloned().unwrap_or(json!("")));
-        match_obj.insert("ai_verdict".to_string(), llm_res.get("match_verdict").cloned().unwrap_or(json!("")));
-        match_obj.insert("ai_probe_questions".to_string(), llm_res.get("probe_questions").cloned().unwrap_or(json!([])));
-        match_obj.insert("matched_points".to_string(), matched_pts.clone());
-        match_obj.insert("ai_hits".to_string(), matched_pts);
-        match_obj.insert("gap_points".to_string(), gap_pts.clone());
-        match_obj.insert("ai_concerns".to_string(), gap_pts);
-        match_obj.insert("ai_rubric".to_string(), llm_res.get("rubric").cloned().unwrap_or(json!({})));
-        match_obj.insert("used_llm".to_string(), json!(true));
-        match_obj.insert("llm_refined".to_string(), json!(true));
-        match_obj.insert("ai_model".to_string(), json!(used_model));
-        match_obj.insert("ai_updated_at".to_string(), json!(now_iso()));
-        match_obj.insert("ai_elapsed_ms".to_string(), json!(total_started.elapsed().as_millis() as i64));
-        match_obj.insert("ai_llm_elapsed_ms".to_string(), json!(llm_elapsed_ms));
-        match_obj.insert("ai_probe_count".to_string(), json!(probe_count));
+        fresh_match.insert("ai_enriched".to_string(), json!(true));
+        if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
+            fresh_match.insert("ai_score".to_string(), json!(sc));
+        }
+        fresh_match.insert("ai_match_reason".to_string(), llm_res.get("match_reason").cloned().unwrap_or(json!("")));
+        fresh_match.insert("ai_verdict".to_string(), llm_res.get("match_verdict").cloned().unwrap_or(json!("")));
+        fresh_match.insert("ai_probe_questions".to_string(), llm_res.get("probe_questions").cloned().unwrap_or(json!([])));
+        fresh_match.insert("matched_points".to_string(), matched_pts.clone());
+        fresh_match.insert("ai_hits".to_string(), matched_pts);
+        fresh_match.insert("gap_points".to_string(), gap_pts.clone());
+        fresh_match.insert("ai_concerns".to_string(), gap_pts);
+        fresh_match.insert("ai_rubric".to_string(), llm_res.get("rubric").cloned().unwrap_or(json!({})));
+        fresh_match.insert("used_llm".to_string(), json!(true));
+        fresh_match.insert("llm_refined".to_string(), json!(true));
+        fresh_match.insert("ai_model".to_string(), json!(used_model));
+        fresh_match.insert("ai_updated_at".to_string(), json!(now_iso()));
+        fresh_match.insert("ai_elapsed_ms".to_string(), json!(total_started.elapsed().as_millis() as i64));
+        fresh_match.insert("ai_llm_elapsed_ms".to_string(), json!(llm_elapsed_ms));
+        fresh_match.insert("ai_probe_count".to_string(), json!(probe_count));
 
         let mut patch = Map::new();
         patch.insert(
             "match_score".into(),
-            llm_res.get("match_score").cloned().unwrap_or(json!(job.get("match_score").cloned().unwrap_or(json!(0)))),
+            llm_res.get("match_score").cloned().unwrap_or(json!(fresh_job.get("match_score").cloned().unwrap_or(json!(0)))),
         );
-        patch.insert("match".into(), Value::Object(match_obj));
+        patch.insert("match".into(), Value::Object(fresh_match));
         return state
             .db
             .update_job_fields(job_id, &patch)
-            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+            .map(|updated| hydrate_job_detail(state, updated.unwrap_or_else(|| job.clone())));
+    }
+
+    // Preserve pre-AI rule score for "all" scope
+    if !match_obj.contains_key("rule_score") {
+        let was_ai = match_obj.get("ai_enriched").and_then(|v| v.as_bool()).unwrap_or(false);
+        let baseline = if !was_ai {
+            job.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+        } else {
+            let re_rule = match_resume_to_job(job, &resume, &settings);
+            re_rule.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+        };
+        match_obj.insert("rule_score".to_string(), json!(baseline));
     }
 
     // SCOPE 4 ("all"): 兼容全量一次分析（用于新岗自动分析开关与旧调用）
@@ -699,7 +757,7 @@ async fn enrich_stored_job(
     state
         .db
         .update_job_fields(job_id, &patch)
-        .map(|updated| updated.unwrap_or_else(|| job.clone()))
+        .map(|updated| hydrate_job_detail(state, updated.unwrap_or_else(|| job.clone())))
 }
 
 async fn score_and_store_job(
@@ -2684,39 +2742,10 @@ pub async fn dispatch(
     if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)$").unwrap().captures(&pathname) {
         let id: i64 = caps[1].parse().unwrap_or(0);
         if m == "GET" {
-            let Some(mut job) = state.db.get_job_by_id(id) else {
+            let Some(job) = state.db.get_job_by_id(id) else {
                 return ApiResponse::err(404, "岗位不存在");
             };
-            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let db_intel = state
-                .db
-                .get_company_intel(&cname)
-                .unwrap_or_else(|| json!({}));
-            let stored_intel = job
-                .get("intel_json")
-                .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            let mut merged_intel = db_intel;
-            if let (Some(target), Some(source)) =
-                (merged_intel.as_object_mut(), stored_intel.as_object())
-            {
-                for (key, value) in source {
-                    target.insert(key.clone(), value.clone());
-                }
-            }
-            if merged_intel
-                .pointer("/company_report")
-                .and_then(|v| v.as_object())
-                .map(|o| o.is_empty())
-                .unwrap_or(true)
-            {
-                merged_intel["company_report"] = build_raw_company_report(&job, Some(&merged_intel));
-            }
-            job["intel"] = merged_intel;
-            job["company_history"] = json!(state.db.get_company_delivery_history(&cname));
-            job["blacklisted"] = state.db.check_blacklisted(&cname).unwrap_or(Value::Null);
-            return ApiResponse::ok(job);
+            return ApiResponse::ok(hydrate_job_detail(&state, job));
         }
         if m == "PATCH" {
             let Some(job) = state.db.get_job_by_id(id) else {
@@ -2836,7 +2865,8 @@ pub async fn dispatch(
                 patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
                 let _ = state.db.update_job_fields(id, &patch);
             }
-            return ApiResponse::ok(json!({ "ok": true, "provider": "amap", "job": state.db.get_job_by_id(id), "state": build_state_payload(&state) }));
+            let hydrated = state.db.get_job_by_id(id).map(|j| hydrate_job_detail(&state, j));
+            return ApiResponse::ok(json!({ "ok": true, "provider": "amap", "job": hydrated, "state": build_state_payload(&state) }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/override-filter$").unwrap().captures(&pathname) {
@@ -2892,7 +2922,7 @@ pub async fn dispatch(
                 patch.insert("intel_summary".into(), json!(sum));
             }
             let updated = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(job);
-            return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+            return ApiResponse::ok(json!({ "ok": true, "job": hydrate_job_detail(&state, updated), "state": build_state_payload(&state) }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/ai-enrich$").unwrap().captures(&pathname) {
@@ -2938,7 +2968,7 @@ pub async fn dispatch(
             };
             let use_llm = body.get("useLlm").and_then(|v| v.as_bool()).unwrap_or(true);
             let updated = score_and_store_job(&state, &job, false, use_llm).await.unwrap_or(job);
-            return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
+            return ApiResponse::ok(json!({ "ok": true, "job": hydrate_job_detail(&state, updated), "state": build_state_payload(&state) }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/open-chrome$").unwrap().captures(&pathname) {

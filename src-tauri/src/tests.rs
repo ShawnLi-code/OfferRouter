@@ -2039,6 +2039,9 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
         assert_eq!(r_intel.body["job"]["match"]["ai_enriched"].as_bool().unwrap_or(false), false);
         assert_eq!(r_intel.body["job"]["intel_json"]["company_report"]["generated_by"], "llm");
         assert_eq!(r_intel.body["job"]["intel_json"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
+        // Verify hydrated `intel` field is returned directly so frontend card updates immediately!
+        assert_eq!(r_intel.body["job"]["intel"]["company_report"]["generated_by"], "llm");
+        assert_eq!(r_intel.body["job"]["intel"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
 
         // Scope 2: analysis ONLY -> updates match_score (80), rule_score (96), probes (3); must NOT overwrite greeting or intel!
         let r_ana = dispatch(

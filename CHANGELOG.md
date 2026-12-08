@@ -4,6 +4,13 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.9] - 2026-12-08
+
+### Fixed
+- **修复企业背调 AI 提炼完成后卡片未即时刷新**：后端提取统一 `hydrate_job_detail`（为 `/ai-enrich`、`/intel`、`/commute`、`/evaluate` 返回完整 `intel` / `company_history` / `blacklisted`），前端同步兼容 `intel_json` 兜底，AI 背调提炼完成后卡片零延迟即时呈现最新避雷、主营与来源。
+- **支持 3 项 AI 任务真正异步并发执行与卡内隔离展示**：按 `(jobId, scope)` 独立管理运行态与回执——「企业背调」「AI 深度分析」「AI 换一版」的进度条与回执各自收束在对应卡片内，不再跨页签串显，也不再互相置灰阻塞；后端落库前重读最新 `match` JSON 合并，彻底消除并发写覆盖；纯 LLM 调用不再锁死顶栏 Ego 状态。
+- **收紧右栏顶部间距与拦截顶栏 `RESULT_JSON:` 原始日志泄漏**：移除页签下方空占位并收紧 `.job-inspector-pane` 间距；`ego.rs` 全面过滤 stdout/stderr 的 `RESULT_JSON:` 输出，并固定顶栏「筛选 ▾」按钮防挤压换行。
+
 ## [1.1.8] - 2026-12-08
 
 ### Added
