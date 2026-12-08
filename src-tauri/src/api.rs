@@ -213,12 +213,48 @@ fn intel_payload_with_raw_report(job: &Value, intel: Option<&Value>) -> Value {
     payload
 }
 
+fn normalize_auto_ai_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "all" => "true",
+        "selective" => "selective",
+        _ => "false",
+    }
+}
+
+fn is_likely_outsource_job(job: &Value) -> bool {
+    use std::sync::OnceLock;
+    const VENDORS: &[&str] = &[
+        "软通", "中软", "博彦", "文思海辉", "法本", "德科", "科锐", "诚迈",
+        "华钦", "佰钧成", "润和", "宇信", "长亮", "神州信息", "东软", "柯莱特",
+        "中电金信", "高伟达", "新致软件", "信雅达", "赢时胜", "亿达", "微创软件",
+    ];
+    let company = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
+    if VENDORS.iter().any(|v| company.contains(v)) {
+        return true;
+    }
+    let title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or("");
+    static NEG_RE: OnceLock<Regex> = OnceLock::new();
+    static KW_RE: OnceLock<Regex> = OnceLock::new();
+    static OD_RE: OnceLock<Regex> = OnceLock::new();
+    let neg_re = NEG_RE.get_or_init(|| {
+        Regex::new(r"(?:绝非|并非|不是|不做|不涉及|没有|无需|不用|非|不|无|免|零)\s*(?:外包|驻场|人力外派|劳务派遣|外派|驻点|外协|OD)").unwrap()
+    });
+    let cleaned = neg_re.replace_all(title, "");
+    let kw_re = KW_RE.get_or_init(|| Regex::new(r"(?:外包|驻场|人力外派|劳务派遣|外派至|驻点|外协)").unwrap());
+    if kw_re.is_match(&cleaned) {
+        return true;
+    }
+    let od_re = OD_RE.get_or_init(|| Regex::new(r"(?i)(?:^|[^a-z0-9])od(?:[^a-z0-9]|$)").unwrap());
+    od_re.is_match(&cleaned)
+}
+
 async fn enrich_stored_job(
     state: &AppState,
     job: &Value,
     run_web_search: bool,
     force_intel_refresh: bool,
 ) -> Result<Value, String> {
+    let total_started = std::time::Instant::now();
     let settings = state.db.get_settings();
     if !is_llm_configured(&settings) {
         return Err("请先在设置中配置 AI 模型".to_string());
@@ -299,7 +335,9 @@ async fn enrich_stored_job(
         }
     }
 
+    let llm_started = std::time::Instant::now();
     let llm_res = enrich_job_with_llm(job, &resume, Some(&intel), &settings).await;
+    let llm_elapsed_ms = llm_started.elapsed().as_millis() as i64;
     if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
         return Err(llm_res
             .get("error")
@@ -400,6 +438,38 @@ async fn enrich_stored_job(
     );
     match_obj.insert("used_llm".to_string(), json!(true));
     match_obj.insert("llm_refined".to_string(), json!(true));
+    let used_model = llm_res
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let greeting_out = llm_res
+        .get("greeting")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let probe_count = llm_res
+        .get("probe_questions")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let sources_count = report
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let total_elapsed_ms = total_started.elapsed().as_millis() as i64;
+    let ai_updated_at = now_iso();
+    match_obj.insert("ai_model".to_string(), json!(used_model));
+    match_obj.insert("ai_updated_at".to_string(), json!(ai_updated_at));
+    match_obj.insert("ai_elapsed_ms".to_string(), json!(total_elapsed_ms));
+    match_obj.insert("ai_llm_elapsed_ms".to_string(), json!(llm_elapsed_ms));
+    match_obj.insert("ai_web_searched".to_string(), json!(fetched_web));
+    match_obj.insert("ai_web_sources_count".to_string(), json!(sources_count));
+    match_obj.insert("ai_greeting_generated".to_string(), json!(!greeting_out.trim().is_empty()));
+    match_obj.insert("ai_probe_count".to_string(), json!(probe_count));
+    match_obj.insert("ai_intel_refined".to_string(), json!(true));
 
     let mut patch = Map::new();
     patch.insert(
@@ -530,6 +600,15 @@ async fn score_and_store_job(
             "gap_points",
             "ai_rubric",
             "ai_greeting_fact_guard",
+            "ai_model",
+            "ai_updated_at",
+            "ai_elapsed_ms",
+            "ai_llm_elapsed_ms",
+            "ai_web_searched",
+            "ai_web_sources_count",
+            "ai_greeting_generated",
+            "ai_probe_count",
+            "ai_intel_refined",
         ] {
             if let Some(value) = raw_job.pointer(&format!("/match/{key}")) {
                 picked_match[key] = value.clone();
@@ -560,11 +639,22 @@ async fn score_and_store_job(
     let mut stored = state.db.get_job_by_id(id).unwrap_or(to_save);
     let is_pass = stored.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS";
     let llm_ready = is_llm_configured(&settings);
-    let auto_enrich = settings
-        .get("auto_ai_enrich_on_scrape")
-        .map(|s| s != "false")
-        .unwrap_or(true);
-    if is_pass && llm_ready && (use_llm || (is_new && auto_enrich)) {
+    let auto_enrich_mode = normalize_auto_ai_mode(
+        settings
+            .get("auto_ai_enrich_on_scrape")
+            .map(|s| s.as_str())
+            .unwrap_or("false"),
+    );
+    let should_auto_enrich = match auto_enrich_mode {
+        "true" => true,
+        "selective" => {
+            let sc = stored.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0);
+            let zone = stored.get("zone").and_then(|v| v.as_str()).unwrap_or("GREEN");
+            sc >= 80 && zone != "RED" && !is_likely_outsource_job(&stored)
+        }
+        _ => false,
+    };
+    if is_pass && llm_ready && (use_llm || (is_new && should_auto_enrich)) {
         match enrich_stored_job(state, &stored, false, false).await {
             Ok(enriched) => stored = enriched,
             Err(e) => state.log_event(&format!("AI 深度分析未完成：{e}"), "warn"),
@@ -1531,6 +1621,12 @@ pub async fn dispatch(
                 patch.insert(
                     "reply_sync_mode".into(),
                     json!(if mode == "full" { "full" } else { "incremental" }),
+                );
+            }
+            if let Some(auto_ai) = patch.get("auto_ai_enrich_on_scrape").and_then(|v| v.as_str()) {
+                patch.insert(
+                    "auto_ai_enrich_on_scrape".into(),
+                    json!(normalize_auto_ai_mode(auto_ai)),
                 );
             }
             if let Some(interval) = patch.get("reply_sync_interval_min") {
@@ -2765,7 +2861,27 @@ pub async fn dispatch(
             let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             let next_st = if has_hr && matches!(jstatus, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
             let updated_job = state.db.update_job_chat_snapshot(id, &json!(msgs), 0, "", next_st).ok().flatten().unwrap_or(job);
-            let advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            let advice_started = std::time::Instant::now();
+            let mut advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            let last_hr_text = msgs
+                .iter()
+                .rev()
+                .find(|x| x.get("sender").and_then(|v| v.as_str()) == Some("HR"))
+                .and_then(|x| x.get("text").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect::<String>();
+            if advice.get("used_llm").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(obj) = advice.as_object_mut() {
+                    obj.insert("elapsed_ms".into(), json!(advice_started.elapsed().as_millis() as i64));
+                    obj.insert("generated_at".into(), json!(now_iso()));
+                    if !last_hr_text.is_empty() {
+                        obj.insert("based_on_hr_msg".into(), json!(last_hr_text));
+                    }
+                }
+            }
             return ApiResponse::ok(json!({
                 "ok": true,
                 "chatStatus": chat_res.get("status").cloned().unwrap_or(json!("OK")),
@@ -2789,7 +2905,27 @@ pub async fn dispatch(
                 .and_then(|v| v.as_array())
                 .cloned()
                 .unwrap_or_else(|| job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default());
-            let advice = generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            let advice_started = std::time::Instant::now();
+            let mut advice = generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            let last_hr_text = msgs
+                .iter()
+                .rev()
+                .find(|x| x.get("sender").and_then(|v| v.as_str()) == Some("HR"))
+                .and_then(|x| x.get("text").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect::<String>();
+            if advice.get("used_llm").and_then(|v| v.as_bool()) == Some(true) {
+                if let Some(obj) = advice.as_object_mut() {
+                    obj.insert("elapsed_ms".into(), json!(advice_started.elapsed().as_millis() as i64));
+                    obj.insert("generated_at".into(), json!(now_iso()));
+                    if !last_hr_text.is_empty() {
+                        obj.insert("based_on_hr_msg".into(), json!(last_hr_text));
+                    }
+                }
+            }
             return ApiResponse::ok(json!({ "ok": true, "advice": advice }));
         }
 

@@ -578,7 +578,7 @@ impl Database {
             ("delay_min_ms", "4500"),
             ("delay_max_ms", "8500"),
             ("auto_web_search", "true"),
-            ("auto_ai_enrich_on_scrape", "true"),
+            ("auto_ai_enrich_on_scrape", "false"),
             ("commute_mode", "transit"),
             ("auto_check_update", "true"),
             ("github_repo", "ShawnLi-code/OfferRouter"),

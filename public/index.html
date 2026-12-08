@@ -164,6 +164,14 @@
                 <option value="single:Profile 1">主力账号</option>
               </select>
             </label>
+            <label class="inline-ctrl" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）">
+              <span>新岗 AI</span>
+              <select id="patrol-auto-ai" class="input-compact">
+                <option value="false">关闭（按需手动）</option>
+                <option value="selective">仅精选高分自动</option>
+                <option value="true">全量自动分析</option>
+              </select>
+            </label>
           </div>
 
           <div class="filter-group">
@@ -591,10 +599,11 @@
                   <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key">
                 </label>
                 <label class="field">
-                  <span>抓取新岗时自动 AI 全面分析</span>
+                  <span>抓取新岗时自动 AI 深度分析</span>
                   <select name="auto_ai_enrich_on_scrape">
-                    <option value="true">开启（打分 + 招呼语 + 追问 + 背调总结）</option>
-                    <option value="false">关闭（仅手动点击时调用 AI）</option>
+                    <option value="false">关闭（默认 · 仅手动点击「AI 深度分析」时调用）</option>
+                    <option value="selective">精选自动（仅对初筛 ≥80 分且非外包/非红区新岗自动分析）</option>
+                    <option value="true">全量自动（全部通过初筛的新岗自动打分、写招呼语与追问）</option>
                   </select>
                 </label>
                 <label class="field field-full">
@@ -811,12 +820,14 @@
           </div>
 
           <div class="followup-copilot-col">
+            <div id="followup-ai-progress" class="ai-run-banner ai-run-banner-compact" hidden role="status" aria-live="polite"></div>
             <div id="followup-strategy-box" class="followup-intent-bar">
               <div class="followup-intent-head">
                 <strong id="followup-intent-title">识别对方意图：待分析</strong>
                 <span id="followup-model-badge" class="followup-model-badge" hidden>AI 定制</span>
               </div>
               <div id="followup-strategy-tip" class="followup-strategy-tip"></div>
+              <div id="followup-trace-meta" class="followup-trace-meta" hidden></div>
             </div>
 
             <div class="followup-tpl-section">

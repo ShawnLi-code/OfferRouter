@@ -580,7 +580,7 @@ fn test_settings_contract_and_ai_enrich_requires_llm() {
         assert_eq!(init.body["settings"]["reply_sync_interval_min"], "15");
         assert_eq!(init.body["settings"]["reply_sync_mode"], "incremental");
         assert_eq!(init.body["settings"]["reply_sync_active_hours"], "09:00-21:30");
-        assert_eq!(init.body["settings"]["auto_ai_enrich_on_scrape"], "true");
+        assert_eq!(init.body["settings"]["auto_ai_enrich_on_scrape"], "false");
 
         let saved = dispatch(
             state.clone(),
@@ -591,12 +591,14 @@ fn test_settings_contract_and_ai_enrich_requires_llm() {
                 "commute_mode": "drive",
                 "reply_sync_interval_min": "1",
                 "reply_sync_mode": "full",
-                "company_risk_mode": "strict_bgcheck"
+                "company_risk_mode": "strict_bgcheck",
+                "auto_ai_enrich_on_scrape": "selective"
             })
             .to_string(),
         )
         .await;
         assert_eq!(saved.status, 200);
+        assert_eq!(saved.body["state"]["settings"]["auto_ai_enrich_on_scrape"], "selective");
         let quick = saved.body["state"]["settings"]["user_quick_greetings"]
             .as_str()
             .unwrap();
