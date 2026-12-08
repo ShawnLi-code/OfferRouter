@@ -4,6 +4,14 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] - 2026-12-08
+
+### Fixed
+- **彻底修复「连续沟通与智能回复」对话框气泡异常拉高**：移除外层 `.chat-bubble` 误加的 `white-space: pre-wrap`（仅作用于正文 `.chat-bubble-text`），修复每条短消息上下撑出大片空白及顶部发信人被裁切问题；自动去重相邻完全一致的同步消息；修复「重新生成」按钮文字异常两行换行。
+
+### Changed
+- **连续沟通对话框升级为现代 IM + AI Copilot 双栏布局**：左侧改为紧凑左右对齐聊天气泡（发信人与时间置顶气泡外、HR 瓷白/我方钴蓝风格、等高伸展聊天区），右侧收紧意图提示条（模型名收纳为右上「AI 定制」徽章）、滚动参考回复卡与固定底部编辑发送区。
+
 ## [1.1.3] - 2026-12-08
 
 ### Changed

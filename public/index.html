@@ -782,58 +782,69 @@
 
   <!-- Continuous Follow-up & Reply Advisor Dialog -->
   <dialog id="followup-modal" closedby="any" aria-labelledby="followup-modal-title">
-    <div class="modal-shell modal-shell-lg">
+    <div class="modal-shell modal-shell-lg followup-modal-shell">
       <header class="modal-head">
-        <div>
-          <h1 id="followup-modal-title" class="modal-title-h1">连续沟通与智能回复对齐</h1>
+        <div class="followup-head-info">
+          <h1 id="followup-modal-title" class="modal-title-h1">连续沟通与智能回复</h1>
           <div id="followup-modal-sub" class="dialog-sub"></div>
         </div>
-        <div style="display:flex;gap:8px;align-items:center;">
-          <a id="followup-open-ext-link" class="btn btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>↗ 原平台查看</a>
+        <div class="followup-head-actions">
+          <a id="followup-open-ext-link" class="btn btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>原平台查看 ↗</a>
           <button type="button" id="followup-sync-btn" class="btn btn-primary btn-xs">拉取最新 Boss 对话</button>
           <form method="dialog">
             <button type="submit" class="btn btn-ghost btn-xs" value="close">关闭</button>
           </form>
         </div>
       </header>
-      <div class="modal-pad stack-md">
+      <div class="modal-pad followup-body">
         <div class="followup-grid">
-          <div class="stack-sm">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <strong style="font-size:13px;">双方历史对话</strong>
+          <div class="followup-chat-col">
+            <div class="followup-col-head">
+              <strong class="followup-section-label">双方历史对话</strong>
               <span id="followup-img-unlock-pill" class="meta-pill">待拉取实时状态</span>
             </div>
             <div id="followup-chat-thread" class="chat-thread-box"></div>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <input type="text" id="followup-manual-hr-input" placeholder="或手动粘贴 HR 最新一句话">
-              <button type="button" id="followup-recalc-btn" class="btn btn-secondary btn-xs">生成参考回复</button>
+            <div class="followup-manual-bar">
+              <input type="text" id="followup-manual-hr-input" class="input-compact" placeholder="或手动粘贴 HR 最新一句话...">
+              <button type="button" id="followup-recalc-btn" class="btn btn-secondary btn-xs followup-recalc-btn">重新生成</button>
             </div>
           </div>
 
-          <div class="stack-sm">
-            <div id="followup-strategy-box" class="alert-strip alert-info" style="border-radius:8px;margin:0;">
-              <div>
+          <div class="followup-copilot-col">
+            <div id="followup-strategy-box" class="followup-intent-bar">
+              <div class="followup-intent-head">
                 <strong id="followup-intent-title">识别对方意图：待分析</strong>
-                <div id="followup-strategy-tip" class="dialog-sub" style="margin-top:2px;"></div>
+                <span id="followup-model-badge" class="followup-model-badge" hidden>AI 定制</span>
               </div>
+              <div id="followup-strategy-tip" class="followup-strategy-tip"></div>
             </div>
-            <strong style="font-size:13px;">参考回复（点选即可填入修改）</strong>
-            <div id="followup-templates-list" class="stack-sm"></div>
-            <label class="stack-sm" style="gap:4px;">
-              <span class="field-label">拟发送的回复内容（可自由编辑，<span id="followup-reply-len">0</span> 字）</span>
-              <textarea id="followup-reply-textarea" class="greet-textarea" rows="4" placeholder="直接手写回复，或点选上方参考回复..."></textarea>
-            </label>
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-              <div id="followup-send-img-wrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                <label class="check-label" for="followup-send-img-chk">
-                  <input type="checkbox" id="followup-send-img-chk">
-                  <span>附图片简历</span>
-                </label>
-                <button type="button" id="followup-preview-img-btn" class="btn btn-ghost btn-xs">预览简历图</button>
+
+            <div class="followup-tpl-section">
+              <div class="followup-col-head">
+                <strong class="followup-section-label">参考回复</strong>
+                <span class="muted" style="font-size:11.5px;">点选即填入下方编辑</span>
               </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <button type="button" id="followup-copy-btn" class="btn btn-secondary btn-sm">复制回复</button>
-                <button type="button" id="followup-send-btn" class="btn btn-boss btn-sm">发送到 Boss</button>
+              <div id="followup-templates-list" class="followup-tpl-list"></div>
+            </div>
+
+            <div class="followup-composer">
+              <div class="followup-col-head">
+                <label for="followup-reply-textarea" class="followup-section-label">拟发送内容</label>
+                <span class="muted" style="font-size:11.5px;font-variant-numeric:tabular-nums;"><span id="followup-reply-len">0</span> 字</span>
+              </div>
+              <textarea id="followup-reply-textarea" class="greet-textarea followup-textarea" rows="3" placeholder="直接手写回复，或点选上方参考回复..."></textarea>
+              <div class="followup-composer-foot">
+                <div id="followup-send-img-wrap" class="followup-img-opts">
+                  <label class="check-label" for="followup-send-img-chk">
+                    <input type="checkbox" id="followup-send-img-chk">
+                    <span>附图片简历</span>
+                  </label>
+                  <button type="button" id="followup-preview-img-btn" class="btn btn-ghost btn-xs">预览</button>
+                </div>
+                <div class="followup-send-actions">
+                  <button type="button" id="followup-copy-btn" class="btn btn-secondary btn-sm">复制</button>
+                  <button type="button" id="followup-send-btn" class="btn btn-boss btn-sm">发送到 Boss</button>
+                </div>
               </div>
             </div>
           </div>

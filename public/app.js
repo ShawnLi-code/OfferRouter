@@ -151,6 +151,7 @@ const els = {
   followupManualHrInput: document.getElementById("followup-manual-hr-input"),
   followupRecalcBtn: document.getElementById("followup-recalc-btn"),
   followupIntentTitle: document.getElementById("followup-intent-title"),
+  followupModelBadge: document.getElementById("followup-model-badge"),
   followupStrategyTip: document.getElementById("followup-strategy-tip"),
   followupTemplatesList: document.getElementById("followup-templates-list"),
   followupReplyLen: document.getElementById("followup-reply-len"),
@@ -3547,16 +3548,37 @@ function renderFollowupModalBody() {
 
   if (msgs.length === 0) {
     els.followupChatThread.innerHTML = isBoss
-      ? `<div class="muted" style="text-align:center;margin:auto;">暂无本地缓存对话，点击右上角「拉取最新 Boss 对话」或在下方手动贴入 HR 回复。</div>`
-      : `<div class="muted" style="text-align:center;margin:auto;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成参考回复。</div>`;
+      ? `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">暂无本地缓存对话，点击右上角「拉取最新 Boss 对话」或在下方粘贴 HR 回复。</div>`
+      : `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成参考回复。</div>`;
   } else {
-    els.followupChatThread.innerHTML = msgs
+    // Deduplicate consecutive identical messages (e.g. synced timestamp + "最新" duplicate)
+    const dedupedMsgs = [];
+    for (const m of msgs) {
+      const cleanBody = String(m.text || "").replace(/\r\n/g, "\n").trim();
+      const prev = dedupedMsgs[dedupedMsgs.length - 1];
+      if (
+        prev &&
+        prev.sender === m.sender &&
+        !m.imageUrl &&
+        !prev.imageUrl &&
+        cleanBody &&
+        cleanBody === String(prev.text || "").replace(/\r\n/g, "\n").trim()
+      ) {
+        if ((!prev.time || prev.time === "最新") && m.time && m.time !== "最新") {
+          prev.time = m.time;
+        }
+        continue;
+      }
+      dedupedMsgs.push({ ...m, text: cleanBody });
+    }
+
+    els.followupChatThread.innerHTML = dedupedMsgs
       .map((m) => {
-        const cleanBody = String(m.text || "").trim();
+        const cleanBody = m.text;
         const isImgPlaceholder = /^\[图片(?:消息|简历)?\]$/.test(cleanBody);
         const isImg = Boolean(m.imageUrl || m.kind === "image" || isImgPlaceholder);
-        // ME = 我, HR = 对方, anything else (SYSTEM / UNKNOWN) is shown as 系统/待确认, never as HR.
         const senderLabel = m.sender === "ME" ? "我" : (m.sender === "HR" ? "HR" : "系统");
+        const rowCls = m.sender === "ME" ? "is-me" : (m.sender === "HR" ? "is-hr" : "is-system");
         const bubbleCls = m.sender === "ME" ? "chat-bubble-me" : (m.sender === "HR" ? "chat-bubble-hr" : "chat-bubble-system");
         const resumeUrl = hasImgAsset ? (_resumeImgCache.dataUrl || (!isTauriRuntime() ? state.data.resume_image.url : "")) : "";
         const needsLocalImg = isImg && (m.imageUrl === "/api/resume-image" || (!m.imageUrl && m.sender === "ME"));
@@ -3568,15 +3590,11 @@ function renderFollowupModalBody() {
         const imgHtml = isImg && (primaryImgSrc || needsLocalImg)
           ? `<div class="chat-bubble-img-wrap"><img class="chat-bubble-img" src="${esc(primaryImgSrc)}" referrerpolicy="no-referrer" alt="聊天图片"${fallbackAttr}${localAttr} data-preview-chat-img></div>`
           : isImg
-            ? `<div class="muted" style="font-size:12px;">[聊天图片未加载，点击右上角「拉取最新 Boss 对话」查看原图]</div>`
+            ? `<div class="muted" style="font-size:12px;">[图片未加载，点右上角「拉取最新 Boss 对话」查看]</div>`
             : "";
         const showText = cleanBody && !(isImg && isImgPlaceholder);
-        return `
-          <div class="chat-bubble ${bubbleCls}">
-            <div class="chat-bubble-meta">${senderLabel}${m.time ? ` · ${esc(m.time)}` : ""}</div>
-            ${showText ? `<div>${esc(cleanBody)}</div>` : ""}${imgHtml}
-          </div>
-        `;
+        const timeText = m.time ? esc(m.time) : "";
+        return `<div class="chat-msg-row ${rowCls}"><div class="chat-bubble-meta">${senderLabel}${timeText ? ` · ${timeText}` : ""}</div><div class="chat-bubble ${bubbleCls}">${showText ? `<div class="chat-bubble-text">${esc(cleanBody)}</div>` : ""}${imgHtml}</div></div>`;
       })
       .join("");
     if (hasImgAsset) {
@@ -3606,8 +3624,16 @@ function renderFollowupModalBody() {
 
   const adv = state.followupAdvice;
   if (adv) {
-    const modelTag = adv.used_llm ? `（${adv.llm_model || "AI"} 实时定制）` : "";
-    els.followupIntentTitle.textContent = `识别对方意图：${adv.intent_label || "待分析"}${modelTag}`;
+    els.followupIntentTitle.textContent = `对方意图：${adv.intent_label || "待分析"}`;
+    if (els.followupModelBadge) {
+      if (adv.used_llm) {
+        els.followupModelBadge.hidden = false;
+        els.followupModelBadge.textContent = "AI 定制";
+        els.followupModelBadge.title = adv.llm_model ? `模型：${adv.llm_model}` : "AI 实时定制";
+      } else {
+        els.followupModelBadge.hidden = true;
+      }
+    }
     els.followupStrategyTip.innerHTML = esc(adv.strategy_tip || "");
     const curText = els.followupReplyTextarea.value.trim();
     const templates = Array.isArray(adv.templates) ? adv.templates : [];
