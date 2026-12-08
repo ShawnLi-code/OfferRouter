@@ -1,17 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { evaluateJobRisk, shouldTriggerWebSearch } from "../src/scoring.mjs";
-import { analyzeSearchSnippets } from "../src/websearch.mjs";
-import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, factGuardCheck, matchResumeToJob, parseSalaryRangeK, pickGreetingByTemplateStyle, selectTopBatchJobIds } from "../src/matcher.mjs";
-import { calculateBikePlusMetroMetrics } from "../src/commute.mjs";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { DEFAULT_DAILY_LIMIT, DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, RESUME_ASSETS_DIR, addDeliveryLog, createBlacklistLookup, createCompanyHistoryLookup, db, getAccountTracks, getCompanyDeliveryHistory, getJob, getResumeImageMeta, getScrapeTelemetry, getSettings, listDeliveryLogs, listKnownExternalIds, listPatrolRuns, normalizeCompanyRoot, pickBestMatchedJobForChat, recordPatrolRun, saveResumeImageMeta, setJobsFavoriteBatch, updateJobRouting, upsertJob } from "../src/db.mjs";
-import { buildChatCompletionsUrl } from "../src/llm.mjs";
-import { abortActiveEgoTask, buildBossDeliveryScript, buildBossSearchUrl, detectBossUnavailableState, extractBossEncryptJobId, getActiveLock, isBossVerificationUrl, withEgoSlot } from "../src/ego-worker.mjs";
-import { compareSemver } from "../src/updater.mjs";
-import { analyzeConversationAndSuggestReplies, generateContextualReplies } from "../src/reply-advisor.mjs";
+
+// 隔离测试环境：必须在动态导入 db.mjs 及其依赖前指向临时目录，绝不触碰正式 data/router.db
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "offerrouter-scoring-test-"));
+process.env.OFFERROUTER_DATA_DIR = tmpDir;
+process.env.BOSS_ROUTER_DATA_DIR = tmpDir;
+process.env.ROUTER_DB_PATH = path.join(tmpDir, "router.db");
+
+const { evaluateJobRisk, shouldTriggerWebSearch } = await import("../src/scoring.mjs");
+const { analyzeSearchSnippets } = await import("../src/websearch.mjs");
+const { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, factGuardCheck, matchResumeToJob, parseSalaryRangeK, pickGreetingByTemplateStyle, selectTopBatchJobIds } = await import("../src/matcher.mjs");
+const { calculateBikePlusMetroMetrics } = await import("../src/commute.mjs");
+const { DEFAULT_DAILY_LIMIT, DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, RESUME_ASSETS_DIR, addDeliveryLog, createBlacklistLookup, createCompanyHistoryLookup, db, getAccountTracks, getCompanyDeliveryHistory, getJob, getResumeImageMeta, getScrapeTelemetry, getSettings, listDeliveryLogs, listKnownExternalIds, listPatrolRuns, normalizeCompanyRoot, pickBestMatchedJobForChat, recordPatrolRun, saveResumeImageMeta, setJobsFavoriteBatch, updateJobRouting, upsertJob } = await import("../src/db.mjs");
+const { buildChatCompletionsUrl } = await import("../src/llm.mjs");
+const { abortActiveEgoTask, buildBossDeliveryScript, buildBossSearchUrl, detectBossUnavailableState, extractBossEncryptJobId, getActiveLock, isBossVerificationUrl, withEgoSlot } = await import("../src/ego-worker.mjs");
+const { compareSemver } = await import("../src/updater.mjs");
+const { analyzeConversationAndSuggestReplies, generateContextualReplies } = await import("../src/reply-advisor.mjs");
+
+test.after(() => {
+  try { db.close(); } catch {}
+  try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+});
 
 test("RED zone: 银行/金融 + 实锤第三方背调 + HRBP 应命中 高背调或外包_谨慎核对", () => {
   const job = {

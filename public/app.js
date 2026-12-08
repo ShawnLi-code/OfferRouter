@@ -197,6 +197,7 @@ const els = {
   btnBatchStop: document.getElementById("btn-batch-stop"),
   batchProgressText: document.getElementById("batch-progress-text"),
   themeToggleBtn: document.getElementById("theme-toggle-btn"),
+  themeToggleLabel: document.getElementById("theme-toggle-label"),
   resumeEditModal: document.getElementById("resume-edit-modal"),
   resumeEditTitle: document.getElementById("resume-edit-modal-title"),
   resumeEditForm: document.getElementById("resume-edit-form"),
@@ -422,12 +423,73 @@ for (const dialog of document.querySelectorAll("dialog")) {
 
 els.resumeEditCancel?.addEventListener("click", () => els.resumeEditModal.close());
 
-els.themeToggleBtn.addEventListener("click", () => {
-  const root = document.documentElement;
-  const current = root.getAttribute("data-theme");
-  const prefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
-  const next = current ? (current === "dark" ? "light" : "dark") : (prefersDark ? "light" : "dark");
-  root.setAttribute("data-theme", next);
+const THEME_STORAGE_KEY = "offerrouter:theme";
+const THEME_ORDER = ["black-gold", "light", "dark"];
+const THEME_META = {
+  "black-gold": { label: "黑金", colorScheme: "dark" },
+  light: { label: "暖铂", colorScheme: "light" },
+  dark: { label: "曜石", colorScheme: "dark" },
+};
+
+function readStoredTheme() {
+  try {
+    const val = localStorage.getItem(THEME_STORAGE_KEY);
+    return THEME_ORDER.includes(val) ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveTheme(storedTheme) {
+  if (THEME_ORDER.includes(storedTheme)) return storedTheme;
+  return "black-gold";
+}
+
+function getNextTheme(currentTheme) {
+  const idx = THEME_ORDER.indexOf(currentTheme);
+  return THEME_ORDER[(idx === -1 ? 0 : idx + 1) % THEME_ORDER.length];
+}
+
+function applyTheme(theme, { persist = false } = {}) {
+  const resolved = THEME_ORDER.includes(theme) ? theme : "black-gold";
+  const meta = THEME_META[resolved];
+  const nextKey = getNextTheme(resolved);
+  const nextLabel = THEME_META[nextKey].label;
+
+  if (persist) {
+    try { localStorage.setItem(THEME_STORAGE_KEY, resolved); } catch {}
+  }
+
+  document.documentElement.setAttribute("data-theme", resolved);
+
+  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
+  if (colorSchemeMeta) {
+    colorSchemeMeta.content = meta.colorScheme;
+  }
+
+  if (els.themeToggleBtn) {
+    els.themeToggleBtn.dataset.currentTheme = resolved;
+    els.themeToggleBtn.title = `当前主题：${meta.label}（点击切换至${nextLabel}）`;
+    els.themeToggleBtn.setAttribute("aria-label", `当前主题：${meta.label}，点击切换至${nextLabel}`);
+  }
+  if (els.themeToggleLabel) {
+    els.themeToggleLabel.textContent = meta.label;
+  }
+  return resolved;
+}
+
+applyTheme(resolveTheme(readStoredTheme()), { persist: false });
+
+els.themeToggleBtn?.addEventListener("click", () => {
+  const current = document.documentElement.getAttribute("data-theme")
+    || resolveTheme(readStoredTheme());
+  applyTheme(getNextTheme(current), { persist: true });
+});
+
+window.addEventListener("storage", (e) => {
+  if (e.key !== THEME_STORAGE_KEY) return;
+  const stored = THEME_ORDER.includes(e.newValue) ? e.newValue : null;
+  applyTheme(resolveTheme(stored), { persist: false });
 });
 
 els.sideScrapeRetention?.addEventListener("click", () => switchView("funnel"));
@@ -1266,7 +1328,7 @@ function buildJobRowHtml(j, hasHome) {
         </div>
         <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
       </div>
-      <div class="job-row-sub"><span>${companyMetaParts}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
+      <div class="job-row-sub"><span class="job-row-company-meta">${companyMetaParts}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
       <div class="job-row-meta">
         ${isFiltered
           ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
@@ -3433,12 +3495,12 @@ function renderFunnel() {
     els.platformFunnelStrip.innerHTML = byPlat
       .map((p) => `
         <div class="funnel-card plat-funnel-card">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <div class="plat-funnel-head">
             ${platformBadgeHtml(p.platform)}
-            <span class="muted" style="font-size:11.5px;">回复率 ${esc(p.reply_rate ?? 0)}%</span>
+            <span class="muted plat-funnel-rate">回复率 ${esc(p.reply_rate ?? 0)}%</span>
           </div>
-          <div style="font-size:13.5px;font-weight:700;margin-top:4px;">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
-          <div class="muted" style="font-size:11.5px;">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
+          <div class="plat-funnel-metric">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
+          <div class="muted plat-funnel-sub">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
         </div>
       `)
       .join("");
@@ -3606,33 +3668,33 @@ function renderScrapeTelemetry() {
   if (!st || !els.patrolKpiStrip) return;
 
   const quotaBadge = st.today_quota_filled
-    ? `<span class="zone-tag zone-GREEN" style="margin-left:4px;">已满</span>`
+    ? `<span class="zone-tag zone-GREEN">已满</span>`
     : st.today_ran
-      ? `<span class="zone-tag zone-YELLOW" style="margin-left:4px;">进行中</span>`
-      : `<span class="meta-pill" style="margin-left:4px;">待巡检</span>`;
+      ? `<span class="zone-tag zone-YELLOW">进行中</span>`
+      : `<span class="meta-pill">待巡检</span>`;
   const replyRate = f.delivered > 0 ? Math.round((f.replied / f.delivered) * 100) : 0;
   const keepRate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
 
   els.patrolKpiStrip.innerHTML = `
-    <div class="funnel-card">
-      <strong>今日巡检进度 ${quotaBadge}</strong>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>今日巡检进度</strong>${quotaBadge}</div>
       <div class="kpi-num">${esc(st.today_patrol_scanned)} / ${esc(st.planned_quota)}</div>
-      <div class="muted">${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词</div>
+      <div class="kpi-sub">${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词</div>
     </div>
-    <div class="funnel-card">
-      <strong>今日新发现</strong>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>今日新发现</strong></div>
       <div class="kpi-num">抓 ${esc(st.today_new_count)} · 留 ${esc(st.today_new_kept)}</div>
-      <div class="muted">自动过滤 ${esc(st.today_new_filtered)} 条</div>
+      <div class="kpi-sub">自动过滤 ${esc(st.today_new_filtered)} 条</div>
     </div>
-    <div class="funnel-card">
-      <strong>历史精选去重池</strong>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>历史精选去重池</strong></div>
       <div class="kpi-num">${esc(st.total_kept)} / ${esc(st.total_jobs)}</div>
-      <div class="muted">留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条</div>
+      <div class="kpi-sub">留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条</div>
     </div>
-    <div class="funnel-card">
-      <strong>全平台投递转化</strong>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>全平台投递转化</strong></div>
       <div class="kpi-num">已投 ${esc(f.delivered ?? 0)} · 回 ${esc(f.replied ?? 0)}</div>
-      <div class="muted">回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}</div>
+      <div class="kpi-sub">回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}</div>
     </div>
   `;
 
@@ -4065,25 +4127,25 @@ function renderDeliveries() {
   const notIntCount = profConvs.filter((c) => c.bossStage === "NOT_INTERESTED").length;
 
   els.deliveryKpiStrip.innerHTML = `
-    <div class="funnel-card">
-      <strong>全平台会话与投递</strong>
-      <div style="font-size:16px;font-weight:700;">${esc(profConvs.length)} 条 <span class="muted" style="font-size:12px;">(${esc(uniqueCompanies)} 家去重企业)</span></div>
-      <div class="muted">非Boss已投 ${esc(nonBossCount)} · 邮件草稿 ${esc(draftCount)}</div>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>全平台会话与投递</strong></div>
+      <div class="kpi-num">${esc(profConvs.length)} 条 <span class="kpi-inline-note">(${esc(uniqueCompanies)} 家去重企业)</span></div>
+      <div class="kpi-sub">非Boss已投 ${esc(nonBossCount)} · 邮件草稿 ${esc(draftCount)}</div>
     </div>
-    <div class="funnel-card">
-      <strong>未读 / 新招呼</strong>
-      <div style="font-size:16px;font-weight:700;color:var(--yellow-fg);">未读 ${esc(unreadTotal)} · 新招呼 ${esc(newGreetCount)}</div>
-      <div class="muted">支持一键只读同步 5 平台</div>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>未读 / 新招呼</strong></div>
+      <div class="kpi-num is-warn">未读 ${esc(unreadTotal)} · 新招呼 ${esc(newGreetCount)}</div>
+      <div class="kpi-sub">支持一键只读同步 5 平台</div>
     </div>
-    <div class="funnel-card">
-      <strong>Boss 文字 / 图片</strong>
-      <div style="font-size:16px;font-weight:700;color:var(--accent-teal);">仅文字 ${esc(textOnlyCount)} · 文字+图片 ${esc(textAndImgCount)}</div>
-      <div class="muted">跨平台企业自动标黄去重</div>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>Boss 文字 / 图片</strong></div>
+      <div class="kpi-num is-accent">仅文字 ${esc(textOnlyCount)} · 文字+图片 ${esc(textAndImgCount)}</div>
+      <div class="kpi-sub">跨平台企业自动标黄去重</div>
     </div>
-    <div class="funnel-card">
-      <strong>进展节点</strong>
-      <div style="font-size:16px;font-weight:700;color:var(--green-fg);">有交换 ${esc(exchangedCount)} · 面试/通知 ${esc(interviewCount)}</div>
-      <div class="muted">不合适 ${esc(notIntCount)} 个</div>
+    <div class="funnel-card kpi-card">
+      <div class="kpi-head"><strong>进展节点</strong></div>
+      <div class="kpi-num is-good">有交换 ${esc(exchangedCount)} · 面试/通知 ${esc(interviewCount)}</div>
+      <div class="kpi-sub">不合适 ${esc(notIntCount)} 个</div>
     </div>
   `;
 

@@ -3,7 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light dark">
+  <meta name="color-scheme" content="dark light">
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("offerrouter:theme"); } catch (_) {}
+      var valid = saved === "black-gold" || saved === "light" || saved === "dark";
+      var theme = valid ? saved : "black-gold";
+      document.documentElement.setAttribute("data-theme", theme);
+      var meta = document.querySelector('meta[name="color-scheme"]');
+      if (meta) meta.content = theme === "light" ? "light" : "dark";
+    })();
+  </script>
   <title>OfferRouter · 通用智能求职与沟通助手</title>
   <link rel="icon" type="image/png" href="/logo.png">
   <link rel="stylesheet" href="/styles.css">
@@ -13,9 +24,14 @@
     <!-- Left Navigation Rail -->
     <aside class="sidebar" aria-label="主导航">
       <div class="sidebar-brand">
-        <img src="/logo.png" alt="OfferRouter" width="28" height="28" class="sidebar-logo">
-        <span class="sidebar-title">OfferRouter</span>
-        <span id="app-version-tag" class="sidebar-version">v1.0.0</span>
+        <img src="/logo.png" alt="OfferRouter" width="30" height="30" class="sidebar-logo">
+        <div class="sidebar-brand-copy">
+          <div class="sidebar-brand-top">
+            <span class="sidebar-title">OfferRouter</span>
+            <span id="app-version-tag" class="sidebar-version">v1.0.0</span>
+          </div>
+          <span class="sidebar-subtitle">智能求职路由</span>
+        </div>
       </div>
 
       <nav class="sidebar-nav" aria-label="工作区模块">
@@ -44,7 +60,26 @@
         </button>
       </nav>
 
-      <div class="sidebar-spacer"></div>
+      <div class="sidebar-spacer">
+        <div class="sidebar-swift-watermark" aria-hidden="true">
+          <svg class="sidebar-swift-svg" viewBox="0 0 220 185" fill="none" focusable="false">
+            <!-- Upper swept wing echoing OfferRouter swift mark -->
+            <path d="M68 18C101 26 126 44 139 68C125 71 114 73 107 72C102 52 88 33 68 18Z" fill="currentColor"/>
+            <path d="M74 22C98 33 115 49 124 70" stroke="currentColor" stroke-width="1.2" stroke-opacity="0.45" stroke-linecap="round"/>
+            <!-- Forked swift tail -->
+            <path d="M47 41C68 62 93 74 121 77C109 86 100 94 94 102C77 88 55 78 24 75C47 72 64 74 75 78C64 67 54 55 47 41Z" fill="currentColor" fill-opacity="0.88"/>
+            <!-- Ascending main body, neck & beak -->
+            <path d="M48 153C77 124 106 96 138 71C152 60 167 59 179 68C183 70 188 71 193 71C184 74 177 78 171 84C157 98 144 111 124 124C99 140 73 149 48 153Z" fill="currentColor"/>
+            <!-- Parallel under-wing ribbon -->
+            <path d="M107 127C126 113 143 97 156 80C162 74 169 72 176 73C167 82 159 95 148 107C136 119 122 125 107 127Z" fill="currentColor" fill-opacity="0.82"/>
+            <!-- Lower sweeping wing -->
+            <path d="M150 107C142 134 117 157 81 170C101 153 114 137 120 121C131 117 141 113 150 107Z" fill="currentColor" fill-opacity="0.9"/>
+            <!-- Restrained breeze lines -->
+            <path d="M16 154C56 144 98 146 138 154C162 159 184 156 204 148" stroke="currentColor" stroke-width="1.2" stroke-opacity="0.45" stroke-linecap="round"/>
+            <path d="M36 168C78 160 120 163 168 169" stroke="currentColor" stroke-width="1" stroke-opacity="0.32" stroke-linecap="round"/>
+          </svg>
+        </div>
+      </div>
 
       <div class="sidebar-quota">
         <div class="quota-row">
@@ -71,8 +106,9 @@
           <button type="button" id="btn-check-update" class="icon-btn" title="检查更新" aria-label="检查更新">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10M8 10.5l4 4 4-4M5 19h14"/></svg>
           </button>
-          <button type="button" id="theme-toggle-btn" class="icon-btn" title="切换明暗主题" aria-label="切换明暗主题">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.2A7.8 7.8 0 0 1 9.8 4.5a7.8 7.8 0 1 0 9.7 9.7z"/></svg>
+          <button type="button" id="theme-toggle-btn" class="theme-pill-btn" data-current-theme="black-gold" title="当前主题：黑金（点击切换至暖铂）" aria-label="当前主题：黑金，点击切换至暖铂">
+            <span class="theme-dot" aria-hidden="true"></span>
+            <span id="theme-toggle-label">黑金</span>
           </button>
         </div>
       </div>
@@ -759,6 +795,7 @@
             </section>
 
             <div class="form-actions settings-save-bar">
+              <span class="settings-save-hint">配置实时保存在本机 SQLite，API Key 仅本地脱敏存储</span>
               <button type="submit" class="btn btn-primary btn-sm">保存全部设置</button>
             </div>
           </form>
