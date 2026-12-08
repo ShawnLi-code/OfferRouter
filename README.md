@@ -53,14 +53,14 @@ Pure Rust + Tauri 2 原生单文件引擎 · 零 Node.js 依赖 · 零常驻 HTT
 > 以下截图均使用虚构示例数据渲染（不包含任何真实候选人信息或真实投递记录）。
 
 <div align="center">
-  <img src="assets/screenshots/offerrouter-workspace-light.png" alt="OfferRouter 浅色工作台预览" width="96%" />
-  <p><sub>OfferRouter v1.1 主工作台（浅色模式）：午夜曜石雨燕新视觉、巡检配置与筛选抽屉分离、钴蓝薪资高亮与右侧 AI 深度匹配 / 结构化企业背调</sub></p>
+  <img src="assets/screenshots/offerrouter-workspace-dark.png" alt="OfferRouter 黑金曜石主工作台预览" width="96%" />
+  <p><sub>OfferRouter v1.1 主工作台（黑金曜石 × 香槟钛默认主题）：贴合雨燕 Logo 的深曜石阶梯与 1px 细描边层级、左栏矢量雨燕水印与三态主题切换、右侧 AI 深度匹配与结构化企业背调</sub></p>
 </div>
 
 <details>
-<summary>🌙 点击展开深色模式预览（Dark Mode）</summary>
+<summary>☀️ 点击展开暖铂浅色模式预览（Warm Platinum Light Mode）</summary>
 <div align="center">
-  <img src="assets/screenshots/offerrouter-workspace-dark.png" alt="OfferRouter 深色工作台预览" width="96%" />
+  <img src="assets/screenshots/offerrouter-workspace-light.png" alt="OfferRouter 暖铂浅色工作台预览" width="96%" />
 </div>
 </details>
 

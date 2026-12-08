@@ -4,6 +4,19 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.11] - 2026-12-08
+
+### Added
+- **「黑金曜石 × 香槟钛」高定主题与三态无缝切换**：深度契合午夜曜石雨燕 Logo 重构全套视觉 Token——默认首屏启用深曜石三阶底色 + 7% 哑光香槟金点缀的「黑金（`black-gold`）」主题，支持通过左栏底部胶囊一键循环切换「黑金 ↔ 暖铂（`light`）↔ 曜石冷银（`dark`）」，通过 `localStorage` 持久化并内置首屏防闪烁（FOUC）内联脚本。
+- **左栏呼吸感与雨燕矢量水印点睛**：在侧边栏中下段留白处融入低透明度原创矢量雨燕剪影水印（小高度视口自动收起、点击穿透不遮挡交互），同步精修左栏激活指示线、数据胶囊与底部状态条。
+
+### Changed
+- **全界面 1px 细描边层级与呼吸感精修**：统一去除重投影，升级卡片圆角、筛选/平台数据胶囊与 `tabular-nums` KPI 卡片对齐；为设置页底部保存条增加半透明磨砂悬浮与保存提示，全面提升暖铂浅色模式下的 WCAG 对比度。
+
+### Fixed
+- **修复长公司名列表与连续沟通弹窗横向溢出**：补齐岗位列表容器与公司元信息行 `min-width: 0` / 省略截断并修复 `#followup-modal` 内外宽度冲突，确保 `1280×800` 与 `960×720` 下零横向滚动条。
+- **修复 `tests/scoring.test.mjs` 环境隔离缺陷**：单测改用临时目录动态注入数据库路径后再加载 `db.mjs`，杜绝在无本地 `data/` 目录的工作区误触生产库。
+
 ## [1.1.10] - 2026-12-08
 
 ### Changed
