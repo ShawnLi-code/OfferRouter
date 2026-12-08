@@ -1005,6 +1005,104 @@ html, body {
   color: var(--accent-teal);
   font-variant-numeric: tabular-nums;
 }
+
+/* 巡检配置抽屉（上下分区 + 5 列等宽参数 + 清晰操作栏） */
+.patrol-drawer {
+  padding: 14px 20px;
+  gap: 12px;
+}
+.patrol-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.patrol-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.patrol-sec-title-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.patrol-sec-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-main);
+}
+.patrol-kw-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-line);
+  color: var(--text-main);
+  font-variant-numeric: tabular-nums;
+}
+.patrol-kw-hint { font-size: 11.5px; }
+.patrol-sec-title-group .btn-text {
+  font-size: 11.5px;
+  color: var(--accent-teal);
+}
+.watch-chip .chip-check {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+.watch-chip:not(.active) .chip-check { display: none; }
+
+.patrol-params-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border-line);
+}
+.patrol-param-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.patrol-param-field > span {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.patrol-param-field > select,
+.patrol-param-field > input {
+  width: 100%;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+.patrol-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 2px;
+}
+.patrol-drawer-foot .muted { font-size: 12px; }
+.patrol-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+@media (max-width: 960px) {
+  .patrol-params-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .patrol-params-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .inline-add-group {
   display: inline-flex;
   align-items: center;

@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.10] - 2026-12-08
+
+### Changed
+- **巡检配置抽屉极简重构（方案 A）**：彻底移除生硬的「单词快采」行，重排为清晰的「上下结构巡检关键词区（带 `已选 X / Y` 计数、`全选/清空` 与勾选标记 `✓`，告别右侧浮空）+ 5 列等宽采集参数网格（城市 / HR 活跃 / 每词上限 / 账号 / 新岗 AI 策略）+ 底部执行提示与『按此配置开始巡检』主按钮」。
+- **职责归位**：「批量测算通勤」与「重算匹配分」移入右侧「筛选 ▾」抽屉，与「多选批量投递 / 清空杂岗」统一管理已有岗位库操作。
+
 ## [1.1.9] - 2026-12-08
 
 ### Fixed

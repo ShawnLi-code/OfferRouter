@@ -124,28 +124,35 @@
           </div>
         </header>
 
-        <!-- 抽屉 1：巡检配置与单词快采（仅管抓什么岗、怎么抓） -->
+        <!-- 抽屉 1：巡检配置（专注抓新岗，上下分区 + 5 列等宽参数） -->
         <div id="patrol-drawer" class="filters-drawer patrol-drawer" hidden>
-          <div class="filter-group">
-            <span class="filter-label">巡检岗位词</span>
-            <div id="watchlist-chips" class="watchlist-chips"></div>
-            <div class="inline-add-group">
-              <input type="text" id="new-watchlist-kw" placeholder="新增岗位词" class="input-compact input-kw">
-              <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs">添加</button>
-              <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs">保存默认</button>
+          <div class="patrol-sec">
+            <div class="patrol-sec-head">
+              <div class="patrol-sec-title-group">
+                <span class="patrol-sec-title">巡检关键词</span>
+                <span id="patrol-kw-count" class="patrol-kw-count">已选 0 / 0</span>
+                <span class="muted patrol-kw-hint">点标签勾选或取消本次巡检</span>
+                <button type="button" id="btn-watchlist-all" class="btn-text">全选</button>
+                <button type="button" id="btn-watchlist-clear" class="btn-text">清空</button>
+              </div>
+              <div class="inline-add-group">
+                <input type="text" id="new-watchlist-kw" placeholder="新增岗位词，回车添加" class="input-compact input-kw">
+                <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs">添加</button>
+                <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs">保存默认</button>
+              </div>
             </div>
+            <div id="watchlist-chips" class="watchlist-chips"></div>
           </div>
 
-          <div class="filter-group">
-            <span class="filter-label">采集规则</span>
-            <label class="inline-ctrl">
+          <div class="patrol-params-grid">
+            <label class="patrol-param-field">
               <span>采集城市</span>
               <select id="scrape-city" class="input-compact">
                 <option value="100010000">全国</option>
               </select>
             </label>
-            <label class="inline-ctrl">
-              <span>HR 活跃</span>
+            <label class="patrol-param-field">
+              <span>HR 活跃度</span>
               <select id="scrape-hr-active" class="input-compact">
                 <option value="week">本周内活跃</option>
                 <option value="3days">3日内活跃</option>
@@ -154,18 +161,18 @@
                 <option value="all">不限</option>
               </select>
             </label>
-            <label class="inline-ctrl">
-              <span>每词上限</span>
-              <input type="number" id="scrape-max" min="1" max="50" value="10" class="input-compact input-num">
+            <label class="patrol-param-field">
+              <span>每词抓取上限</span>
+              <input type="number" id="scrape-max" min="1" max="50" value="10" class="input-compact">
             </label>
-            <label class="inline-ctrl">
+            <label class="patrol-param-field">
               <span>采集账号</span>
               <select id="scrape-mode" class="input-compact">
                 <option value="single:Profile 1">主力账号</option>
               </select>
             </label>
-            <label class="inline-ctrl" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）">
-              <span>新岗 AI</span>
+            <label class="patrol-param-field" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）">
+              <span>新岗 AI 策略</span>
               <select id="patrol-auto-ai" class="input-compact">
                 <option value="false">关闭（按需手动）</option>
                 <option value="selective">仅精选高分自动</option>
@@ -174,18 +181,16 @@
             </label>
           </div>
 
-          <div class="filter-group">
-            <span class="filter-label">单词快采</span>
-            <input type="text" id="scrape-query" value="" placeholder="输入单个岗位词立即快采" aria-label="单关键词快采" class="input-compact input-kw-wide">
-            <button type="button" id="btn-scrape" class="btn btn-secondary btn-xs">立即快采</button>
-            <div class="drawer-tools-right">
-              <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden>批量测算通勤</button>
-              <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs">重算匹配分</button>
+          <div class="patrol-drawer-foot">
+            <span id="patrol-plan-hint" class="muted">将按已选关键词开始巡检</span>
+            <div class="patrol-drawer-actions">
+              <button type="button" id="btn-close-patrol-drawer" class="btn btn-ghost btn-xs">收起</button>
+              <button type="button" id="btn-patrol-run-drawer" class="btn btn-primary btn-xs">按此配置开始巡检</button>
             </div>
           </div>
         </div>
 
-        <!-- 抽屉 2：岗位列表筛选与排序（仅管已抓取岗位的查看与批量操作） -->
+        <!-- 抽屉 2：岗位列表筛选、排序与已有库批处理 -->
         <div id="filters-drawer" class="filters-drawer" hidden>
           <div class="filter-group">
             <span class="filter-label">列表筛选</span>
@@ -213,6 +218,8 @@
               </select>
             </label>
             <div class="drawer-tools-right">
+              <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden>批量测算通勤</button>
+              <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs">重算匹配分</button>
               <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs">多选批量投递</button>
               <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden>清空杂岗</button>
             </div>

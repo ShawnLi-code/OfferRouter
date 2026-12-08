@@ -95,6 +95,12 @@ const els = {
   customTagChips: document.getElementById("custom-tag-chips"),
   btnCalcCommute: document.getElementById("btn-calc-commute"),
   watchlistChips: document.getElementById("watchlist-chips"),
+  patrolKwCount: document.getElementById("patrol-kw-count"),
+  patrolPlanHint: document.getElementById("patrol-plan-hint"),
+  btnWatchlistAll: document.getElementById("btn-watchlist-all"),
+  btnWatchlistClear: document.getElementById("btn-watchlist-clear"),
+  btnClosePatrolDrawer: document.getElementById("btn-close-patrol-drawer"),
+  btnPatrolRunDrawer: document.getElementById("btn-patrol-run-drawer"),
   newWatchlistKw: document.getElementById("new-watchlist-kw"),
   btnAddWatchlist: document.getElementById("btn-add-watchlist"),
   btnSaveWatchlist: document.getElementById("btn-save-watchlist"),
@@ -284,11 +290,14 @@ function setWorkerBusy(busy, label = "") {
   els.workerStatusText.textContent = busy ? (label || "Ego 执行中") : "Ego 空闲";
   if (els.btnScrape) els.btnScrape.disabled = busy;
   if (els.btnPatrol) els.btnPatrol.disabled = busy;
+  if (els.btnPatrolRunDrawer) els.btnPatrolRunDrawer.disabled = busy || state.selectedWatchlist.size === 0;
   const stopTopBtn = document.getElementById("btn-stop-patrol");
   const stopSideBtn = document.getElementById("btn-cancel-task");
   if (stopTopBtn) stopTopBtn.hidden = !busy;
   if (stopSideBtn) stopSideBtn.hidden = !busy;
-}function showVerifyBanner(payload) {
+}
+
+function showVerifyBanner(payload) {
   state.pendingVerifySpaceId = payload.taskSpaceId || null;
   els.verifyTitle.textContent = `需要人工安全验证（TaskSpace #${payload.taskSpaceId ?? "-"} · 已自动暂停保护账号）`;
   els.verifyDesc.textContent = payload.message || "请在 Ego 浏览器完成验证后点击右侧恢复。";
@@ -445,6 +454,7 @@ els.btnToggleFilters?.addEventListener("click", () => {
 
 els.scrapeCity?.addEventListener("change", () => updatePatrolSummaryPill());
 els.scrapeMax?.addEventListener("change", () => updatePatrolSummaryPill());
+els.scrapeMax?.addEventListener("input", () => updatePatrolSummaryPill());
 els.patrolAutoAi?.addEventListener("change", async () => {
   const mode = els.patrolAutoAi.value;
   try {
@@ -761,15 +771,28 @@ function getUserCustomTags() {
 }
 
 function updatePatrolSummaryPill() {
-  if (!els.patrolSummaryPill) return;
   const cityOpt = els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim()
     || (state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name
     || "全国";
-  const kwCount = state.selectedWatchlist.size || state.watchlist.length;
-  const maxPer = Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10);
-  els.patrolSummaryPill.textContent = kwCount > 0
-    ? `${cityOpt} · ${kwCount}词 · 每词${maxPer}条`
-    : `${cityOpt} · 未设巡检词`;
+  const selectedCount = state.selectedWatchlist.size;
+  const totalCount = state.watchlist.length;
+  const maxPer = Math.max(1, Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10));
+  if (els.patrolSummaryPill) {
+    els.patrolSummaryPill.textContent = selectedCount > 0
+      ? `${cityOpt} · ${selectedCount}词 · 每词${maxPer}条`
+      : (totalCount > 0 ? `${cityOpt} · 未勾选巡检词` : `${cityOpt} · 未设巡检词`);
+  }
+  if (els.patrolKwCount) {
+    els.patrolKwCount.textContent = `已选 ${selectedCount} / ${totalCount}`;
+  }
+  if (els.patrolPlanHint) {
+    els.patrolPlanHint.textContent = selectedCount > 0
+      ? `本次将巡检「${cityOpt}」的 ${selectedCount} 个关键词，每词最多 ${maxPer} 条（上限约 ${selectedCount * maxPer} 条）`
+      : "请至少勾选 1 个巡检关键词后开始巡检";
+  }
+  if (els.btnPatrolRunDrawer) {
+    els.btnPatrolRunDrawer.disabled = selectedCount === 0 || Boolean(els.btnPatrol?.disabled);
+  }
 }
 
 // 自定义专题标签只在用户自己在设置里填了才出现；预设标签（语音/外呼等）不再展示。
@@ -875,28 +898,41 @@ function renderSidebarSummary() {
 }
 
 function renderWatchlistChips() {
-  els.watchlistChips.innerHTML = state.watchlist
-    .map((kw) => {
-      const active = state.selectedWatchlist.has(kw);
-      return `
-        <span class="watch-chip ${active ? "active" : ""}" data-toggle-kw="${esc(kw)}">
-          <span>${esc(kw)}</span>
-          <button type="button" class="chip-del" data-remove-kw="${esc(kw)}" aria-label="移除关键词">×</button>
-        </span>
-      `;
-    })
-    .join("");
+  if (!els.watchlistChips) return;
+  els.watchlistChips.innerHTML = state.watchlist.length
+    ? state.watchlist
+      .map((kw) => {
+        const active = state.selectedWatchlist.has(kw);
+        return `
+          <span class="watch-chip ${active ? "active" : ""}" data-toggle-kw="${esc(kw)}" role="checkbox" aria-checked="${active}" tabindex="0">
+            <span class="chip-check" aria-hidden="true">${active ? "✓" : ""}</span>
+            <span>${esc(kw)}</span>
+            <button type="button" class="chip-del" data-remove-kw="${esc(kw)}" aria-label="移除关键词">×</button>
+          </span>
+        `;
+      })
+      .join("")
+    : `<span class="muted">暂无巡检关键词，请在右上角输入并添加</span>`;
 
   els.watchlistChips.querySelectorAll("[data-toggle-kw]").forEach((el) => {
-    el.addEventListener("click", (e) => {
-      if (e.target.closest("[data-remove-kw]")) return;
+    const toggleKw = () => {
       const kw = el.dataset.toggleKw;
       if (state.selectedWatchlist.has(kw)) {
-        if (state.selectedWatchlist.size > 1) state.selectedWatchlist.delete(kw);
+        state.selectedWatchlist.delete(kw);
       } else {
         state.selectedWatchlist.add(kw);
       }
       renderWatchlistChips();
+    };
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("[data-remove-kw]")) return;
+      toggleKw();
+    });
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleKw();
+      }
     });
   });
 
@@ -4944,6 +4980,13 @@ els.btnAddWatchlist.addEventListener("click", () => {
   renderWatchlistChips();
 });
 
+els.newWatchlistKw?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    els.btnAddWatchlist?.click();
+  }
+});
+
 els.btnSaveWatchlist.addEventListener("click", async () => {
   await api("/api/settings", {
     method: "POST",
@@ -5209,11 +5252,33 @@ els.btnPatrol.addEventListener("click", async () => {
   }
 });
 
-els.btnScrape.addEventListener("click", async () => {
-  const query = els.scrapeQuery.value.trim() || state.watchlist[0] || "";
+els.btnWatchlistAll?.addEventListener("click", () => {
+  state.selectedWatchlist = new Set(state.watchlist);
+  renderWatchlistChips();
+});
+
+els.btnWatchlistClear?.addEventListener("click", () => {
+  state.selectedWatchlist.clear();
+  renderWatchlistChips();
+});
+
+els.btnClosePatrolDrawer?.addEventListener("click", () => {
+  if (els.patrolDrawer) els.patrolDrawer.hidden = true;
+  if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
+});
+
+els.btnPatrolRunDrawer?.addEventListener("click", () => {
+  if (state.selectedWatchlist.size === 0) return alert("请至少勾选 1 个巡检岗位词");
+  if (els.patrolDrawer) els.patrolDrawer.hidden = true;
+  if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
+  els.btnPatrol?.click();
+});
+
+els.btnScrape?.addEventListener("click", async () => {
+  const query = els.scrapeQuery?.value.trim() || state.watchlist[0] || "";
   if (!query) {
     alert("请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）");
-    els.scrapeQuery.focus();
+    els.scrapeQuery?.focus();
     return;
   }
   const modeVal = els.scrapeMode.value || "";
@@ -5241,10 +5306,10 @@ els.btnScrape.addEventListener("click", async () => {
   }
 });
 
-els.scrapeQuery.addEventListener("keydown", (e) => {
+els.scrapeQuery?.addEventListener("keydown", (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
-    els.btnScrape.click();
+    els.btnScrape?.click();
   }
 });
 
