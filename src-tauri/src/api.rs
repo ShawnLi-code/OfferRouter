@@ -8,19 +8,23 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::commute::calc_amap_commute_for_jobs;
 use crate::db::{
     now_iso, normalize_company_name, today_date_str, Database, JobFilter, DEFAULT_DAILY_LIMIT,
     DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
 };
 use crate::ego::{
-    baidu_city_code, build_boss_search_url, build_commute_payload_and_calc, check_ego_environment,
+    build_boss_search_url, check_ego_environment,
     extract_boss_encrypt_job_id, make_search_intel_placeholder, normalize_parsed_resume,
     parse_marked_json, run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager,
-    DELIVER_BOSS_JS, ENRICH_COMMUTE_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS,
+    DELIVER_BOSS_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS,
     OPEN_BOSS_JOB_JS, RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML,
     SCRAPE_BOSS_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
 };
-use crate::llm::{enrich_job_with_llm, fetch_models, is_llm_configured, test_llm_connection};
+use crate::llm::{
+    analyze_job_with_llm, enrich_job_with_llm, fetch_models, generate_greeting_with_llm,
+    is_llm_configured, refine_company_intel_with_llm, test_llm_connection,
+};
 use crate::matcher::{
     is_voice_outbound_job, match_resume_to_job, pick_greeting_by_template_style,
 };
@@ -248,105 +252,27 @@ fn is_likely_outsource_job(job: &Value) -> bool {
     od_re.is_match(&cleaned)
 }
 
-async fn enrich_stored_job(
+fn normalize_ai_scope(raw: Option<&str>) -> &'static str {
+    match raw.unwrap_or("all").trim().to_ascii_lowercase().as_str() {
+        "intel" | "company" | "company_intel" => "intel",
+        "analysis" | "match" | "score" => "analysis",
+        "greeting" | "greet" => "greeting",
+        _ => "all",
+    }
+}
+
+fn finalize_company_report_into_intel(
     state: &AppState,
     job: &Value,
-    run_web_search: bool,
-    force_intel_refresh: bool,
-) -> Result<Value, String> {
-    let total_started = std::time::Instant::now();
-    let settings = state.db.get_settings();
-    if !is_llm_configured(&settings) {
-        return Err("请先在设置中配置 AI 模型".to_string());
-    }
-    let resume = state.db.get_primary_resume();
-    let company_name = job
-        .get("company_name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    let normalized = job
-        .get("normalized_company")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| normalize_company_name(&company_name));
-
-    let cached_fresh = if force_intel_refresh {
-        None
-    } else {
-        state.db.get_fresh_company_report(&normalized, 7 * 24 * 60 * 60)
-    };
-    // 只有带真实检索来源的 LLM 报告才算有效背调缓存；仅用 Boss 原生信息生成的报告
-    // 不能阻止用户下次勾选联网检索。
-    let cache_is_llm = cached_fresh
-        .as_ref()
-        .map(|r| {
-            r.get("generated_by").and_then(|v| v.as_str()) == Some("llm")
-                && r.get("sources")
-                    .and_then(|v| v.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false)
-        })
-        .unwrap_or(false);
-    let should_fetch_web = run_web_search && (force_intel_refresh || !cache_is_llm);
-
-    let mut intel = job
-        .get("intel_json")
-        .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
-        .cloned()
-        .or_else(|| state.db.get_company_intel(&company_name))
-        .unwrap_or_else(|| {
-            crate::ego::make_search_intel_placeholder(&company_name)
-        });
-    let mut fetched_web = false;
-    if should_fetch_web && !company_name.is_empty() {
-        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
-        let pid = get_active_profile_id(&state.db);
-        state.log_event(
-            &format!("正在为「{company_name}」抓取企业背景与真实口碑片段..."),
-            "info",
-        );
-        let intel_map = search_companies_intel_via_ego(
-            &state.slots,
-            custom_bin,
-            &[company_name.clone()],
-            &pid,
-            |line| state.log_event(line, "info"),
-        )
-        .await;
-        if let Some(found) = intel_map.get(&company_name) {
-            let _ = state.db.upsert_company_intel(found);
-            intel = found.clone();
-            fetched_web = true;
-        } else {
-            intel["search_status"] = json!("SKIPPED");
-        }
-    }
-    if let Some(report) = cached_fresh {
-        let current_ready = intel
-            .pointer("/company_report/generated_by")
-            .and_then(|v| v.as_str())
-            == Some("llm");
-        if !current_ready {
-            intel["company_report"] = report;
-        }
-    }
-
-    let llm_started = std::time::Instant::now();
-    let llm_res = enrich_job_with_llm(job, &resume, Some(&intel), &settings).await;
-    let llm_elapsed_ms = llm_started.elapsed().as_millis() as i64;
-    if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
-        return Err(llm_res
-            .get("error")
-            .and_then(|v| v.as_str())
-            .unwrap_or("AI 深度分析失败")
-            .to_string());
-    }
-
-    let mut report = normalize_company_report(llm_res.get("company_report"), "llm");
+    intel: &mut Value,
+    raw_report: Option<&Value>,
+    company_name: &str,
+    normalized: &str,
+    fetched_web: bool,
+    used_model: &str,
+    elapsed_ms: i64,
+) -> (Value, usize) {
+    let mut report = normalize_company_report(raw_report, "llm");
     let allowed_urls: std::collections::HashSet<String> = intel
         .get("snippets")
         .and_then(|v| v.as_array())
@@ -382,8 +308,19 @@ async fn enrich_stored_job(
         .map(|a| a.is_empty())
         .unwrap_or(true)
     {
-        report["sources"] = build_raw_company_report(job, Some(&intel))["sources"].clone();
+        report["sources"] = build_raw_company_report(job, Some(intel))["sources"].clone();
     }
+    let sources_count = report
+        .get("sources")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    report["ai_model"] = json!(used_model);
+    report["ai_elapsed_ms"] = json!(elapsed_ms);
+    report["web_searched"] = json!(fetched_web);
+    report["sources_count"] = json!(sources_count);
+    report["updated_at"] = json!(now_iso());
+
     intel["company_report"] = report.clone();
     intel["company_name"] = json!(company_name);
     intel["normalized_company"] = json!(normalized);
@@ -392,17 +329,298 @@ async fn enrich_stored_job(
     } else {
         state
             .db
-            .get_company_intel(&company_name)
+            .get_company_intel(company_name)
             .and_then(|v| v.get("searched_at").and_then(|s| s.as_str()).map(String::from))
             .unwrap_or_else(now_iso)
     });
-    let _ = state.db.upsert_company_intel(&intel);
+    let _ = state.db.upsert_company_intel(intel);
+    (report, sources_count)
+}
 
+async fn enrich_stored_job(
+    state: &AppState,
+    job: &Value,
+    run_web_search: bool,
+    force_intel_refresh: bool,
+    scope: &str,
+) -> Result<Value, String> {
+    let total_started = std::time::Instant::now();
+    let eff_scope = normalize_ai_scope(Some(scope));
+    let settings = state.db.get_settings();
+    if !is_llm_configured(&settings) {
+        return Err("请先在设置中配置 AI 模型".to_string());
+    }
+    let resume = state.db.get_primary_resume();
+    let company_name = job
+        .get("company_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let normalized = job
+        .get("normalized_company")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| normalize_company_name(&company_name));
+
+    let cached_fresh = if force_intel_refresh {
+        None
+    } else {
+        state.db.get_fresh_company_report(&normalized, 7 * 24 * 60 * 60)
+    };
+    let cache_is_llm = cached_fresh
+        .as_ref()
+        .map(|r| {
+            r.get("generated_by").and_then(|v| v.as_str()) == Some("llm")
+                && r.get("sources")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    let should_fetch_web = (eff_scope == "intel" || eff_scope == "all")
+        && run_web_search
+        && (force_intel_refresh || !cache_is_llm);
+
+    let mut intel = job
+        .get("intel_json")
+        .filter(|v| v.as_object().map(|o| !o.is_empty()).unwrap_or(false))
+        .cloned()
+        .or_else(|| state.db.get_company_intel(&company_name))
+        .unwrap_or_else(|| crate::ego::make_search_intel_placeholder(&company_name));
+    let mut fetched_web = false;
+    if should_fetch_web && !company_name.is_empty() {
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let pid = get_active_profile_id(&state.db);
+        state.log_event(
+            &format!("正在为「{company_name}」抓取企业背景与真实口碑片段..."),
+            "info",
+        );
+        let intel_map = search_companies_intel_via_ego(
+            &state.slots,
+            custom_bin,
+            &[company_name.clone()],
+            &pid,
+            |line| state.log_event(line, "info"),
+        )
+        .await;
+        if let Some(found) = intel_map.get(&company_name) {
+            let _ = state.db.upsert_company_intel(found);
+            intel = found.clone();
+            fetched_web = true;
+        } else {
+            intel["search_status"] = json!("SKIPPED");
+        }
+    }
+    if let Some(report) = cached_fresh {
+        let current_ready = intel
+            .pointer("/company_report/generated_by")
+            .and_then(|v| v.as_str())
+            == Some("llm");
+        if !current_ready {
+            intel["company_report"] = report;
+        }
+    }
+
+    let job_id = job.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
     let mut match_obj = job
         .get("match")
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+
+    // SCOPE 1: 仅企业背调 AI 提炼（绝不修改评分、招呼语与追问）
+    if eff_scope == "intel" {
+        let llm_res = refine_company_intel_with_llm(job, Some(&intel), &settings).await;
+        if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(llm_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("AI 企业背调提炼失败")
+                .to_string());
+        }
+        let used_model = llm_res
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let elapsed_ms = total_started.elapsed().as_millis() as i64;
+        let (report, _sources_count) = finalize_company_report_into_intel(
+            state,
+            job,
+            &mut intel,
+            llm_res.get("company_report"),
+            &company_name,
+            &normalized,
+            fetched_web,
+            &used_model,
+            elapsed_ms,
+        );
+        let mut patch = Map::new();
+        patch.insert(
+            "intel_summary".into(),
+            json!(report.get("business").and_then(|v| v.as_str()).unwrap_or("")),
+        );
+        patch.insert("intel_json".into(), intel);
+        return state
+            .db
+            .update_job_fields(job_id, &patch)
+            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+    }
+
+    // SCOPE 2: 仅 AI 定制打招呼语（绝不修改评分、追问与企业背调）
+    if eff_scope == "greeting" {
+        let llm_res = generate_greeting_with_llm(job, &resume, Some(&intel), &settings).await;
+        if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(llm_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("AI 生成招呼语失败")
+                .to_string());
+        }
+        let used_model = llm_res
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let greeting_out = llm_res
+            .get("greeting")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let elapsed_ms = total_started.elapsed().as_millis() as i64;
+        match_obj.insert(
+            "ai_greeting_fact_guard".to_string(),
+            llm_res
+                .get("greeting_fact_guard")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        );
+        match_obj.insert(
+            "ai_greeting_generated".to_string(),
+            json!(!greeting_out.trim().is_empty()),
+        );
+        match_obj.insert("ai_greeting_model".to_string(), json!(used_model));
+        match_obj.insert("ai_greeting_updated_at".to_string(), json!(now_iso()));
+        match_obj.insert("ai_greeting_elapsed_ms".to_string(), json!(elapsed_ms));
+
+        let mut patch = Map::new();
+        if !greeting_out.trim().is_empty() {
+            patch.insert("custom_greeting".into(), json!(greeting_out));
+        }
+        patch.insert("match".into(), Value::Object(match_obj));
+        return state
+            .db
+            .update_job_fields(job_id, &patch)
+            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+    }
+
+    // Preserve pre-AI rule score so UI can always show "初筛 X 分 vs AI Y 分" side by side
+    if !match_obj.contains_key("rule_score") {
+        let was_ai = match_obj.get("ai_enriched").and_then(|v| v.as_bool()).unwrap_or(false);
+        let baseline = if !was_ai {
+            job.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+        } else {
+            let re_rule = match_resume_to_job(job, &resume, &settings);
+            re_rule.get("match_score").and_then(|v| v.as_i64()).unwrap_or(0)
+        };
+        match_obj.insert("rule_score".to_string(), json!(baseline));
+    }
+
+    // SCOPE 3: 仅 AI 岗位深度评估 + 3 条追问（绝不覆写招呼语或企业背调）
+    if eff_scope == "analysis" {
+        let llm_started = std::time::Instant::now();
+        let llm_res = analyze_job_with_llm(job, &resume, Some(&intel), &settings).await;
+        let llm_elapsed_ms = llm_started.elapsed().as_millis() as i64;
+        if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(llm_res
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("AI 深度分析失败")
+                .to_string());
+        }
+        let used_model = llm_res
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
+            .unwrap_or("")
+            .to_string();
+        let probe_count = llm_res
+            .get("probe_questions")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let matched_pts = llm_res.get("matched_points").cloned().unwrap_or(json!([]));
+        let gap_pts = llm_res.get("gap_points").cloned().unwrap_or(json!([]));
+        match_obj.insert("ai_enriched".to_string(), json!(true));
+        if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
+            match_obj.insert("ai_score".to_string(), json!(sc));
+        }
+        match_obj.insert("ai_match_reason".to_string(), llm_res.get("match_reason").cloned().unwrap_or(json!("")));
+        match_obj.insert("ai_verdict".to_string(), llm_res.get("match_verdict").cloned().unwrap_or(json!("")));
+        match_obj.insert("ai_probe_questions".to_string(), llm_res.get("probe_questions").cloned().unwrap_or(json!([])));
+        match_obj.insert("matched_points".to_string(), matched_pts.clone());
+        match_obj.insert("ai_hits".to_string(), matched_pts);
+        match_obj.insert("gap_points".to_string(), gap_pts.clone());
+        match_obj.insert("ai_concerns".to_string(), gap_pts);
+        match_obj.insert("ai_rubric".to_string(), llm_res.get("rubric").cloned().unwrap_or(json!({})));
+        match_obj.insert("used_llm".to_string(), json!(true));
+        match_obj.insert("llm_refined".to_string(), json!(true));
+        match_obj.insert("ai_model".to_string(), json!(used_model));
+        match_obj.insert("ai_updated_at".to_string(), json!(now_iso()));
+        match_obj.insert("ai_elapsed_ms".to_string(), json!(total_started.elapsed().as_millis() as i64));
+        match_obj.insert("ai_llm_elapsed_ms".to_string(), json!(llm_elapsed_ms));
+        match_obj.insert("ai_probe_count".to_string(), json!(probe_count));
+
+        let mut patch = Map::new();
+        patch.insert(
+            "match_score".into(),
+            llm_res.get("match_score").cloned().unwrap_or(json!(job.get("match_score").cloned().unwrap_or(json!(0)))),
+        );
+        patch.insert("match".into(), Value::Object(match_obj));
+        return state
+            .db
+            .update_job_fields(job_id, &patch)
+            .map(|updated| updated.unwrap_or_else(|| job.clone()));
+    }
+
+    // SCOPE 4 ("all"): 兼容全量一次分析（用于新岗自动分析开关与旧调用）
+    let llm_started = std::time::Instant::now();
+    let llm_res = enrich_job_with_llm(job, &resume, Some(&intel), &settings).await;
+    let llm_elapsed_ms = llm_started.elapsed().as_millis() as i64;
+    if llm_res.get("used_llm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(llm_res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("AI 深度分析失败")
+            .to_string());
+    }
+    let used_model = llm_res
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
+        .unwrap_or("")
+        .to_string();
+    let total_elapsed_ms = total_started.elapsed().as_millis() as i64;
+    let (report, sources_count) = finalize_company_report_into_intel(
+        state,
+        job,
+        &mut intel,
+        llm_res.get("company_report"),
+        &company_name,
+        &normalized,
+        fetched_web,
+        &used_model,
+        total_elapsed_ms,
+    );
+
     match_obj.insert("ai_enriched".to_string(), json!(true));
     if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
         match_obj.insert("ai_score".to_string(), json!(sc));
@@ -438,13 +656,6 @@ async fn enrich_stored_job(
     );
     match_obj.insert("used_llm".to_string(), json!(true));
     match_obj.insert("llm_refined".to_string(), json!(true));
-    let used_model = llm_res
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| settings.get("llm_model").map(|s| s.as_str()))
-        .unwrap_or("")
-        .to_string();
     let greeting_out = llm_res
         .get("greeting")
         .and_then(|v| v.as_str())
@@ -454,12 +665,6 @@ async fn enrich_stored_job(
         .and_then(|v| v.as_array())
         .map(|a| a.len())
         .unwrap_or(0);
-    let sources_count = report
-        .get("sources")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    let total_elapsed_ms = total_started.elapsed().as_millis() as i64;
     let ai_updated_at = now_iso();
     match_obj.insert("ai_model".to_string(), json!(used_model));
     match_obj.insert("ai_updated_at".to_string(), json!(ai_updated_at));
@@ -468,6 +673,8 @@ async fn enrich_stored_job(
     match_obj.insert("ai_web_searched".to_string(), json!(fetched_web));
     match_obj.insert("ai_web_sources_count".to_string(), json!(sources_count));
     match_obj.insert("ai_greeting_generated".to_string(), json!(!greeting_out.trim().is_empty()));
+    match_obj.insert("ai_greeting_model".to_string(), json!(used_model));
+    match_obj.insert("ai_greeting_updated_at".to_string(), json!(ai_updated_at));
     match_obj.insert("ai_probe_count".to_string(), json!(probe_count));
     match_obj.insert("ai_intel_refined".to_string(), json!(true));
 
@@ -491,7 +698,7 @@ async fn enrich_stored_job(
     patch.insert("intel_json".into(), intel);
     state
         .db
-        .update_job_fields(job.get("id").and_then(|v| v.as_i64()).unwrap_or(0), &patch)
+        .update_job_fields(job_id, &patch)
         .map(|updated| updated.unwrap_or_else(|| job.clone()))
 }
 
@@ -592,7 +799,9 @@ async fn score_and_store_job(
         == Some(true)
     {
         for key in [
+            "rule_score",
             "ai_enriched",
+            "ai_score",
             "ai_match_reason",
             "ai_verdict",
             "ai_probe_questions",
@@ -607,6 +816,9 @@ async fn score_and_store_job(
             "ai_web_searched",
             "ai_web_sources_count",
             "ai_greeting_generated",
+            "ai_greeting_model",
+            "ai_greeting_updated_at",
+            "ai_greeting_elapsed_ms",
             "ai_probe_count",
             "ai_intel_refined",
         ] {
@@ -655,7 +867,7 @@ async fn score_and_store_job(
         _ => false,
     };
     if is_pass && llm_ready && (use_llm || (is_new && should_auto_enrich)) {
-        match enrich_stored_job(state, &stored, false, false).await {
+        match enrich_stored_job(state, &stored, false, false, "all").await {
             Ok(enriched) => stored = enriched,
             Err(e) => state.log_event(&format!("AI 深度分析未完成：{e}"), "warn"),
         }
@@ -679,7 +891,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
 
     let mut masked_settings = Map::new();
     for (k, v) in &settings {
-        if k == "llm_api_key" {
+        if k == "llm_api_key" || k == "amap_api_key" {
             masked_settings.insert(
                 k.clone(),
                 json!(if v.is_empty() { "" } else { "******" }),
@@ -692,7 +904,12 @@ pub fn build_state_payload(state: &AppState) -> Value {
         .get("llm_api_key")
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
+    let has_amap_key = settings
+        .get("amap_api_key")
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     masked_settings.insert("has_llm_key".to_string(), json!(has_llm_key));
+    masked_settings.insert("has_amap_key".to_string(), json!(has_amap_key));
 
     let all_jobs = state.db.get_jobs_for_state();
     let smart_tags_raw = settings
@@ -1597,6 +1814,11 @@ pub async fn dispatch(
                     patch.remove("llm_api_key");
                 }
             }
+            if let Some(Value::String(k)) = patch.get("amap_api_key") {
+                if k == "******" {
+                    patch.remove("amap_api_key");
+                }
+            }
             if let Some(quick) = patch.get("user_quick_greetings").cloned() {
                 patch.insert(
                     "user_quick_greetings".into(),
@@ -2277,8 +2499,6 @@ pub async fn dispatch(
         if candidates.is_empty() {
             return ApiResponse::ok(json!({ "ok": true, "updated": 0, "state": build_state_payload(&state) }));
         }
-        let pid = get_active_profile_id(&state.db);
-        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
         let commute_mode = body
             .get("commuteMode")
             .and_then(|v| v.as_str())
@@ -2294,37 +2514,32 @@ pub async fn dispatch(
             "drive" => "驾车",
             _ => "地铁/公交",
         };
-        let run_res = run_ego_script_in_slot(
-            &state.slots,
-            &pid,
-            &format!("测算{mode_label}通勤（{} 个岗位）", candidates.len()),
-            "PATROL",
-            custom_bin,
-            ENRICH_COMMUTE_JS,
-            json!({
-                "profileId": pid,
-                "jobs": candidates,
-                "homeAddress": home_address,
-                "homeCity": eff_home_city,
-                "defaultCityCode": baidu_city_code(&eff_home_city),
-                "commuteMode": commute_mode,
-                "fetchMissing": body.get("fetchMissingAddress").and_then(|v| v.as_bool()).unwrap_or(true),
-            }),
-            (90u64).max((candidates.len() as u64) * 12),
-            |l| state.log_event(l, "info"),
-        ).await;
-
-        let Ok((combined, _, _)) = run_res else {
-            return ApiResponse::err(500, run_res.unwrap_err());
-        };
-        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "items": [] }));
-        let home_resolved = parsed
-            .pointer("/homePt/addr")
-            .or_else(|| parsed.pointer("/homePt/name"))
+        let amap_key = body
+            .get("amap_api_key")
             .and_then(|v| v.as_str())
-            .unwrap_or(home_address);
-        let raw_items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let enriched = build_commute_payload_and_calc(&raw_items, home_address, home_resolved, commute_mode);
+            .filter(|s| !s.trim().is_empty() && s.trim() != "******")
+            .or_else(|| settings.get("amap_api_key").map(|s| s.as_str()))
+            .unwrap_or("")
+            .trim();
+        if amap_key.is_empty() {
+            return ApiResponse::err_payload(
+                400,
+                json!({
+                    "ok": false,
+                    "requires_amap_key": true,
+                    "error": "百度地图网页端已启用验证码拦截，请在「偏好设置 → 通勤」填写免费的高德地图 Web 服务 Key（个人每天 5,000 次免费），或直接点击「高德 / 百度看路线」查看实时路线。"
+                }),
+            );
+        }
+        let batch_slice: Vec<Value> = candidates.into_iter().take(40).collect();
+        state.log_event(
+            &format!("正在使用高德官方 API 批量测算{mode_label}通勤（{} 个岗位）...", batch_slice.len()),
+            "info",
+        );
+        let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, &eff_home_city, commute_mode, &batch_slice).await {
+            Ok((_home_resolved, list)) => list,
+            Err(e) => return ApiResponse::err(502, e),
+        };
         for item in &enriched {
             let jid = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let mut patch = Map::new();
@@ -2340,7 +2555,7 @@ pub async fn dispatch(
             patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
             let _ = state.db.update_job_fields(jid, &patch);
         }
-        return ApiResponse::ok(json!({ "ok": true, "updated": enriched.len(), "state": build_state_payload(&state) }));
+        return ApiResponse::ok(json!({ "ok": true, "updated": enriched.len(), "provider": "amap", "state": build_state_payload(&state) }));
     }
 
     // Platform & Sync Event routes
@@ -2576,8 +2791,6 @@ pub async fn dispatch(
                 .or_else(|| settings.get("search_city_name").map(|s| s.as_str()))
                 .unwrap_or("广州").replace("全国", "").trim().to_string();
             let eff_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
-            let pid = get_active_profile_id(&state.db);
-            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
             let commute_mode = body
                 .get("commuteMode")
                 .and_then(|v| v.as_str())
@@ -2588,42 +2801,42 @@ pub async fn dispatch(
                 "drive" => "drive",
                 _ => "transit",
             };
-            let wa_missing = job.get("work_address").and_then(|v| v.as_str()).unwrap_or("").is_empty();
-            let run_res = run_ego_script_in_slot(
-                &state.slots,
-                &pid,
-                &format!("测算单岗通勤（{}）", job.get("company_name").and_then(|v| v.as_str()).unwrap_or("")),
-                "INTERACTIVE",
-                custom_bin,
-                ENRICH_COMMUTE_JS,
-                json!({
-                    "profileId": pid,
-                    "jobs": [job],
-                    "homeAddress": home_address,
-                    "homeCity": eff_city,
-                    "defaultCityCode": baidu_city_code(&eff_city),
-                    "commuteMode": commute_mode,
-                    "fetchMissing": wa_missing || body.get("forceAddress").and_then(|v| v.as_bool()).unwrap_or(false),
-                }),
-                60,
-                |l| state.log_event(l, "info"),
-            ).await;
-            let Ok((combined, _, _)) = run_res else {
-                return ApiResponse::err(500, run_res.unwrap_err());
+            let amap_key = body
+                .get("amap_api_key")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty() && s.trim() != "******")
+                .or_else(|| settings.get("amap_api_key").map(|s| s.as_str()))
+                .unwrap_or("")
+                .trim();
+            if amap_key.is_empty() {
+                return ApiResponse::err_payload(
+                    400,
+                    json!({
+                        "ok": false,
+                        "requires_amap_key": true,
+                        "error": "百度地图网页端已启用验证码拦截，请在「偏好设置 → 通勤」填写免费的高德地图 Web 服务 Key（个人每天 5,000 次免费），或直接点击「高德 / 百度看路线」查看实时路线。"
+                    }),
+                );
+            }
+            let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, &eff_city, commute_mode, std::slice::from_ref(&job)).await {
+                Ok((_home_resolved, list)) => list,
+                Err(e) => return ApiResponse::err(502, e),
             };
-            let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "items": [] }));
-            let home_resolved = parsed.pointer("/homePt/addr").or_else(|| parsed.pointer("/homePt/name")).and_then(|v| v.as_str()).unwrap_or(home_address);
-            let items = parsed.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let enriched = build_commute_payload_and_calc(&items, home_address, home_resolved, commute_mode);
             if let Some(item) = enriched.first() {
                 let mut patch = Map::new();
                 if let Some(wa) = item.get("work_address").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                     patch.insert("work_address".into(), json!(wa));
                 }
+                if let Some(lng) = item.get("longitude").and_then(|v| v.as_f64()) {
+                    patch.insert("longitude".into(), json!(lng));
+                }
+                if let Some(lat) = item.get("latitude").and_then(|v| v.as_f64()) {
+                    patch.insert("latitude".into(), json!(lat));
+                }
                 patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
                 let _ = state.db.update_job_fields(id, &patch);
             }
-            return ApiResponse::ok(json!({ "ok": true, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state) }));
+            return ApiResponse::ok(json!({ "ok": true, "provider": "amap", "job": state.db.get_job_by_id(id), "state": build_state_payload(&state) }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/override-filter$").unwrap().captures(&pathname) {
@@ -2660,13 +2873,25 @@ pub async fn dispatch(
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
             let pid = get_active_profile_id(&state.db);
+            let prev_report = job
+                .pointer("/intel_json/company_report")
+                .filter(|r| r.get("generated_by").and_then(|v| v.as_str()) == Some("llm"))
+                .cloned();
             let intel_map = search_companies_intel_via_ego(&state.slots, custom_bin, &[cname.to_string()], &pid, |l| state.log_event(l, "info")).await;
-            if let Some(found) = intel_map.get(cname) {
-                let _ = state.db.upsert_company_intel(found);
-            } else {
-                let _ = state.db.upsert_company_intel(&make_search_intel_placeholder(cname));
+            let mut next_intel = intel_map
+                .get(cname)
+                .cloned()
+                .unwrap_or_else(|| make_search_intel_placeholder(cname));
+            if let Some(rep) = prev_report {
+                next_intel["company_report"] = rep;
             }
-            let updated = score_and_store_job(&state, &job, false, false).await.unwrap_or(job);
+            let _ = state.db.upsert_company_intel(&next_intel);
+            let mut patch = Map::new();
+            patch.insert("intel_json".into(), next_intel.clone());
+            if let Some(sum) = next_intel.get("summary").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                patch.insert("intel_summary".into(), json!(sum));
+            }
+            let updated = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(job);
             return ApiResponse::ok(json!({ "ok": true, "job": updated, "state": build_state_payload(&state) }));
         }
 
@@ -2694,9 +2919,11 @@ pub async fn dispatch(
                 .get("forceIntelRefresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            return match enrich_stored_job(&state, &job, run_web_search, force_intel_refresh).await {
+            let scope = normalize_ai_scope(body.get("scope").and_then(|v| v.as_str()));
+            return match enrich_stored_job(&state, &job, run_web_search, force_intel_refresh, scope).await {
                 Ok(updated) => ApiResponse::ok(json!({
                     "ok": true,
+                    "scope": scope,
                     "job": updated,
                     "state": build_state_payload(&state)
                 })),

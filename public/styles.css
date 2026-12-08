@@ -2326,6 +2326,85 @@ dialog:has(.modal-shell-lg) { max-width: min(860px, 94vw); }
 }
 .eval-commute-val { color: var(--text-muted); }
 .eval-commute-val.is-ready { color: var(--accent-teal); font-weight: 600; }
+.commute-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: none;
+}
+.commute-inline-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  background: var(--yellow-bg);
+  color: var(--yellow-fg);
+}
+.commute-inline-hint .btn-text {
+  color: var(--accent-teal);
+  font-weight: 600;
+}
+
+/* 独立 AI 生成结果专属卡片（与原始初筛/原始工商资料视觉彻底区分） */
+.insp-ai-card {
+  padding: 14px 16px;
+  gap: 10px;
+  border-color: light-dark(rgba(37, 99, 235, 0.24), rgba(96, 165, 250, 0.30));
+  background: light-dark(
+    linear-gradient(180deg, rgba(37, 99, 235, 0.03) 0%, #ffffff 64px),
+    linear-gradient(180deg, rgba(96, 165, 250, 0.07) 0%, #171a21 64px)
+  );
+  box-shadow: inset 3px 0 0 var(--accent-teal);
+}
+.insp-ai-card-empty {
+  padding: 10px 14px;
+  border-style: dashed;
+  box-shadow: none;
+  background: light-dark(rgba(37, 99, 235, 0.025), rgba(96, 165, 250, 0.05));
+}
+.insp-ai-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+.insp-ai-empty-copy {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  min-width: 0;
+  flex: 1;
+}
+.delta-pill {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+}
+.delta-pill.is-up { color: var(--green-fg); background: var(--green-bg); }
+.delta-pill.is-down { color: var(--yellow-fg); background: var(--yellow-bg); }
+.eval-chip-label.is-ai { color: var(--accent-teal); }
+.eval-chip.is-ai-hit {
+  background: light-dark(rgba(37, 99, 235, 0.07), rgba(96, 165, 250, 0.14));
+  color: light-dark(#1e40af, #bfdbfe);
+  border: 1px solid light-dark(rgba(37, 99, 235, 0.16), rgba(96, 165, 250, 0.24));
+  font-weight: 500;
+}
+.ai-probes-sub {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-line);
+}
 
 /* 卡片 3：结构化岗位 JD 卡 */
 .insp-jd-card {

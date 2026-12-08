@@ -40,6 +40,7 @@ const state = {
   aiTaskByJob: new Map(), // jobId -> { kind, title, model, steps, stepIdx, startedAt, timerId }
   aiReceiptByJob: new Map(), // jobId -> { title, model, elapsedMs, updatedAt, items: [{label, target, kind}] }
   justUpdatedByJob: new Map(), // jobId -> Set<sectionKey>
+  prevGreetingByJob: new Map(), // jobId -> previous greeting string before AI overwrite
   expandedJdIds: new Set(),
   followupAiTimerId: null,
   funnelTab: "drill", // "drill" | "platforms" | "blacklist"
@@ -1777,35 +1778,24 @@ function isPlaceholderText(s) {
   return !t || t.includes("需配置 AI 模型") || t.includes("未知（未查到") || t === "未知";
 }
 
-function renderIntelTabHtml(job, intel, llmConfigured) {
+function buildCommuteMapLinks(homeAddr, homeCity, destAddr, destCity, mode = "transit") {
+  const fromText = [homeCity && !String(homeAddr || "").includes(homeCity) ? homeCity : "", homeAddr || ""].filter(Boolean).join("");
+  const toText = [destCity && !String(destAddr || "").includes(destCity) ? destCity : "", destAddr || ""].filter(Boolean).join("");
+  const amapMode = mode === "drive" ? "car" : (mode === "bike" ? "ride" : "bus");
+  const baiduMode = mode === "drive" ? "driving" : (mode === "bike" ? "riding" : "transit");
+  const region = destCity || homeCity || "";
+  return {
+    amapUrl: `https://uri.amap.com/navigation?from=,,${encodeURIComponent(fromText)}&to=,,${encodeURIComponent(toText)}&mode=${amapMode}&src=OfferRouter`,
+    baiduUrl: `https://api.map.baidu.com/direction?origin=${encodeURIComponent(fromText)}&destination=${encodeURIComponent(toText)}&mode=${baiduMode}&region=${encodeURIComponent(region)}&output=html&src=OfferRouter`,
+  };
+}
+
+function renderIntelTabHtml(job, intel, llmConfigured, isAiRunning = false) {
   const report = intel?.company_report && typeof intel.company_report === "object" ? intel.company_report : {};
   const credit = intel?.credit || {};
   const reputation = intel?.reputation || {};
   const registered = String(intel?.registered_name || "").trim();
   const welfareTags = getWelfareTags(job);
-  const business = report.business || job.company_intro || job.industry || "";
-  const profitability = report.profitability || job.financing || "";
-  const teamParts = [report.team_size, !report.team_size ? job.scale : "", credit.insured_count != null && !String(report.team_size || "").includes("参保") ? `工商参保 ${credit.insured_count} 人` : ""]
-    .map((x) => String(x || "").trim()).filter(Boolean);
-  const rawSchedule = [report.work_schedule, job.work_time_hint].map((x) => String(x || "").trim()).find(Boolean) || "";
-  const rawWelfare = String(report.welfare || "").trim();
-  const schedule = isPlaceholderText(rawSchedule) ? "" : rawSchedule;
-  const welfare = isPlaceholderText(rawWelfare) ? "" : rawWelfare;
-  const dedupedWelfareText = (welfare && welfare !== schedule) ? welfare : "";
-  const hasRealWelfare = Boolean(schedule || dedupedWelfareText || welfareTags.length);
-
-  const positiveTags = [
-    ...(Array.isArray(reputation.positive_tags) ? reputation.positive_tags : []),
-    ...(Array.isArray(report.highlights) ? report.highlights : []),
-  ]
-    .map((v) => String(v || "").trim())
-    .filter((v, i, arr) => v && arr.indexOf(v) === i);
-  const redFlags = [
-    ...(Array.isArray(report.red_flags) ? report.red_flags : []),
-    ...(Array.isArray(reputation.negative_tags) ? reputation.negative_tags : []),
-  ]
-    .map((v) => String(v || "").trim())
-    .filter((v, i, arr) => v && arr.indexOf(v) === i);
   const lookup = registered || job.company_name || "";
   const intro = String(job.company_intro || "").trim();
 
@@ -1818,15 +1808,41 @@ function renderIntelTabHtml(job, intel, llmConfigured) {
     .filter((s) => s?.url && !/背调\s*OR\s*背景调查|百度图片/i.test(`${s.title || ""} ${s.url || ""}`));
   const isAiReport = report.generated_by === "llm";
 
+  // Raw facts (before AI): strictly from Boss native metadata + public credit/reputation scraping
+  const rawTeamParts = [
+    job.scale,
+    credit.insured_count != null ? `工商参保 ${credit.insured_count} 人` : "",
+  ].map((x) => String(x || "").trim()).filter(Boolean);
+  const rawNegTags = (Array.isArray(reputation.negative_tags) ? reputation.negative_tags : [])
+    .map((v) => String(v || "").trim()).filter(Boolean);
+  const rawPosTags = (Array.isArray(reputation.positive_tags) ? reputation.positive_tags : [])
+    .map((v) => String(v || "").trim()).filter(Boolean);
+
+  // AI-refined fields (after AI): strictly from report generated_by === "llm"
+  const aiBusiness = isPlaceholderText(report.business) ? "" : String(report.business || "").trim();
+  const aiProfit = isPlaceholderText(report.profitability) ? "" : String(report.profitability || "").trim();
+  const aiTeam = isPlaceholderText(report.team_size) ? "" : String(report.team_size || "").trim();
+  const aiSchedule = isPlaceholderText(report.work_schedule) ? "" : String(report.work_schedule || "").trim();
+  const aiWelfare = isPlaceholderText(report.welfare) ? "" : String(report.welfare || "").trim();
+  const aiWelfareCombined = [aiSchedule, aiWelfare && aiWelfare !== aiSchedule ? aiWelfare : ""].filter(Boolean).join(" · ");
+  const aiHighlights = (Array.isArray(report.highlights) ? report.highlights : [])
+    .map((v) => String(v || "").trim()).filter(Boolean);
+  const aiRedFlags = (Array.isArray(report.red_flags) ? report.red_flags : [])
+    .map((v) => String(v || "").trim()).filter(Boolean);
+  const aiIntelMeta = [
+    report.ai_model || "",
+    formatElapsedSec(report.ai_elapsed_ms) ? `耗时 ${formatElapsedSec(report.ai_elapsed_ms)}` : "",
+    fmtShortClock(report.updated_at),
+  ].filter(Boolean).join(" · ");
+
   return `
-    <section class="surface-box intel-surface">
+    <!-- 卡片 1：AI 生成前的原始工商与 Boss 资料 -->
+    <section id="insp-intel-raw-card" class="surface-box intel-surface">
       <div class="intel-head">
         <div>
           <div class="intel-title-row">
-            <h3 class="intel-head-title">企业背调</h3>
-            ${isAiReport
-              ? `<span class="zone-tag zone-GREEN">AI 已提炼</span>`
-              : `<span class="zone-tag zone-SKIP">${llmConfigured ? "待 AI 提炼" : "基础工商与 Boss 信息"}</span>`}
+            <h3 class="intel-head-title">原始工商与 Boss 资料</h3>
+            <span class="source-pill is-rule">原始事实 · 0 Token</span>
           </div>
           <p class="intel-head-meta">
             <span>${esc(registered || job.company_name || "工商全称未知")}</span>
@@ -1835,65 +1851,115 @@ function renderIntelTabHtml(job, intel, llmConfigured) {
             ${credit.insured_count != null ? `<span>参保 ${esc(credit.insured_count)} 人</span>` : ""}
           </p>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="insp-refresh-intel">${llmConfigured ? "联网背调并 AI 提炼" : "联网刷新背调"}</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="insp-fetch-raw-intel" ${isAiRunning ? "disabled" : ""} title="只联网刷新公开工商与网页口碑片段，不调用大模型、不消耗 Token">仅联网抓原始资料</button>
       </div>
 
-      ${redFlags.length ? `
-        <div class="intel-risk-banner">
-          <span class="intel-risk-title">避雷提示</span>
-          <div class="intel-tags">${redFlags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}</div>
-        </div>` : ""}
-
       <div class="intel-grid">
-        <div class="intel-item intel-item-wide">
-          <span class="intel-label">主营业务与核心产品</span>
-          ${intelValueHtml(business)}
+        <div class="intel-item">
+          <span class="intel-label">行业与融资（Boss 原始）</span>
+          ${intelValueHtml([job.industry, job.financing].filter(Boolean).join(" · "))}
         </div>
         <div class="intel-item">
-          <span class="intel-label">盈利 / 融资阶段</span>
-          ${intelValueHtml(profitability)}
+          <span class="intel-label">规模与工商参保</span>
+          ${intelValueHtml(rawTeamParts.join(" · "))}
         </div>
         <div class="intel-item">
-          <span class="intel-label">团队与参保规模</span>
-          ${intelValueHtml(teamParts.join(" · "))}
-        </div>
-        <div class="intel-item">
-          <span class="intel-label">双休与员工福利</span>
-          ${hasRealWelfare ? `
-            ${schedule ? intelValueHtml(schedule) : ""}
+          <span class="intel-label">Boss 福利与作息线索</span>
+          ${(welfareTags.length || job.work_time_hint) ? `
+            ${job.work_time_hint ? intelValueHtml(job.work_time_hint) : ""}
             ${welfareTags.length ? `<span class="intel-tags">${welfareTags.map((t) => `<span class="intel-tag">${esc(t)}</span>`).join("")}</span>` : ""}
-            ${dedupedWelfareText ? intelValueHtml(dedupedWelfareText) : ""}
-          ` : `<span class="intel-value is-unknown">${llmConfigured ? "暂未提取到双休/福利，点右上角「联网背调并 AI 提炼」获取" : "暂未披露，可点下方脉脉 / 知乎直查"}</span>`}
+          ` : `<span class="intel-value is-unknown">Boss 页面暂未披露福利标签</span>`}
         </div>
         <div class="intel-item">
-          <span class="intel-label">口碑亮点与避雷</span>
-          ${positiveTags.length
-            ? intelTagsHtml(positiveTags, "intel-tag-good")
-            : (!redFlags.length ? `<span class="intel-value is-unknown">暂未发现明显负面或亮点标签</span>` : `<span class="intel-value is-unknown">详见顶部避雷提示</span>`)}
+          <span class="intel-label">原始抓取口碑信号</span>
+          ${(rawPosTags.length || rawNegTags.length) ? `
+            <div class="intel-tags">
+              ${rawPosTags.map((t) => `<span class="intel-tag intel-tag-good">${esc(t)}</span>`).join("")}
+              ${rawNegTags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}
+            </div>
+          ` : `<span class="intel-value is-unknown">${cleanSnippets.length ? `已抓取 ${cleanSnippets.length} 条公开网页片段` : "尚未联网抓取口碑片段"}</span>`}
         </div>
       </div>
 
       ${cleanSummary ? `<p class="intel-summary">${esc(cleanSummary)}</p>` : ""}
 
-      ${intro && intro !== business ? `
+      ${intro ? `
         <details class="intel-block">
-          <summary>查看公司简介原文</summary>
+          <summary>查看 Boss 公司简介原文</summary>
           <p class="intel-summary">${esc(intro)}</p>
         </details>` : ""}
 
       <div class="intel-block intel-links-block">
-        <span class="intel-label">第三方权威核验入口</span>
+        <span class="intel-label">第三方权威直查 & 原始抓取来源</span>
         <div class="intel-links-pills">
           ${INTEL_LINKS.map((l) => {
             const url = l.url(lookup);
             return `<a class="intel-link-pill" href="${esc(url)}" data-open-https="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(l.name)} ↗</a>`;
           }).join("")}
         </div>
-        ${(cleanSources.length || cleanSnippets.length) ? `
+        ${cleanSnippets.length ? `
           <div class="intel-sources-list">
-            ${intelSourceLinksHtml(cleanSources, cleanSnippets)}
+            ${intelSourceLinksHtml([], cleanSnippets)}
           </div>` : ""}
       </div>
+    </section>
+
+    <!-- 卡片 2：独立 AI 背调提炼报告卡片 -->
+    <section id="insp-intel-ai-card" class="surface-box intel-surface insp-ai-card">
+      <div class="intel-head">
+        <div>
+          <div class="intel-title-row">
+            <h3 class="intel-head-title">AI 背调提炼报告</h3>
+            ${isAiReport
+              ? `<span class="source-pill is-ai">AI 已提炼</span>`
+              : `<span class="source-pill is-rule">尚未 AI 提炼</span>`}
+            ${aiIntelMeta ? `<span class="eval-meta-text">${esc(aiIntelMeta)}</span>` : ""}
+          </div>
+          <p class="intel-head-meta">仅基于上方原始资料与联网片段独立提炼，绝不改动岗位评分、追问或打招呼语。</p>
+        </div>
+        ${llmConfigured
+          ? `<button type="button" class="btn btn-primary btn-xs" id="insp-refresh-intel" ${isAiRunning ? "disabled" : ""}>${isAiReport ? "重新联网背调并 AI 提炼" : "联网背调并 AI 提炼"}</button>`
+          : `<button type="button" class="btn btn-ghost btn-xs" id="insp-intel-goto-ai">配置模型解锁 AI 提炼</button>`}
+      </div>
+
+      ${isAiReport ? `
+        ${aiRedFlags.length ? `
+          <div class="intel-risk-banner">
+            <span class="intel-risk-title">AI 避雷提示</span>
+            <div class="intel-tags">${aiRedFlags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}</div>
+          </div>` : ""}
+
+        <div class="intel-grid">
+          <div class="intel-item intel-item-wide">
+            <span class="intel-label">主营业务与核心产品（AI 提炼）</span>
+            ${intelValueHtml(aiBusiness)}
+          </div>
+          <div class="intel-item">
+            <span class="intel-label">盈利 / 融资研判</span>
+            ${intelValueHtml(aiProfit)}
+          </div>
+          <div class="intel-item">
+            <span class="intel-label">团队与参保研判</span>
+            ${intelValueHtml(aiTeam)}
+          </div>
+          <div class="intel-item">
+            <span class="intel-label">双休与福利研判</span>
+            ${intelValueHtml(aiWelfareCombined)}
+          </div>
+          <div class="intel-item">
+            <span class="intel-label">口碑亮点</span>
+            ${aiHighlights.length ? intelTagsHtml(aiHighlights, "intel-tag-good") : `<span class="intel-value is-unknown">暂无明确正面亮点</span>`}
+          </div>
+        </div>
+
+        ${cleanSources.length ? `
+          <div class="intel-block intel-links-block">
+            <span class="intel-label">AI 引用核验来源（${cleanSources.length} 条）</span>
+            <div class="intel-sources-list">${intelSourceLinksHtml(cleanSources, [])}</div>
+          </div>` : ""}
+      ` : `
+        <p class="muted" style="margin:0;">点击右上角「联网背调并 AI 提炼」，只为当前企业抓取公开信息并用 AI 总结主营、双休福利与避雷提示，不会重新跑岗位评分或覆盖打招呼语。</p>
+      `}
     </section>
   `;
 }
@@ -1941,9 +2007,13 @@ async function renderInspector(fetchFresh = false) {
   const matchObj = job.match || {};
   const aiEnriched = Boolean(matchObj.ai_enriched || job.ai_enriched);
   const aiScore = matchObj.ai_score ?? job.match_score ?? 0;
+  const ruleScore = matchObj.rule_score != null ? Number(matchObj.rule_score) : (!aiEnriched ? Number(job.match_score ?? 0) : null);
+  const scoreDelta = aiEnriched && ruleScore != null ? (Number(aiScore) - ruleScore) : null;
   const aiVerdict = matchObj.ai_verdict || job.ai_verdict || matchObj.advice_label || ADVICE_LABELS[job.apply_advice || matchObj.apply_advice] || "匹配良好";
   const aiReason = matchObj.ai_match_reason || job.ai_match_reason || matchObj.advice_summary || "";
-  const hits = (Array.isArray(matchObj.matched_points) && matchObj.matched_points.length ? matchObj.matched_points : (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : matchObj.matched_keywords)) || [];
+  const ruleHits = (Array.isArray(matchObj.matched_keywords) ? matchObj.matched_keywords : []).filter(Boolean);
+  const aiHits = (Array.isArray(matchObj.matched_points) && matchObj.matched_points.length ? matchObj.matched_points : (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : [])) || [];
+  const hits = aiHits.length ? aiHits : ruleHits;
   const concerns = (Array.isArray(matchObj.gap_points) && matchObj.gap_points.length ? matchObj.gap_points : (Array.isArray(matchObj.ai_concerns) ? matchObj.ai_concerns : matchObj.missing_must_haves)) || [];
   const eligibility = matchObj.eligibility || {};
   const gateText = eligibility.eligible === false
@@ -1961,6 +2031,16 @@ async function renderInspector(fetchFresh = false) {
   const crossPlatformHistory = activeHist.filter((h) => (h.platform || "boss") !== currentPlat);
 
   const hasHome = Boolean(String(settings.home_address || "").trim());
+  const hasAmapKey = Boolean(settings.has_amap_key || (settings.amap_api_key && settings.amap_api_key !== ""));
+  const mapLinks = hasHome
+    ? buildCommuteMapLinks(
+        settings.home_address,
+        settings.home_city || settings.search_city_name || "",
+        job.work_address || job.area_district || job.company_name || "",
+        job.city || "",
+        settings.commute_mode || "transit",
+      )
+    : null;
   const defaultAutoSend = settings.deliver_auto_send !== "false";
   const defaultSendImg = settings.deliver_send_image !== "false" && resumeImg.exists;
   const imgDeliveryState = job.tailored_resume?.image_delivery || "NONE";
@@ -1974,19 +2054,19 @@ async function renderInspector(fetchFresh = false) {
   const aiModelLabel = matchObj.ai_model || (aiEnriched ? (settings.llm_model || "") : "");
   const aiTimeLabel = fmtShortClock(matchObj.ai_updated_at);
   const aiElapsedLabel = formatElapsedSec(matchObj.ai_elapsed_ms);
+  const greetAiGenerated = Boolean(matchObj.ai_greeting_generated) || (aiEnriched && matchObj.ai_greeting_generated !== false && Boolean(greetingText));
+  const greetAiMeta = [matchObj.ai_greeting_model || "", fmtShortClock(matchObj.ai_greeting_updated_at)].filter(Boolean).join(" · ");
+  const hasPrevGreeting = state.prevGreetingByJob.has(job.id);
   const activeAiTask = state.aiTaskByJob.get(job.id) || null;
   const activeReceipt = !activeAiTask ? (state.aiReceiptByJob.get(job.id) || null) : null;
   const updatedSet = state.justUpdatedByJob.get(job.id) || new Set();
   const isIntelAiReady = intel?.company_report?.generated_by === "llm";
   const greetingSourceTag = !greetingText
     ? ""
-    : (aiEnriched && matchObj.ai_greeting_generated !== false
-      ? `<span class="source-pill is-ai" id="insp-greeting-source">AI 定制</span>`
+    : (greetAiGenerated
+      ? `<span class="source-pill is-ai" id="insp-greeting-source" title="${esc(greetAiMeta || "AI 定制招呼语")}">AI 定制${greetAiMeta ? ` · ${esc(fmtShortClock(matchObj.ai_greeting_updated_at) || "")}` : ""}</span>`
       : `<span class="source-pill is-rule" id="insp-greeting-source">规则草稿</span>`);
-  const allSkillHighlightWords = [
-    ...hits,
-    ...(Array.isArray(matchObj.matched_keywords) ? matchObj.matched_keywords : []),
-  ];
+  const allSkillHighlightWords = [...aiHits, ...ruleHits];
   const jdParsed = formatStructuredJdHtml(job.jd_text, allSkillHighlightWords);
   const isJdExpanded = state.expandedJdIds.has(job.id);
   const isAiRunning = Boolean(activeAiTask);
@@ -2023,56 +2103,100 @@ async function renderInspector(fetchFresh = false) {
 
     <div role="tabpanel" aria-labelledby="itab-match" ${state.inspectorTab === "match" ? "" : "hidden"}>
       <div class="panel-inner insp-cards-stack">
-        <section id="insp-eval-card" class="surface-box insp-eval-card ${updatedSet.has("eval") ? "ai-just-updated" : ""}">
+        <!-- 卡片 1：规则初筛与通勤（AI 生成前的原始结果，永久保留不被覆盖） -->
+        <section id="insp-eval-card" class="surface-box insp-eval-card">
           <div class="insp-eval-head">
             <div class="insp-eval-title-wrap">
-              ${aiEnriched
-                ? `
-                  <span class="eval-score-num is-ai">${esc(aiScore)}<small>分</small></span>
-                  <strong class="eval-verdict">${esc(aiVerdict)}</strong>
-                  <span class="source-pill is-ai">AI 已分析</span>
-                  ${(aiModelLabel || aiTimeLabel) ? `<span class="eval-meta-text">${esc([aiModelLabel, aiElapsedLabel, aiTimeLabel].filter(Boolean).join(" · "))}</span>` : ""}`
-                : `
-                  <span class="eval-score-num is-rule">${esc(aiScore)}<small>分</small></span>
-                  <strong class="eval-verdict">${esc(gateText)}</strong>
-                  <span class="source-pill is-rule">规则初筛</span>`}
+              ${ruleScore != null ? `<span class="eval-score-num is-rule">${esc(ruleScore)}<small>分</small></span>` : ""}
+              <strong class="eval-verdict">${esc(gateText)}</strong>
+              <span class="source-pill is-rule">规则初筛（原始）</span>
             </div>
             <div class="match-summary-side">
               ${llmConfigured
-                ? `<button type="button" class="btn ${aiEnriched ? "btn-secondary" : "btn-primary"} btn-xs" id="insp-ai-analyze" ${isAiRunning ? "disabled" : ""}>${isAiRunning && activeAiTask?.kind === "enrich" ? "分析中..." : (aiEnriched ? "AI 重新分析" : "AI 深度分析")}</button>`
-                : `<button type="button" class="btn btn-ghost btn-xs" id="insp-goto-ai-settings">配置模型解锁 AI 评分</button>`}
+                ? `<button type="button" class="btn ${aiEnriched ? "btn-secondary" : "btn-primary"} btn-xs" id="insp-ai-analyze" ${isAiRunning ? "disabled" : ""} title="只做 AI 深度评分与 3 条针对性追问，不改打招呼语、不重跑背调">${isAiRunning && activeAiTask?.kind === "analysis" ? "分析中..." : (aiEnriched ? "AI 重新分析" : "AI 深度分析")}</button>`
+                : `<button type="button" class="btn btn-ghost btn-xs" id="insp-goto-ai-settings">配置模型解锁 AI 分析</button>`}
             </div>
           </div>
 
-          ${aiEnriched && aiReason ? `<p class="eval-ai-reason">${esc(aiReason)}</p>` : ""}
-
-          ${(hits.length || (aiEnriched && concerns.length)) ? `
-            <div class="eval-chips-block">
-              ${hits.length ? `
-                <div class="eval-chip-row">
-                  <span class="eval-chip-label">${aiEnriched ? "命中点" : "命中技能"}</span>
-                  <div class="eval-chips">${hits.map((h) => `<span class="eval-chip is-hit">${esc(h)}</span>`).join("")}</div>
-                </div>` : ""}
-              ${(aiEnriched && concerns.length) ? `
-                <div class="eval-chip-row">
-                  <span class="eval-chip-label is-warn">关注点</span>
-                  <div class="eval-chips">${concerns.map((c) => `<span class="eval-chip is-warn">${esc(c)}</span>`).join("")}</div>
-                </div>` : ""}
+          ${ruleHits.length ? `
+            <div class="eval-chip-row">
+              <span class="eval-chip-label">初筛命中</span>
+              <div class="eval-chips">${ruleHits.map((h) => `<span class="eval-chip is-hit">${esc(h)}</span>`).join("")}</div>
             </div>` : ""}
-
-          ${aiEnriched ? renderAiTraceDetailsHtml(matchObj, intel) : ""}
 
           ${hasHome ? `
             <div class="eval-commute-row">
               <div class="eval-commute-info">
                 <span class="eval-commute-tag">通勤</span>
                 <span class="eval-commute-addr">${esc(job.work_address || job.area_district || "暂未获取详细街道")}</span>
-                <span class="eval-commute-val ${commute.status === "DONE" ? "is-ready" : ""}">${esc(commute.status === "DONE" ? commute.summary : "尚未测算")}</span>
+                <span class="eval-commute-val ${commute.status === "DONE" ? "is-ready" : ""}">${esc(commute.status === "DONE" ? commute.summary : (commute.summary || "尚未测算"))}</span>
               </div>
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-calc-commute" style="flex:none;">测算通勤</button>
-            </div>` : ""}
+              <div class="commute-actions">
+                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.amapUrl)}" data-open-https="${esc(mapLinks.amapUrl)}" target="_blank" rel="noopener noreferrer" title="用高德地图查看实时路线">高德路线 ↗</a>` : ""}
+                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.baiduUrl)}" data-open-https="${esc(mapLinks.baiduUrl)}" target="_blank" rel="noopener noreferrer" title="用百度地图查看实时路线">百度路线 ↗</a>` : ""}
+                <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" title="${hasAmapKey ? "通过高德官方 API 0.3 秒测算通勤耗时" : "需在偏好设置填写免费高德 Web 服务 Key 才可自动测算"}">测算通勤</button>
+              </div>
+            </div>
+            <div id="insp-commute-hint" class="commute-inline-hint" hidden></div>` : ""}
         </section>
 
+        <!-- 卡片 2：独立 AI 深度分析结果卡片（与原始初筛彻底分离，一眼看清 AI 产出了什么） -->
+        <section id="insp-ai-analysis-card" class="surface-box insp-ai-card ${aiEnriched ? "" : "insp-ai-card-empty"} ${updatedSet.has("analysis") ? "ai-just-updated" : ""}">
+          ${aiEnriched ? `
+            <div class="insp-eval-head">
+              <div class="insp-eval-title-wrap">
+                <span class="eval-score-num is-ai">${esc(aiScore)}<small>分</small></span>
+                <strong class="eval-verdict">${esc(aiVerdict)}</strong>
+                <span class="source-pill is-ai">AI 深度分析</span>
+                ${scoreDelta != null ? `<span class="delta-pill ${scoreDelta >= 0 ? "is-up" : "is-down"}">较初筛 ${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta}</span>` : ""}
+                ${(aiModelLabel || aiTimeLabel) ? `<span class="eval-meta-text">${esc([aiModelLabel, aiElapsedLabel, aiTimeLabel].filter(Boolean).join(" · "))}</span>` : ""}
+              </div>
+              ${llmConfigured ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-ai-reanalyze" ${isAiRunning ? "disabled" : ""}>重新分析</button>` : ""}
+            </div>
+
+            ${aiReason ? `<p class="eval-ai-reason">${esc(aiReason)}</p>` : ""}
+
+            ${(aiHits.length || concerns.length) ? `
+              <div class="eval-chips-block">
+                ${aiHits.length ? `
+                  <div class="eval-chip-row">
+                    <span class="eval-chip-label is-ai">AI 命中</span>
+                    <div class="eval-chips">${aiHits.map((h) => `<span class="eval-chip is-ai-hit">${esc(h)}</span>`).join("")}</div>
+                  </div>` : ""}
+                ${concerns.length ? `
+                  <div class="eval-chip-row">
+                    <span class="eval-chip-label is-warn">AI 关注</span>
+                    <div class="eval-chips">${concerns.map((c) => `<span class="eval-chip is-warn">${esc(c)}</span>`).join("")}</div>
+                  </div>` : ""}
+              </div>` : ""}
+
+            ${probeQuestions.length ? `
+              <div class="ai-probes-sub" id="insp-probe-card">
+                <div class="section-head">
+                  <span class="eval-chip-label is-ai">AI 针对性追问（${probeQuestions.length} 条）</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">复制全部</button>
+                </div>
+                <ol class="probe-list-cards" id="insp-probe-text">${probeQuestions.map((q, idx) => `
+                  <li class="probe-card-item">
+                    <span class="probe-idx">${idx + 1}</span>
+                    <span class="probe-text">${esc(q)}</span>
+                    <button type="button" class="btn btn-ghost btn-xs probe-copy-one" data-copy-probe-idx="${idx}">复制</button>
+                  </li>`).join("")}</ol>
+              </div>` : ""}
+
+            ${renderAiTraceDetailsHtml(matchObj, intel)}
+          ` : `
+            <div class="insp-ai-empty-row">
+              <div class="insp-ai-empty-copy">
+                <span class="source-pill is-ai">AI 深度分析</span>
+                <span class="muted">尚未生成 · 独立产出 AI 客观评分、匹配关注点与 3 条针对性追问（不改打招呼语、不重跑背调）</span>
+              </div>
+              ${llmConfigured ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-probe-gen-btn" ${isAiRunning ? "disabled" : ""}>立即分析</button>` : ""}
+            </div>
+          `}
+        </section>
+
+        <!-- 卡片 3：打招呼卡（独立 AI 招呼语触发 + 支持一键撤回上一版） -->
         <section id="insp-greet-card" class="greet-action-card ${updatedSet.has("greeting") ? "ai-just-updated" : ""}">
           <div class="greet-card-head">
             <span class="greet-card-title">
@@ -2082,7 +2206,8 @@ async function renderInspector(fetchFresh = false) {
             </span>
             ${llmConfigured ? `
             <div class="greet-card-actions">
-              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isAiRunning ? "disabled" : ""}>${isAiRunning && activeAiTask?.kind === "greeting" ? "生成中..." : (greetingText ? "换一版" : "AI 生成")}</button>
+              ${hasPrevGreeting ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-undo-greeting" title="恢复 AI 生成前的上一版招呼语">撤回上一版</button>` : ""}
+              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isAiRunning ? "disabled" : ""} title="只用 AI 重写 120 字内招呼语，不改评分与背调">${isAiRunning && activeAiTask?.kind === "greeting" ? "生成中..." : (greetingText ? "AI 换一版" : "AI 生成")}</button>
               <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">复制</button>
             </div>` : ""}
           </div>
@@ -2131,6 +2256,7 @@ async function renderInspector(fetchFresh = false) {
           ${imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。</p>` : ""}
         </section>
 
+        <!-- 卡片 4：结构化岗位 JD 与备注 -->
         <section id="insp-jd-card" class="surface-box insp-jd-card">
           <div class="section-head">
             <div class="jd-head-left">
@@ -2154,34 +2280,12 @@ async function renderInspector(fetchFresh = false) {
             <button type="button" class="btn btn-secondary btn-xs" id="insp-save-notes" style="flex:none;">保存备注</button>
           </div>
         </section>
-
-        <section id="insp-probe-card" class="surface-box insp-probe-card ${updatedSet.has("probe") ? "ai-just-updated" : ""}">
-          <div class="section-head">
-            <div class="jd-head-left">
-              <h3>AI 针对性追问</h3>
-              ${probeQuestions.length
-                ? `<span class="source-pill is-ai">已生成 ${probeQuestions.length} 条</span>`
-                : `<span class="source-pill is-rule">待生成</span>`}
-            </div>
-            ${probeQuestions.length
-              ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">复制全部</button>`
-              : (llmConfigured ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-probe-gen-btn" ${isAiRunning ? "disabled" : ""}>立即生成</button>` : "")}
-          </div>
-          ${probeQuestions.length
-            ? `<ol class="probe-list-cards" id="insp-probe-text">${probeQuestions.map((q, idx) => `
-                <li class="probe-card-item">
-                  <span class="probe-idx">${idx + 1}</span>
-                  <span class="probe-text">${esc(q)}</span>
-                  <button type="button" class="btn btn-ghost btn-xs probe-copy-one" data-copy-probe-idx="${idx}">复制</button>
-                </li>`).join("")}</ol>`
-            : `<p class="muted" style="margin:0;">${llmConfigured ? "点击上方「AI 深度分析」或右侧「立即生成」，结合岗位与公司底细生成 3 条反问 HR 的高价值问题。" : "配置 AI 模型后，可按岗位与公司底细自动生成针对性追问。"}</p>`}
-        </section>
       </div>
     </div>
 
     <div role="tabpanel" aria-labelledby="itab-intel" ${state.inspectorTab === "intel" ? "" : "hidden"}>
       <div class="panel-inner company-tab ${updatedSet.has("intel") ? "ai-just-updated" : ""}">
-        ${renderIntelTabHtml(job, intel, llmConfigured)}
+        ${renderIntelTabHtml(job, intel, llmConfigured, isAiRunning)}
       </div>
     </div>
   `;
@@ -2251,7 +2355,7 @@ async function renderInspector(fetchFresh = false) {
         return;
       }
       document.getElementById("itab-match")?.click();
-      const map = { eval: "insp-eval-card", greeting: "insp-greet-card", probe: "insp-probe-card" };
+      const map = { analysis: "insp-ai-analysis-card", eval: "insp-ai-analysis-card", greeting: "insp-greet-card", probe: "insp-probe-card" };
       const el = document.getElementById(map[target] || "");
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -2300,15 +2404,18 @@ async function renderInspector(fetchFresh = false) {
     });
   });
 
-  const setLocalAiButtonsBusy = (busy, kind = "enrich") => {
+  const setLocalAiButtonsBusy = (busy, kind = "analysis") => {
     const analyzeBtn = document.getElementById("insp-ai-analyze");
+    const reanalyzeBtn = document.getElementById("insp-ai-reanalyze");
     const regenBtn = document.getElementById("insp-regen-greeting");
     const intelBtn = document.getElementById("insp-refresh-intel");
+    const rawIntelBtn = document.getElementById("insp-fetch-raw-intel");
     const probeGenBtn = document.getElementById("insp-probe-gen-btn");
     if (analyzeBtn) {
       analyzeBtn.disabled = busy;
-      if (busy && kind === "enrich") analyzeBtn.textContent = "分析中...";
+      if (busy && kind === "analysis") analyzeBtn.textContent = "分析中...";
     }
+    if (reanalyzeBtn) reanalyzeBtn.disabled = busy;
     if (regenBtn) {
       regenBtn.disabled = busy;
       if (busy && kind === "greeting") regenBtn.textContent = "生成中...";
@@ -2317,28 +2424,46 @@ async function renderInspector(fetchFresh = false) {
       intelBtn.disabled = busy;
       if (busy && kind === "intel") intelBtn.textContent = "联网提炼中...";
     }
+    if (rawIntelBtn) rawIntelBtn.disabled = busy;
     if (probeGenBtn) probeGenBtn.disabled = busy;
   };
 
-  const runAiEnrich = async ({ runWebSearch = false, label = "正在结合 JD 与公司底细生成 AI 分析..." } = {}) => {
-    const taskKind = runWebSearch ? "intel" : "enrich";
-    const steps = runWebSearch
-      ? ["联网检索工商与公开口碑", "过滤噪声来源与摘要", "大模型提炼企业背调与评分"]
-      : ["读取简历与岗位 JD", "调用大模型深度评估", "生成专属招呼语与针对性追问"];
-    const stepDelays = runWebSearch ? [2600, 5600] : [350, 3200];
+  const runAiScope = async ({ scope = "analysis", runWebSearch = false, label = "" } = {}) => {
+    const cfgByScope = {
+      analysis: {
+        title: "AI 岗位深度分析进行中（仅评分与追问）",
+        steps: ["读取简历与岗位 JD", "大模型评估匹配度与生成 3 条追问"],
+        stepDelays: [400],
+        workerLabel: label || "正在进行 AI 岗位深度分析（不动招呼语与背调）...",
+      },
+      intel: {
+        title: "企业背调联网检索与 AI 提炼进行中（仅企业背调）",
+        steps: ["联网抓取工商与公开口碑", "过滤噪声来源", "大模型提炼企业背调报告"],
+        stepDelays: [2400, 5200],
+        workerLabel: label || "正在联网检索并提炼企业背调（不动评分与招呼语）...",
+      },
+      greeting: {
+        title: "AI 定制打招呼语生成中（仅招呼语）",
+        steps: ["读取简历核心经历与 JD", "大模型生成 120 字内招呼语"],
+        stepDelays: [300],
+        workerLabel: label || "正在用 AI 定制打招呼语（不动评分与背调）...",
+      },
+    };
+    const cfg = cfgByScope[scope] || cfgByScope.analysis;
+    const prevGreetingSnapshot = scope === "greeting" ? String(greetingEl?.value || "") : null;
     const startedAt = Date.now();
     startAiJobTask(job.id, {
-      kind: taskKind,
-      title: runWebSearch ? "联网背调并 AI 提炼进行中" : "AI 深度分析进行中",
-      steps,
-      stepDelays,
+      kind: scope,
+      title: cfg.title,
+      steps: cfg.steps,
+      stepDelays: cfg.stepDelays,
     });
-    setLocalAiButtonsBusy(true, taskKind);
-    setWorkerBusy(true, label);
+    setLocalAiButtonsBusy(true, scope);
+    setWorkerBusy(true, cfg.workerLabel);
     try {
       const res = await api(`/api/jobs/${job.id}/ai-enrich`, {
         method: "POST",
-        body: JSON.stringify({ runWebSearch, forceIntelRefresh: runWebSearch }),
+        body: JSON.stringify({ scope, runWebSearch, forceIntelRefresh: runWebSearch }),
       });
       const next = res?.job || res;
       if (next && typeof next === "object" && next.id) {
@@ -2356,91 +2481,99 @@ async function renderInspector(fetchFresh = false) {
           };
         }
         const m = next.match || {};
-        const scoreOut = m.ai_score ?? next.match_score ?? 0;
-        const verdictOut = m.ai_verdict || "";
-        const probesOut = Array.isArray(m.ai_probe_questions) ? m.ai_probe_questions.length : 0;
-        const greetOk = Boolean(String(next.custom_greeting || "").trim());
-        const guardFailed = m.ai_greeting_fact_guard && m.ai_greeting_fact_guard.passed === false;
-        const items = [
-          { label: `AI 评分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}`, target: "eval", tone: "ok" },
-          greetOk
-            ? { label: "专属招呼语已刷新", target: "greeting", tone: "ok" }
-            : { label: guardFailed ? "招呼语触发事实保护已留白" : "招呼语未变更", target: "greeting", tone: "warn" },
-          ...(probesOut > 0 ? [{ label: `生成 ${probesOut} 条针对性追问 ↓`, target: "probe", tone: "ok" }] : []),
-          { label: runWebSearch ? "联网背调与 AI 提炼已更新 →" : "企业背调摘要已提炼 →", target: "intel", tone: "ok" },
-        ];
-        state.aiReceiptByJob.set(job.id, {
-          title: runWebSearch ? "联网背调与 AI 提炼已完成" : "AI 深度分析已完成",
-          model: m.ai_model || settings.llm_model || "",
-          elapsedMs: m.ai_elapsed_ms || (Date.now() - startedAt),
-          updatedAt: m.ai_updated_at || new Date().toISOString(),
-          items,
-        });
-        markJobSectionsUpdated(job.id, ["eval", "greeting", "probe", "intel"]);
+        const rep = next.intel?.company_report || {};
+        if (scope === "intel") {
+          const srcCnt = Array.isArray(rep.sources) ? rep.sources.length : 0;
+          const flagCnt = Array.isArray(rep.red_flags) ? rep.red_flags.length : 0;
+          state.aiReceiptByJob.set(job.id, {
+            title: "企业背调 AI 提炼已完成（未改动岗位评分与招呼语）",
+            model: rep.ai_model || settings.llm_model || "",
+            elapsedMs: rep.ai_elapsed_ms || (Date.now() - startedAt),
+            updatedAt: rep.updated_at || new Date().toISOString(),
+            items: [
+              { label: "AI 背调提炼报告已更新 →", target: "intel", tone: "ok" },
+              ...(flagCnt > 0 ? [{ label: `识别 ${flagCnt} 条避雷提示`, target: "intel", tone: "warn" }] : []),
+              ...(srcCnt > 0 ? [{ label: `核验 ${srcCnt} 条公开来源`, target: "intel", tone: "ok" }] : []),
+            ],
+          });
+          markJobSectionsUpdated(job.id, ["intel"]);
+        } else if (scope === "greeting") {
+          const nextGreeting = String(next.custom_greeting || "");
+          if (prevGreetingSnapshot && prevGreetingSnapshot !== nextGreeting) {
+            state.prevGreetingByJob.set(job.id, prevGreetingSnapshot);
+          }
+          const guardFailed = m.ai_greeting_fact_guard && m.ai_greeting_fact_guard.passed === false;
+          state.aiReceiptByJob.set(job.id, {
+            title: "专属打招呼语已生成（未改动评分与背调）",
+            model: m.ai_greeting_model || settings.llm_model || "",
+            elapsedMs: m.ai_greeting_elapsed_ms || (Date.now() - startedAt),
+            updatedAt: m.ai_greeting_updated_at || new Date().toISOString(),
+            items: [
+              nextGreeting && !guardFailed
+                ? { label: `已生成 ${nextGreeting.length} 字专属招呼语（可点撤回上一版）`, target: "greeting", tone: "ok" }
+                : { label: "触发事实防编造保护，已保留原草稿", target: "greeting", tone: "warn" },
+            ],
+          });
+          markJobSectionsUpdated(job.id, ["greeting"]);
+        } else {
+          const scoreOut = m.ai_score ?? next.match_score ?? 0;
+          const verdictOut = m.ai_verdict || "";
+          const probesOut = Array.isArray(m.ai_probe_questions) ? m.ai_probe_questions.length : 0;
+          const deltaTxt = m.rule_score != null ? `（较初筛 ${scoreOut - Number(m.rule_score) >= 0 ? "+" : ""}${scoreOut - Number(m.rule_score)}）` : "";
+          state.aiReceiptByJob.set(job.id, {
+            title: "AI 岗位深度分析已完成（未改动招呼语与背调）",
+            model: m.ai_model || settings.llm_model || "",
+            elapsedMs: m.ai_elapsed_ms || (Date.now() - startedAt),
+            updatedAt: m.ai_updated_at || new Date().toISOString(),
+            items: [
+              { label: `AI 评分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}${deltaTxt}`, target: "analysis", tone: "ok" },
+              ...(probesOut > 0 ? [{ label: `生成 ${probesOut} 条针对性追问 ↓`, target: "probe", tone: "ok" }] : []),
+            ],
+          });
+          markJobSectionsUpdated(job.id, ["analysis"]);
+        }
       }
       stopAiJobTask(job.id);
       renderJobList();
       await renderInspector(false);
-      els.liveLogLatest.textContent = runWebSearch ? "联网背调与 AI 提炼已完成" : "AI 深度分析已完成";
+      els.liveLogLatest.textContent = scope === "intel"
+        ? "企业背调 AI 提炼已完成"
+        : (scope === "greeting" ? "专属打招呼语已更新" : "AI 岗位深度分析已完成");
     } catch (err) {
       stopAiJobTask(job.id);
       updateLiveAiBannerDom(job.id);
-      setLocalAiButtonsBusy(false, taskKind);
-      if (/not found|404/i.test(err.message)) {
-        alert("当前后端尚未支持 AI 分析接口（/api/jobs/:id/ai-enrich），请升级后端后重试。");
-      } else {
-        alert(err.message);
-      }
+      setLocalAiButtonsBusy(false, scope);
+      alert(err.message);
     } finally {
       setWorkerBusy(false);
     }
   };
 
-  document.getElementById("insp-ai-analyze")?.addEventListener("click", () => runAiEnrich());
-  document.getElementById("insp-probe-gen-btn")?.addEventListener("click", () => runAiEnrich());
+  document.getElementById("insp-ai-analyze")?.addEventListener("click", () => runAiScope({ scope: "analysis" }));
+  document.getElementById("insp-ai-reanalyze")?.addEventListener("click", () => runAiScope({ scope: "analysis" }));
+  document.getElementById("insp-probe-gen-btn")?.addEventListener("click", () => runAiScope({ scope: "analysis" }));
   document.getElementById("insp-goto-ai-settings")?.addEventListener("click", () => switchView("settings"));
+  document.getElementById("insp-intel-goto-ai")?.addEventListener("click", () => switchView("settings"));
   document.getElementById("insp-goto-greeting-settings")?.addEventListener("click", () => switchView("settings"));
 
-  document.getElementById("insp-regen-greeting")?.addEventListener("click", async () => {
-    const profileId = document.getElementById("insp-profile-select").value;
-    const startedAt = Date.now();
-    startAiJobTask(job.id, {
-      kind: "greeting",
-      title: "AI 定制打招呼语生成中",
-      steps: ["读取简历核心经历与 JD", "大模型定制 120 字内招呼语"],
-      stepDelays: [300],
-    });
-    setLocalAiButtonsBusy(true, "greeting");
-    setWorkerBusy(true, "正在结合 JD 重新生成招呼语...");
+  document.getElementById("insp-regen-greeting")?.addEventListener("click", () => runAiScope({ scope: "greeting" }));
+
+  document.getElementById("insp-undo-greeting")?.addEventListener("click", async () => {
+    const prevText = state.prevGreetingByJob.get(job.id);
+    if (prevText == null) return;
+    state.prevGreetingByJob.delete(job.id);
+    greetingEl.value = prevText;
+    lenEl.textContent = String(prevText.length);
+    const cached = state.jobDetailCache.get(job.id);
+    if (cached) cached.custom_greeting = prevText;
     try {
-      const res = await api(`/api/jobs/${job.id}/evaluate`, { method: "POST", body: JSON.stringify({ profileId, useLlm: true }) });
-      const next = res?.job;
-      if (next && next.id) {
-        state.jobDetailCache.set(job.id, next);
-      }
-      const nextGreeting = next?.custom_greeting || greetingEl.value;
-      const m = next?.match || {};
-      state.aiReceiptByJob.set(job.id, {
-        title: "专属打招呼语已刷新",
-        model: m.ai_model || settings.llm_model || "",
-        elapsedMs: m.ai_elapsed_ms || (Date.now() - startedAt),
-        updatedAt: m.ai_updated_at || new Date().toISOString(),
-        items: [
-          { label: nextGreeting ? `已生成 ${nextGreeting.length} 字专属招呼语` : "未生成新招呼语，请检查模型配置", target: "greeting", tone: nextGreeting ? "ok" : "warn" },
-        ],
+      await api(`/api/jobs/${job.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({ custom_greeting: prevText }),
       });
-      markJobSectionsUpdated(job.id, ["greeting"]);
-      stopAiJobTask(job.id);
-      await renderInspector(false);
-      els.liveLogLatest.textContent = "已重新生成专属打招呼语";
-    } catch (err) {
-      stopAiJobTask(job.id);
-      updateLiveAiBannerDom(job.id);
-      setLocalAiButtonsBusy(false, "greeting");
-      alert(err.message);
-    } finally {
-      setWorkerBusy(false);
-    }
+    } catch {}
+    await renderInspector(false);
+    els.liveLogLatest.textContent = "已撤回并恢复上一版打招呼语";
   });
 
   document.getElementById("insp-copy-greeting")?.addEventListener("click", async () => {
@@ -2542,16 +2675,16 @@ async function renderInspector(fetchFresh = false) {
     moveJobFilterStatus(job.id, "FILTERED");
   });
 
-  document.getElementById("insp-refresh-intel")?.addEventListener("click", async () => {
-    if (llmConfigured) {
-      await runAiEnrich({ runWebSearch: true, label: "正在联网背调并生成 AI 分析..." });
-      return;
-    }
-    setWorkerBusy(true, "正在联网核查工商、参保与口碑...");
+  document.getElementById("insp-fetch-raw-intel")?.addEventListener("click", async () => {
+    const btn = document.getElementById("insp-fetch-raw-intel");
+    if (btn) { btn.disabled = true; btn.textContent = "抓取中..."; }
+    setWorkerBusy(true, "正在联网抓取原始工商、参保与口碑片段（0 Token）...");
     try {
-      await api(`/api/jobs/${job.id}/intel`, { method: "POST" });
-      await refreshState();
-      await renderInspector(true);
+      const res = await api(`/api/jobs/${job.id}/intel`, { method: "POST" });
+      if (res?.job?.id) state.jobDetailCache.set(job.id, res.job);
+      if (res?.state) state.data = res.state;
+      await renderInspector(false);
+      els.liveLogLatest.textContent = "已刷新原始工商与网页口碑资料（未消耗 AI Token）";
     } catch (err) {
       alert(err.message);
     } finally {
@@ -2559,14 +2692,32 @@ async function renderInspector(fetchFresh = false) {
     }
   });
 
+  document.getElementById("insp-refresh-intel")?.addEventListener("click", async () => {
+    await runAiScope({ scope: "intel", runWebSearch: true });
+  });
+
   document.getElementById("insp-calc-commute")?.addEventListener("click", async () => {
-    setWorkerBusy(true, "正在测算通勤耗时...");
+    const btn = document.getElementById("insp-calc-commute");
+    const hintEl = document.getElementById("insp-commute-hint");
+    if (btn) { btn.disabled = true; btn.textContent = "测算中..."; }
+    setWorkerBusy(true, "正在通过高德官方 API 测算通勤耗时...");
     try {
-      await api(`/api/jobs/${job.id}/commute`, { method: "POST" });
-      await refreshState();
-      await renderInspector(true);
+      const res = await api(`/api/jobs/${job.id}/commute`, { method: "POST" });
+      if (res?.job?.id) state.jobDetailCache.set(job.id, res.job);
+      if (res?.state) state.data = res.state;
+      renderJobList();
+      await renderInspector(false);
+      els.liveLogLatest.textContent = res?.job?.commute?.summary || "已完成通勤测算";
     } catch (err) {
-      alert(err.message);
+      const msg = String(err?.message || "测算通勤失败");
+      if (hintEl && (msg.includes("高德") || msg.includes("验证码"))) {
+        hintEl.hidden = false;
+        hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">前往填免费高德 Key →</button>`;
+        document.getElementById("insp-goto-amap-settings")?.addEventListener("click", () => switchView("settings"));
+      } else {
+        alert(msg);
+      }
+      if (btn) { btn.disabled = false; btn.textContent = "测算通勤"; }
     } finally {
       setWorkerBusy(false);
     }
@@ -3559,6 +3710,7 @@ function renderSettings() {
   setFieldIfClean(form.llm_base_url, settings.llm_base_url || "https://api.deepseek.com/v1");
   setFieldIfClean(form.llm_model, settings.llm_model || "deepseek-chat");
   setFieldIfClean(form.llm_api_key, settings.llm_api_key || "");
+  setFieldIfClean(form.amap_api_key, settings.amap_api_key || "");
   setFieldIfClean(form.followup_reply_prompt, settings.followup_reply_prompt || state.data?.defaultFollowupPrompt || "");
   const badge = document.getElementById("llm-config-badge");
   if (badge) {
@@ -5022,13 +5174,18 @@ els.btnPurgeFiltered.addEventListener("click", async () => {
 });
 
 els.btnCalcCommute.addEventListener("click", async () => {
-  setWorkerBusy(true, "正在补全办公地址并测算单车+地铁通勤...");
+  setWorkerBusy(true, "正在通过高德官方 API 批量测算通勤...");
   try {
     const res = await api("/api/jobs/enrich-commute", { method: "POST", body: JSON.stringify({}) });
     await refreshState();
     els.liveLogLatest.textContent = `已完成 ${res.updated} 个精选岗位的通勤测算`;
   } catch (err) {
-    alert(err.message);
+    const msg = String(err?.message || "通勤测算失败");
+    if (msg.includes("高德") && confirm(`${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`)) {
+      switchView("settings");
+    } else {
+      alert(msg);
+    }
   } finally {
     setWorkerBusy(false);
   }
@@ -5041,6 +5198,13 @@ els.blacklistForm.addEventListener("submit", async (e) => {
   await api("/api/blacklist", { method: "POST", body: JSON.stringify({ text }) });
   els.blacklistInput.value = "";
   await refreshState();
+});
+
+els.settingsForm.addEventListener("click", (e) => {
+  const link = e.target.closest("[data-open-https]");
+  if (!link) return;
+  e.preventDefault();
+  openExternalHttpsUrl(link.dataset.openHttps);
 });
 
 els.settingsForm.addEventListener("submit", async (e) => {

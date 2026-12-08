@@ -1900,3 +1900,174 @@ fn test_extract_json_object_and_mojibake_query_repair() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
+    // 1) Amap Haversine (Guangzhou Tianhe -> Shenzhen Nanshan ~104km) & transit parser
+    let gz_sz_m = crate::commute::haversine_meters(113.3245, 23.1353, 113.9304, 22.5333);
+    assert!(gz_sz_m > 85_000.0 && gz_sz_m < 120_000.0, "expected ~91km, got {gz_sz_m}");
+
+    let mock_transit = json!({
+        "status": "1",
+        "route": {
+            "transits": [{
+                "distance": "12400",
+                "duration": "2100",
+                "walking_distance": "680",
+                "cost": "4.0",
+                "segments": [
+                    { "bus": { "buslines": [{ "name": "地铁3号线(天河客运站--番禺广场)" }] } },
+                    { "bus": { "buslines": [{ "name": "地铁1号线(广州东站--西塱)" }] } }
+                ]
+            }]
+        }
+    });
+    let parsed_input = crate::commute::parse_amap_transit_input(&mock_transit, 9500.0)
+        .expect("should parse amap transit");
+    let metrics = calculate_commute_metrics(&parsed_input, "transit");
+    assert_eq!(metrics["status"], "DONE");
+    assert_eq!(metrics["effective_min"], 35);
+    assert_eq!(metrics["price_yuan"], 4);
+    assert_eq!(metrics["metro_lines"], json!(["地铁3号线", "地铁1号线"]));
+
+    // 2) Amap key masking + requires_amap_key diagnostic + 3 strictly isolated AI scopes
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_handle = thread::spawn(move || {
+        for _ in 0..3 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let content_json = if req_str.contains("仅根据下方 Boss 原始信息与联网检索片段提炼企业背调报告") {
+                    json!({
+                        "company_report": {
+                            "generated_by": "llm",
+                            "business": "AI 提炼主营业务：测试平台研发",
+                            "profitability": "B轮融资",
+                            "team_size": "200人",
+                            "work_schedule": "双休",
+                            "welfare": "五险一金",
+                            "highlights": ["技术氛围好"],
+                            "red_flags": ["暂无明显避雷"],
+                            "sources": []
+                        }
+                    })
+                    .to_string()
+                } else if req_str.contains("只做岗位匹配深度评估与 3 条针对性追问") {
+                    json!({
+                        "rubric": { "core_responsibility": 32, "skill_match": 28, "business_seniority": 20 },
+                        "match_score": 80,
+                        "match_verdict": "强烈推荐",
+                        "match_reason": "测试自动化经历高度匹配",
+                        "matched_points": ["Python自动化", "接口测试"],
+                        "gap_points": ["待确认业务线"],
+                        "probe_questions": ["问题1", "问题2", "问题3"]
+                    })
+                    .to_string()
+                } else {
+                    json!({ "greeting": "您好！我有5年软件测试与Python自动化实战经验，期待进一步交流。" }).to_string()
+                };
+                let resp_body = json!({
+                    "choices": [{ "message": { "content": content_json } }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        }
+    });
+
+    let tmp = make_temp_dir("decoupled_ai_amap");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    db.set_setting("llm_base_url", &format!("http://{addr}/v1")).unwrap();
+    db.set_setting("llm_model", "mock-model-v1").unwrap();
+    db.set_setting("llm_api_key", "mock_secret_key").unwrap();
+    db.set_setting("home_address", "广州市天河体育中心").unwrap();
+    db.set_setting("home_city", "广州").unwrap();
+    db.upsert_resume("A", &json!({
+        "candidate_name": "测试样例",
+        "years_label": "5年",
+        "summary": "5年软件测试与Python自动化实战经验",
+        "skills": ["软件测试", "Python", "自动化", "接口测试"],
+        "raw_text": "5年软件测试与Python自动化实战经验"
+    })).unwrap();
+    let (jid, _) = db.upsert_job(&json!({
+        "external_id": "scope-iso-1",
+        "job_title": "AI测试工程师",
+        "company_name": "星云样例科技",
+        "salary_range": "15-22K",
+        "city": "广州",
+        "match_score": 96,
+        "custom_greeting": "原始手动招呼语",
+        "jd_text": "负责软件测试与Python自动化接口测试",
+        "filter_status": "PASS"
+    })).unwrap();
+
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // Without amap_api_key -> returns clear requires_amap_key error (no silent null)
+        let comm_no_key = dispatch(state.clone(), "POST", &format!("/api/jobs/{jid}/commute"), "{}").await;
+        assert_eq!(comm_no_key.status, 400);
+        assert_eq!(comm_no_key.body["requires_amap_key"], true);
+
+        // Save amap_api_key -> masked as "******" and has_amap_key=true
+        let save_amap = dispatch(state.clone(), "POST", "/api/settings", r#"{"amap_api_key":"mock_amap_key_001"}"#).await;
+        assert_eq!(save_amap.status, 200);
+        assert_eq!(save_amap.body["state"]["settings"]["amap_api_key"], "******");
+        assert_eq!(save_amap.body["state"]["settings"]["has_amap_key"], true);
+
+        // Scope 1: intel ONLY -> must NOT touch match_score (96), ai_enriched (false), or custom_greeting!
+        let r_intel = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{jid}/ai-enrich"),
+            r#"{"scope":"intel","runWebSearch":false}"#,
+        ).await;
+        assert_eq!(r_intel.status, 200);
+        assert_eq!(r_intel.body["job"]["match_score"], 96);
+        assert_eq!(r_intel.body["job"]["custom_greeting"], "原始手动招呼语");
+        assert_eq!(r_intel.body["job"]["match"]["ai_enriched"].as_bool().unwrap_or(false), false);
+        assert_eq!(r_intel.body["job"]["intel_json"]["company_report"]["generated_by"], "llm");
+        assert_eq!(r_intel.body["job"]["intel_json"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
+
+        // Scope 2: analysis ONLY -> updates match_score (80), rule_score (96), probes (3); must NOT overwrite greeting or intel!
+        let r_ana = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{jid}/ai-enrich"),
+            r#"{"scope":"analysis"}"#,
+        ).await;
+        assert_eq!(r_ana.status, 200);
+        assert_eq!(r_ana.body["job"]["match_score"], 80);
+        assert_eq!(r_ana.body["job"]["match"]["rule_score"], 96);
+        assert_eq!(r_ana.body["job"]["match"]["ai_enriched"], true);
+        assert_eq!(r_ana.body["job"]["match"]["ai_probe_questions"].as_array().unwrap().len(), 3);
+        assert_eq!(r_ana.body["job"]["custom_greeting"], "原始手动招呼语");
+        assert_eq!(r_ana.body["job"]["intel_json"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
+
+        // Scope 3: greeting ONLY -> updates custom_greeting; preserves score (80) & intel!
+        let r_greet = dispatch(
+            state.clone(),
+            "POST",
+            &format!("/api/jobs/{jid}/ai-enrich"),
+            r#"{"scope":"greeting"}"#,
+        ).await;
+        assert_eq!(r_greet.status, 200);
+        assert!(r_greet.body["job"]["custom_greeting"].as_str().unwrap().contains("Python自动化"));
+        assert_eq!(r_greet.body["job"]["match_score"], 80);
+        assert_eq!(r_greet.body["job"]["intel_json"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
+    });
+
+    let _ = server_handle.join();
+    let _ = fs::remove_dir_all(&tmp);
+}

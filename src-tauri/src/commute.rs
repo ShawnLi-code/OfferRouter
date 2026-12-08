@@ -193,3 +193,448 @@ pub fn calculate_commute_metrics(input: &CommuteInput, mode: &str) -> Value {
 pub fn calculate_bike_plus_metro_metrics(input: &CommuteInput) -> Value {
     calculate_commute_metrics(input, "transit")
 }
+
+#[derive(Debug, Clone)]
+pub struct AmapPoint {
+    pub name: String,
+    pub address: String,
+    pub city: String,
+    pub lng: f64,
+    pub lat: f64,
+}
+
+fn normalize_cn_city(raw: &str) -> String {
+    raw.trim()
+        .trim_end_matches('市')
+        .replace("全国", "")
+        .trim()
+        .to_string()
+}
+
+pub fn haversine_meters(lng1: f64, lat1: f64, lng2: f64, lat2: f64) -> f64 {
+    const EARTH_R: f64 = 6_371_000.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lng = (lng2 - lng1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lng / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).max(0.0).sqrt());
+    EARTH_R * c
+}
+
+fn parse_lng_lat(loc: &str) -> Option<(f64, f64)> {
+    let mut parts = loc.trim().split(',');
+    let lng = parts.next()?.trim().parse::<f64>().ok()?;
+    let lat = parts.next()?.trim().parse::<f64>().ok()?;
+    if lng.is_finite() && lat.is_finite() {
+        Some((lng, lat))
+    } else {
+        None
+    }
+}
+
+fn json_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn friendly_amap_error(info: &str, infocode: &str) -> String {
+    match infocode {
+        "10001" | "10009" => "高德 API Key 无效或类型不匹配（请在控制台创建「Web 服务」类型 Key，不要选 Web 端 JS API）".to_string(),
+        "10003" | "10044" => "高德 API 今日配额已达上限，请明日再试或更换 Key".to_string(),
+        "10004" | "10019" | "10020" | "10021" => "高德接口触发 QPS 限流，请稍等几秒后重试".to_string(),
+        _ => format!("高德地图接口返回错误：{info}（code={infocode}）"),
+    }
+}
+
+async fn amap_geocode_point(
+    client: &reqwest::Client,
+    key: &str,
+    query: &str,
+    city: &str,
+) -> Result<Option<AmapPoint>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(None);
+    }
+    let clean_city = normalize_cn_city(city);
+    let mut params: Vec<(&str, String)> = vec![
+        ("key", key.to_string()),
+        ("address", q.to_string()),
+    ];
+    if !clean_city.is_empty() {
+        params.push(("city", clean_city.clone()));
+    }
+    if let Ok(resp) = client
+        .get("https://restapi.amap.com/v3/geocode/geo")
+        .query(&params)
+        .send()
+        .await
+    {
+        if let Ok(body) = resp.json::<Value>().await {
+            if body.get("status").and_then(|v| v.as_str()) == Some("0") {
+                let info = body.get("info").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+                let code = body.get("infocode").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(code, "10001" | "10003" | "10009" | "10044") {
+                    return Err(friendly_amap_error(info, code));
+                }
+            }
+            if let Some(first) = body.pointer("/geocodes/0") {
+                if let Some((lng, lat)) = first
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_lng_lat)
+                {
+                    let formatted = first
+                        .get("formatted_address")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(q)
+                        .to_string();
+                    let found_city = first
+                        .get("city")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| first.get("province").and_then(|v| v.as_str()))
+                        .unwrap_or(&clean_city);
+                    return Ok(Some(AmapPoint {
+                        name: formatted.clone(),
+                        address: formatted,
+                        city: normalize_cn_city(found_city),
+                        lng,
+                        lat,
+                    }));
+                }
+            }
+        }
+    }
+
+    // Fallback to Amap POI text search (handles office buildings, banks, parks & subways much better)
+    let mut poi_params: Vec<(&str, String)> = vec![
+        ("key", key.to_string()),
+        ("keywords", q.to_string()),
+        ("offset", "1".to_string()),
+        ("page", "1".to_string()),
+    ];
+    if !clean_city.is_empty() {
+        poi_params.push(("city", clean_city.clone()));
+        poi_params.push(("citylimit", "false".to_string()));
+    }
+    let resp = client
+        .get("https://restapi.amap.com/v3/place/text")
+        .query(&poi_params)
+        .send()
+        .await
+        .map_err(|e| format!("请求高德地点检索失败: {e}"))?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析高德地点响应失败: {e}"))?;
+    if body.get("status").and_then(|v| v.as_str()) == Some("0") {
+        let info = body.get("info").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
+        let code = body.get("infocode").and_then(|v| v.as_str()).unwrap_or("");
+        return Err(friendly_amap_error(info, code));
+    }
+    if let Some(poi) = body.pointer("/pois/0") {
+        if let Some((lng, lat)) = poi
+            .get("location")
+            .and_then(|v| v.as_str())
+            .and_then(parse_lng_lat)
+        {
+            let name = poi.get("name").and_then(|v| v.as_str()).unwrap_or(q).to_string();
+            let addr = poi
+                .get("address")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            let found_city = poi
+                .get("cityname")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&clean_city);
+            return Ok(Some(AmapPoint {
+                name,
+                address: addr,
+                city: normalize_cn_city(found_city),
+                lng,
+                lat,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+pub fn parse_amap_transit_input(body: &Value, straight_line_m: f64) -> Option<CommuteInput> {
+    let first = body.pointer("/route/transits/0")?;
+    let total_sec = json_f64(first.get("duration"));
+    if total_sec <= 0.0 {
+        return None;
+    }
+    let distance_m = json_f64(first.get("distance"));
+    let walk_distance_m = json_f64(first.get("walking_distance"));
+    let cost_yuan = json_f64(first.get("cost"));
+    let mut lines = Vec::new();
+    if let Some(segs) = first.get("segments").and_then(|v| v.as_array()) {
+        for seg in segs {
+            if let Some(buslines) = seg.pointer("/bus/buslines").and_then(|v| v.as_array()) {
+                if let Some(name) = buslines
+                    .first()
+                    .and_then(|b| b.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let clean = name.trim();
+                    if !clean.is_empty() {
+                        lines.push(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Some(CommuteInput {
+        distance_m,
+        total_sec,
+        walk_distance_m,
+        walk_sec: 0.0,
+        price_fen: (cost_yuan * 100.0).round(),
+        straight_line_m,
+        lines,
+    })
+}
+
+pub async fn calc_amap_commute_for_jobs(
+    api_key: &str,
+    home_address: &str,
+    home_city: &str,
+    mode: &str,
+    jobs: &[Value],
+) -> Result<(String, Vec<Value>), String> {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return Err("未配置高德 Web 服务 Key".to_string());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+    let norm_mode = normalize_commute_mode(mode);
+    let clean_home_city = normalize_cn_city(home_city);
+
+    let home_query = if !clean_home_city.is_empty() && !home_address.contains(&clean_home_city) {
+        format!("{clean_home_city}{home_address}")
+    } else {
+        home_address.to_string()
+    };
+    let home_pt = match amap_geocode_point(&client, key, &home_query, &clean_home_city).await? {
+        Some(p) => p,
+        None => amap_geocode_point(&client, key, home_address, &clean_home_city)
+            .await?
+            .ok_or_else(|| format!("高德地图未能解析你的居住地址「{home_address}」，请尝试补充区/街道或附近地铁站名"))?,
+    };
+    let eff_home_city = if !home_pt.city.is_empty() {
+        home_pt.city.clone()
+    } else {
+        clean_home_city.clone()
+    };
+
+    let mut results = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        let jid = job.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+        let raw_work_addr = job
+            .get("work_address")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let company_name = job
+            .get("company_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let job_city = normalize_cn_city(
+            job.get("city").and_then(|v| v.as_str()).unwrap_or(""),
+        );
+        let dest_city_hint = if !job_city.is_empty() {
+            job_city.clone()
+        } else {
+            eff_home_city.clone()
+        };
+
+        let mut dest_pt = None;
+        if !raw_work_addr.is_empty() {
+            let trimmed_addr = raw_work_addr.trim_end_matches(|c: char| c.is_ascii_digit() || c == '号' && false);
+            let q1 = if !dest_city_hint.is_empty() && !raw_work_addr.contains(&dest_city_hint) {
+                format!("{dest_city_hint}{raw_work_addr}")
+            } else {
+                raw_work_addr.to_string()
+            };
+            dest_pt = amap_geocode_point(&client, key, &q1, &dest_city_hint).await?;
+            if dest_pt.is_none() && trimmed_addr != raw_work_addr && !trimmed_addr.is_empty() {
+                dest_pt = amap_geocode_point(&client, key, trimmed_addr, &dest_city_hint).await?;
+            }
+        }
+        if dest_pt.is_none() && !company_name.is_empty() {
+            let area = job.get("area_district").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let q2 = format!("{dest_city_hint} {area} {company_name}").trim().to_string();
+            dest_pt = amap_geocode_point(&client, key, &q2, &dest_city_hint).await?;
+        }
+
+        let Some(dpt) = dest_pt else {
+            results.push(json!({
+                "id": jid,
+                "work_address": raw_work_addr,
+                "commute": {
+                    "status": "NO_ADDRESS",
+                    "mode": norm_mode,
+                    "provider": "amap",
+                    "effective_min": Value::Null,
+                    "tier": "UNKNOWN",
+                    "tier_label": "未解析地址",
+                    "summary": "高德未能定位该公司地址，可点旁侧「高德看路线」手动查看",
+                    "home_address": home_address,
+                    "home_resolved": home_pt.address,
+                }
+            }));
+            continue;
+        };
+
+        let straight_m = haversine_meters(home_pt.lng, home_pt.lat, dpt.lng, dpt.lat).round();
+        let eff_dest_city = if !dpt.city.is_empty() {
+            dpt.city.clone()
+        } else {
+            dest_city_hint.clone()
+        };
+        let is_cross_city = !eff_home_city.is_empty()
+            && !eff_dest_city.is_empty()
+            && eff_home_city != eff_dest_city
+            && straight_m > 35_000.0;
+
+        let mut commute_val = if is_cross_city || straight_m > 95_000.0 {
+            let km = (straight_m / 1000.0).round() as i64;
+            let route_note = if !eff_home_city.is_empty() && !eff_dest_city.is_empty() && eff_home_city != eff_dest_city {
+                format!("异地（{eff_home_city} → {eff_dest_city}）· 直线约 {km} km")
+            } else {
+                format!("距家直线约 {km} km · 非同城日常通勤")
+            };
+            json!({
+                "status": "DONE",
+                "mode": norm_mode,
+                "effective_min": 999,
+                "distance_km": km,
+                "tier": "EXTREME",
+                "tier_label": "异地/超远",
+                "summary": route_note,
+            })
+        } else {
+            let origin = format!("{:.6},{:.6}", home_pt.lng, home_pt.lat);
+            let destination = format!("{:.6},{:.6}", dpt.lng, dpt.lat);
+            let input = match norm_mode {
+                "drive" => {
+                    let resp = client
+                        .get("https://restapi.amap.com/v3/direction/driving")
+                        .query(&[
+                            ("key", key),
+                            ("origin", origin.as_str()),
+                            ("destination", destination.as_str()),
+                            ("strategy", "0"),
+                        ])
+                        .send()
+                        .await
+                        .ok();
+                    let body = match resp {
+                        Some(r) => r.json::<Value>().await.ok(),
+                        None => None,
+                    };
+                    let path0 = body.as_ref().and_then(|b| b.pointer("/route/paths/0"));
+                    CommuteInput {
+                        distance_m: json_f64(path0.and_then(|p| p.get("distance"))),
+                        total_sec: json_f64(path0.and_then(|p| p.get("duration"))),
+                        walk_distance_m: 0.0,
+                        walk_sec: 0.0,
+                        price_fen: 0.0,
+                        straight_line_m: straight_m,
+                        lines: vec![],
+                    }
+                }
+                "bike" => {
+                    let resp = client
+                        .get("https://restapi.amap.com/v4/direction/bicycling")
+                        .query(&[
+                            ("key", key),
+                            ("origin", origin.as_str()),
+                            ("destination", destination.as_str()),
+                        ])
+                        .send()
+                        .await
+                        .ok();
+                    let body = match resp {
+                        Some(r) => r.json::<Value>().await.ok(),
+                        None => None,
+                    };
+                    let path0 = body.as_ref().and_then(|b| b.pointer("/data/paths/0"));
+                    CommuteInput {
+                        distance_m: json_f64(path0.and_then(|p| p.get("distance"))),
+                        total_sec: json_f64(path0.and_then(|p| p.get("duration"))),
+                        walk_distance_m: 0.0,
+                        walk_sec: 0.0,
+                        price_fen: 0.0,
+                        straight_line_m: straight_m,
+                        lines: vec![],
+                    }
+                }
+                _ => {
+                    let transit_city = if !eff_home_city.is_empty() {
+                        eff_home_city.as_str()
+                    } else {
+                        eff_dest_city.as_str()
+                    };
+                    let resp = client
+                        .get("https://restapi.amap.com/v3/direction/transit/integrated")
+                        .query(&[
+                            ("key", key),
+                            ("origin", origin.as_str()),
+                            ("destination", destination.as_str()),
+                            ("city", transit_city),
+                            ("cityd", eff_dest_city.as_str()),
+                            ("strategy", "0"),
+                        ])
+                        .send()
+                        .await
+                        .ok();
+                    let body = match resp {
+                        Some(r) => r.json::<Value>().await.ok(),
+                        None => None,
+                    };
+                    body.as_ref()
+                        .and_then(|b| parse_amap_transit_input(b, straight_m))
+                        .unwrap_or(CommuteInput {
+                            distance_m: 0.0,
+                            total_sec: 0.0,
+                            walk_distance_m: 0.0,
+                            walk_sec: 0.0,
+                            price_fen: 0.0,
+                            straight_line_m: straight_m,
+                            lines: vec![],
+                        })
+                }
+            };
+            calculate_commute_metrics(&input, norm_mode)
+        };
+
+        if let Some(obj) = commute_val.as_object_mut() {
+            obj.insert("provider".into(), json!("amap"));
+            obj.insert("home_address".into(), json!(home_address));
+            obj.insert("home_resolved".into(), json!(home_pt.address));
+            obj.insert("dest_resolved".into(), json!(dpt.name));
+            obj.insert("straight_line_m".into(), json!(straight_m as i64));
+        }
+        results.push(json!({
+            "id": jid,
+            "work_address": if raw_work_addr.is_empty() { dpt.address } else { raw_work_addr.to_string() },
+            "longitude": dpt.lng,
+            "latitude": dpt.lat,
+            "commute": commute_val,
+        }));
+    }
+
+    Ok((home_pt.address, results))
+}

@@ -4,6 +4,13 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.8] - 2026-12-08
+
+### Added
+- **3 项 AI 能力彻底解耦独立触发（点什么只跑什么）**：后端按 `scope`（`intel` / `analysis` / `greeting` / `all`）拆分为独立精简 Prompt——点击「联网背调并 AI 提炼」仅更新企业背调（不动评分、追问和招呼语）；点击「AI 深度分析」仅更新 AI 评分、优缺点与 3 条针对性追问（不覆写招呼语与背调）；点击「AI 换一版 / AI 生成」仅生成 120 字内招呼语并支持一键「撤回上一版」；企业背调额外提供 0 Token「仅联网抓原始资料」按钮。
+- **「原始数据」与「AI 生成结果」分离为独立专属卡片**：岗位页将「规则初筛与通勤」与浅蓝标识的「AI 深度分析报告」彻底分卡（保留初筛得分并自动展示 `较初筛 ±N` 对比，且将 3 条追问收在同一 AI 卡内）；企业背调页拆为「原始工商与 Boss 资料」和「AI 背调提炼报告」两张独立卡片，生成前后的来源界限一目了然。
+- **纯 Rust 高德官方免费 API 通勤引擎 + 零配置一键看路线**：彻底解决百度地图网页端 `need_recaptcha` 验证码风控导致通勤测算恒为空的问题——支持在「偏好设置」选填个人免费高德 Web 服务 Key（脱敏存储，每天 5,000 次免费），不开浏览器 0.3 秒直出公交/骑行/驾车真实耗时与跨城异地公里数；未填 Key 时也可在每条岗位通勤栏一键点击「高德路线 ↗ / 百度路线 ↗」直达实时路线并给出清晰配置引导。
+
 ## [1.1.7] - 2026-12-08
 
 ### Added

@@ -697,3 +697,334 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
     }
     failed_enrichment(last_err)
 }
+
+async fn call_llm_for_parsed_json<F>(
+    settings: &HashMap<String, String>,
+    sys_msg_primary: &str,
+    prompt: &str,
+    temperature: f64,
+    parse_fn: F,
+) -> Result<Value, String>
+where
+    F: Fn(&str) -> Result<Value, String>,
+{
+    if !is_llm_configured(settings) {
+        return Err("请先在设置中配置 AI 模型".to_string());
+    }
+    let url = build_chat_completions_url(
+        settings.get("llm_base_url").map(|s| s.as_str()).unwrap_or(""),
+    );
+    let api_key = settings.get("llm_api_key").map(|s| s.trim()).unwrap_or("");
+    let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("");
+    let client = shared_llm_client()?;
+
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let sys_msg = if attempt == 0 {
+            sys_msg_primary
+        } else {
+            "只输出一行精简合法 JSON，严禁多余文字或思考说明，保证 JSON 完整闭合。"
+        };
+        let response = client
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&json!({
+                "model": model,
+                "temperature": temperature,
+                "max_tokens": 8192,
+                "messages": [
+                    { "role": "system", "content": sys_msg },
+                    { "role": "user", "content": prompt }
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("LLM 请求失败: {e}"))?;
+        if !response.status().is_success() {
+            let code = response.status().as_u16();
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!(
+                "LLM 接口返回 HTTP {code}: {}",
+                clip_chars(&body, 180)
+            ));
+        }
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("解析 LLM 响应失败: {e}"))?;
+        let raw = body
+            .pointer("/choices/0/message/content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        match parse_fn(raw) {
+            Ok(v) => return Ok(v),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+fn build_resume_packet(resume: &Value) -> Value {
+    json!({
+        "candidate_name": resume.get("candidate_name").cloned().unwrap_or(json!("")),
+        "years_label": resume.get("years_label").cloned().unwrap_or(json!("")),
+        "summary": clip_chars(resume.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 500),
+        "skills": resume.get("skills").cloned().unwrap_or(json!([])),
+        "experiences": resume.get("experiences").cloned().unwrap_or(json!([])),
+        "projects": resume.get("projects").cloned().unwrap_or(json!([])),
+        "education": resume.get("education").cloned().unwrap_or(json!([])),
+        "raw_text_excerpt": clip_chars(resume.get("raw_text").and_then(|v| v.as_str()).unwrap_or(""), 1400),
+    })
+}
+
+fn build_intel_packet(intel: Option<&Value>) -> Value {
+    intel
+        .map(|i| {
+            json!({
+                "registered_name": i.get("registered_name").cloned().unwrap_or(json!("")),
+                "credit": i.get("credit").cloned().unwrap_or(json!({})),
+                "reputation": i.get("reputation").cloned().unwrap_or(json!({})),
+                "summary": clip_chars(i.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 240),
+                "company_report": i.get("company_report").cloned().unwrap_or(json!({})),
+                "snippets": i.get("snippets").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter().take(6).map(|s| json!({
+                        "title": s.get("title").cloned().unwrap_or(json!("")),
+                        "snippet": clip_chars(s.get("snippet").and_then(|v| v.as_str()).unwrap_or(""), 220),
+                        "url": s.get("url").cloned().unwrap_or(json!("")),
+                        "kind": s.get("kind").cloned().unwrap_or(json!("reputation")),
+                    })).collect::<Vec<_>>()
+                }).unwrap_or_default(),
+            })
+        })
+        .unwrap_or_else(|| json!({}))
+}
+
+pub fn parse_analysis_content(raw: &str, model: &str) -> Result<Value, String> {
+    let parsed = extract_json_object(raw)?;
+    let rubric = parsed
+        .get("rubric")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| "模型未返回 rubric 分项评分".to_string())?;
+    let core = json_i64(rubric.get("core_responsibility"))
+        .ok_or_else(|| "缺少核心职责契合评分".to_string())?;
+    let skill = json_i64(rubric.get("skill_match"))
+        .ok_or_else(|| "缺少技能实战匹配评分".to_string())?;
+    let business = json_i64(rubric.get("business_seniority"))
+        .ok_or_else(|| "缺少业务场景与资历评分".to_string())?;
+    if !(0..=40).contains(&core) || !(0..=35).contains(&skill) || !(0..=25).contains(&business) {
+        return Err("模型返回的 rubric 分项超出固定范围".to_string());
+    }
+    let match_score = (core + skill + business).clamp(0, 100);
+    let verdict = parsed
+        .get("match_verdict")
+        .and_then(|v| v.as_str())
+        .filter(|v| matches!(*v, "强烈推荐" | "值得沟通" | "谨慎考虑" | "不匹配"))
+        .unwrap_or_else(|| score_verdict(match_score))
+        .to_string();
+    Ok(json!({
+        "used_llm": true,
+        "model": model,
+        "rubric": {
+            "core_responsibility": core,
+            "core_responsibility_max": 40,
+            "skill_match": skill,
+            "skill_match_max": 35,
+            "business_seniority": business,
+            "business_seniority_max": 25,
+        },
+        "match_score": match_score,
+        "match_verdict": verdict,
+        "match_reason": clip_chars(
+            parsed.get("match_reason").and_then(|v| v.as_str()).unwrap_or(""),
+            80,
+        ),
+        "matched_points": string_array(parsed.get("matched_points"), 10),
+        "gap_points": string_array(parsed.get("gap_points"), 10),
+        "probe_questions": string_array(parsed.get("probe_questions"), 3),
+    }))
+}
+
+pub async fn analyze_job_with_llm(
+    job: &Value,
+    resume: &Value,
+    intel: Option<&Value>,
+    settings: &HashMap<String, String>,
+) -> Value {
+    let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("").to_string();
+    let prompt = format!(
+        "你是严谨的求职匹配顾问。请**只做岗位匹配深度评估与 3 条针对性追问**（无需生成打招呼语或企业背调）。\n\
+\n【固定评分 Rubric，必须分别给分并由 rubric 字段返回】\n\
+1. core_responsibility：核心职责契合 0-40 分，必须逐条对照 JD 原话与简历真实职责；\n\
+2. skill_match：技能实战匹配 0-35 分，只按简历中真实出现并有实践描述的技术栈给分；\n\
+3. business_seniority：业务场景与资历 0-25 分，结合行业场景、年限、团队规模评估。\n\
+match_score 由以上三项相加（0-100），不得另造分数。\n\
+- 严禁编造简历中未出现的经历；probe_questions 恰好 3 条，直击本岗核心业务/加班作息/外包驻场或晋升。\n\
+\n【岗位】标题：{title} | 公司：{company} | 城市：{city} | 薪资：{salary} | 经验：{exp} | 规模：{scale} | 行业：{industry}\n\
+JD：\n{jd}\n\
+\n【候选人真实简历】\n{resume_packet}\n\
+\n【已知企业背景摘要】\n{intel_hint}\n\
+\n只返回一个合法 JSON 对象，格式严格如下：\n\
+{{\"rubric\":{{\"core_responsibility\":0,\"skill_match\":0,\"business_seniority\":0}},\
+\"match_score\":0,\"match_verdict\":\"强烈推荐|值得沟通|谨慎考虑|不匹配\",\
+\"match_reason\":\"一句话客观评价(<=80字)\",\"matched_points\":[\"...\"],\"gap_points\":[\"...\"],\
+\"probe_questions\":[\"追问1\",\"追问2\",\"追问3\"]}}",
+        title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or(""),
+        company = job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""),
+        city = job.get("city").and_then(|v| v.as_str()).unwrap_or(""),
+        salary = job.get("salary_range").and_then(|v| v.as_str()).unwrap_or(""),
+        exp = job.get("experience_req").and_then(|v| v.as_str()).unwrap_or(""),
+        scale = job.get("scale").and_then(|v| v.as_str()).unwrap_or(""),
+        industry = job.get("industry").and_then(|v| v.as_str()).unwrap_or(""),
+        jd = clip_chars(job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""), 2400),
+        resume_packet = build_resume_packet(resume),
+        intel_hint = intel
+            .and_then(|i| i.get("summary").and_then(|v| v.as_str()))
+            .unwrap_or(""),
+    );
+    match call_llm_for_parsed_json(
+        settings,
+        "你是严谨的求职匹配评估顾问，只输出一个紧凑合法 JSON 对象，不要 markdown 代码块。",
+        &prompt,
+        0.2,
+        |raw| parse_analysis_content(raw, &model),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "used_llm": false, "error": e }),
+    }
+}
+
+pub async fn refine_company_intel_with_llm(
+    job: &Value,
+    intel: Option<&Value>,
+    settings: &HashMap<String, String>,
+) -> Value {
+    let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("").to_string();
+    let welfare_tags = job
+        .get("welfare_tags")
+        .or_else(|| job.pointer("/external_meta/welfare_tags"))
+        .cloned()
+        .unwrap_or(json!([]));
+    let work_time = job
+        .get("work_time_hint")
+        .or_else(|| job.pointer("/external_meta/work_time_hint"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let prompt = format!(
+        "你是严谨的企业背调信息提炼助手。请**仅根据下方 Boss 原始信息与联网检索片段提炼企业背调报告**，严禁编造。\n\
+- 没有证据的字段必须逐字输出「{unknown}」。\n\
+- sources 只能引用下方提供的真实 URL，不得编造链接；kind 只能是 business / welfare / credit / reputation。\n\
+- red_flags 只写有明确证据支撑的真实风险（如外包驻场、裁员欠薪、职级薪资错配、单休加班等）。\n\
+\n【岗位与企业原始信息】\n\
+公司：{company} | 岗位：{title} | 城市：{city} | 薪资：{salary} | 规模：{scale} | 融资：{financing} | 行业：{industry}\n\
+Boss 福利标签：{welfare} | 工作时间线索：{work_time}\n\
+公司简介：{intro}\n\
+\n【企业工商与联网检索片段】\n{intel_packet}\n\
+\n只返回一个合法 JSON 对象，格式严格如下：\n\
+{{\"company_report\":{{\"generated_by\":\"llm\",\"business\":\"主营业务与核心产品一句话\",\
+\"profitability\":\"营收/盈利/融资状况\",\"team_size\":\"团队规模与参保人数\",\
+\"work_schedule\":\"是否双休/加班情况\",\"welfare\":\"福利待遇亮点\",\
+\"highlights\":[\"正面亮点\"],\"red_flags\":[\"真实风险/槽点\"],\
+\"sources\":[{{\"title\":\"...\",\"url\":\"https://...\",\"kind\":\"business|welfare|credit|reputation\"}}],\
+\"updated_at\":\"ISO8601\"}}}}",
+        unknown = COMPANY_REPORT_UNKNOWN,
+        company = job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""),
+        title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or(""),
+        city = job.get("city").and_then(|v| v.as_str()).unwrap_or(""),
+        salary = job.get("salary_range").and_then(|v| v.as_str()).unwrap_or(""),
+        scale = job.get("scale").and_then(|v| v.as_str()).unwrap_or(""),
+        financing = job.get("financing").and_then(|v| v.as_str()).unwrap_or(""),
+        industry = job.get("industry").and_then(|v| v.as_str()).unwrap_or(""),
+        welfare = welfare_tags,
+        work_time = work_time,
+        intro = clip_chars(job.get("company_intro").and_then(|v| v.as_str()).unwrap_or(""), 700),
+        intel_packet = build_intel_packet(intel),
+    );
+    match call_llm_for_parsed_json(
+        settings,
+        "你是严谨的企业背调提炼助手，只输出一个紧凑合法 JSON 对象，不要 markdown 代码块。",
+        &prompt,
+        0.15,
+        |raw| {
+            let parsed = extract_json_object(raw)?;
+            let src = parsed.get("company_report").unwrap_or(&parsed);
+            let mut report = normalize_company_report(Some(src), "llm");
+            report["updated_at"] = json!(chrono::Utc::now().to_rfc3339());
+            Ok(json!({
+                "used_llm": true,
+                "model": model,
+                "company_report": report,
+            }))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "used_llm": false, "error": e }),
+    }
+}
+
+pub async fn generate_greeting_with_llm(
+    job: &Value,
+    resume: &Value,
+    _intel: Option<&Value>,
+    settings: &HashMap<String, String>,
+) -> Value {
+    let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("").to_string();
+    let prev = job.get("custom_greeting").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let prompt = format!(
+        "你是真诚、自然、不油腻的求职沟通助手。请根据候选人真实简历与岗位 JD，写一条全新的首轮打招呼语。\n\
+【硬约束】\n\
+- 严格 <=110 字，像真人在招聘软件打字，切忌「您好！看到贵司在招……」这类空洞套话，不要列点符号。\n\
+- 严禁编造简历中未出现的公司、年限、技能、项目或业绩；聚焦 1-2 个和 JD 最贴合的真实实战亮点。\n\
+- 若下方有上一版草稿，请换一个更自然、差异化的切入角度重写。\n\
+\n【岗位】{title} · {company}（{salary}）\nJD：\n{jd}\n\
+\n【候选人真实简历】\n{resume_packet}\n\
+{prev_hint}\n\
+只返回一个合法 JSON 对象：{{\"greeting\":\"...\"}}",
+        title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or(""),
+        company = job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""),
+        salary = job.get("salary_range").and_then(|v| v.as_str()).unwrap_or(""),
+        jd = clip_chars(job.get("jd_text").and_then(|v| v.as_str()).unwrap_or(""), 1600),
+        resume_packet = build_resume_packet(resume),
+        prev_hint = if prev.is_empty() {
+            String::new()
+        } else {
+            format!("\n【上一版草稿（请换角度重写）】\n{prev}")
+        },
+    );
+    match call_llm_for_parsed_json(
+        settings,
+        "你是求职沟通助手，只输出一个紧凑合法 JSON 对象 {\"greeting\":\"...\"}，不要 markdown 代码块。",
+        &prompt,
+        0.55,
+        |raw| {
+            let parsed = extract_json_object(raw)?;
+            let generated = clip_chars(
+                parsed.get("greeting").and_then(|v| v.as_str()).unwrap_or(""),
+                110,
+            );
+            if generated.trim().is_empty() {
+                return Err("模型未返回有效招呼语".to_string());
+            }
+            let guard = fact_guard_check(resume, &json!(generated));
+            let safe = if guard.get("passed").and_then(|v| v.as_bool()).unwrap_or(false) {
+                generated
+            } else {
+                String::new()
+            };
+            Ok(json!({
+                "used_llm": true,
+                "model": model,
+                "greeting": safe,
+                "greeting_fact_guard": guard,
+            }))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => json!({ "used_llm": false, "error": e }),
+    }
+}

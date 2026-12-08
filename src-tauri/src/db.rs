@@ -600,6 +600,7 @@ impl Database {
             ("experience_mode", "all"),
             ("home_address", ""),
             ("home_city", ""),
+            ("amap_api_key", ""),
             ("deliver_auto_send", "true"),
             ("deliver_send_image", "true"),
             ("daily_check_enabled", "true"),

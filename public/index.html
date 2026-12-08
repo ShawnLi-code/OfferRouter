@@ -528,6 +528,11 @@
                   <input type="text" name="home_address" placeholder="选填；留空将彻底隐藏界面所有通勤选项">
                 </label>
                 <label class="field">
+                  <span>高德地图 Web 服务 Key（免费 5000 次/天 · 0.3 秒精准算通勤）</span>
+                  <input type="password" name="amap_api_key" placeholder="选填；留空也可在岗位页一键跳转高德/百度看路线">
+                  <span class="muted">百度地图网页端已加验证码风控；在高德开放平台创建「Web 服务」Key 即可免浏览器精准算公交/骑行/驾车耗时 <a href="https://lbs.amap.com/api/webservice/create-project-and-key" data-open-https="https://lbs.amap.com/api/webservice/create-project-and-key" target="_blank" rel="noopener noreferrer">申请指引 ↗</a></span>
+                </label>
+                <label class="field">
                   <span>点击「一键打招呼」默认行为</span>
                   <select name="deliver_auto_send">
                     <option value="true">全自动发出招呼语 + 图片简历</option>
