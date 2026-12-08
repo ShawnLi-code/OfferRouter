@@ -2167,6 +2167,7 @@ impl Database {
 
         let mut by_day_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
         let mut by_kw_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
+        let mut by_day_kw_map: HashMap<String, HashMap<String, (i64, i64, i64)>> = HashMap::new();
         let non_chat_jobs: Vec<&Value> = all_jobs
             .iter()
             .filter(|j| j.get("filter_status").and_then(|v| v.as_str()) != Some("CHAT_ONLY"))
@@ -2187,6 +2188,13 @@ impl Database {
             } else if fs == "FILTERED" {
                 total_filtered += 1;
             }
+            let kw_raw = j
+                .get("matched_query")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未知来源");
+            let kw = sanitize_mojibake_query(kw_raw);
             let day_key = j
                 .get("created_at")
                 .and_then(|v| v.as_str())
@@ -2195,17 +2203,18 @@ impl Database {
                 .take(10)
                 .collect::<String>();
             if !day_key.is_empty() {
-                let entry = by_day_map.entry(day_key).or_insert((0, 0, 0));
+                let entry = by_day_map.entry(day_key.clone()).or_insert((0, 0, 0));
                 entry.0 += 1;
                 if is_pass { entry.1 += 1; } else if fs == "FILTERED" { entry.2 += 1; }
+
+                let dkw = by_day_kw_map
+                    .entry(day_key)
+                    .or_default()
+                    .entry(kw.clone())
+                    .or_insert((0, 0, 0));
+                dkw.0 += 1;
+                if is_pass { dkw.1 += 1; } else if fs == "FILTERED" { dkw.2 += 1; }
             }
-            let kw_raw = j
-                .get("matched_query")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("未知来源");
-            let kw = sanitize_mojibake_query(kw_raw);
             let k_entry = by_kw_map.entry(kw).or_insert((0, 0, 0));
             k_entry.0 += 1;
             if is_pass { k_entry.1 += 1; } else if fs == "FILTERED" { k_entry.2 += 1; }
@@ -2214,7 +2223,37 @@ impl Database {
         let today_row = by_day_map.get(&today).cloned().unwrap_or((0, 0, 0));
         let mut by_day: Vec<Value> = by_day_map
             .into_iter()
-            .map(|(d, (n, k, f))| json!({ "run_date": d, "new_count": n, "kept_count": k, "filtered_count": f }))
+            .map(|(d, (n, k, f))| {
+                let mut day_kws: Vec<Value> = by_day_kw_map
+                    .remove(&d)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(kw, (t, kept, filt))| {
+                        json!({ "keyword": kw, "total": t, "kept": kept, "filtered": filt })
+                    })
+                    .collect();
+                day_kws.sort_by(|a, b| {
+                    b["kept"]
+                        .as_i64()
+                        .cmp(&a["kept"].as_i64())
+                        .then_with(|| b["total"].as_i64().cmp(&a["total"].as_i64()))
+                        .then_with(|| a["keyword"].as_str().cmp(&b["keyword"].as_str()))
+                });
+                let kw_preview: Vec<String> = day_kws
+                    .iter()
+                    .take(3)
+                    .filter_map(|x| x["keyword"].as_str().map(String::from))
+                    .collect();
+                json!({
+                    "run_date": d,
+                    "new_count": n,
+                    "kept_count": k,
+                    "filtered_count": f,
+                    "keyword_count": day_kws.len(),
+                    "keywords_preview": kw_preview,
+                    "keywords": day_kws,
+                })
+            })
             .collect();
         by_day.sort_by(|a, b| b["run_date"].as_str().cmp(&a["run_date"].as_str()));
 

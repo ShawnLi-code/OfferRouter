@@ -1879,5 +1879,22 @@ fn test_extract_json_object_and_mojibake_query_repair() {
         "reopened DB must have zero mojibake queries in telemetry: {kws:?}"
     );
     assert!(kws.iter().any(|row| row["keyword"] == "AI应用测试"));
+    // Verify per-day keyword drill-down is populated
+    let by_day = telemetry["by_day"].as_array().unwrap();
+    assert!(!by_day.is_empty());
+    assert_eq!(by_day[0]["keyword_count"], 1);
+    assert_eq!(by_day[0]["keywords"][0]["keyword"], "AI应用测试");
+
+    // Verify GitHub CI email containing "OfferRouter" is NOT misclassified as an interview invite
+    let gh_ci_mail = json!({
+        "sender": "ShawnLi <notifications@github.com>",
+        "subject": "[ShawnLi-code/offerrouter-site] Run failed: Sync Latest OfferRouter Release",
+        "snippet": "Workflow run failed",
+        "unread": true
+    });
+    assert!(
+        classify_recruit_email(&gh_ci_mail).is_none(),
+        "GitHub CI notification email must not be classified as a recruitment email"
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

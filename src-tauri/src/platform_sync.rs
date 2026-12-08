@@ -267,9 +267,13 @@ pub fn classify_recruit_email(mail: &Value) -> Option<Value> {
     let snippet = mail.get("snippet").and_then(|v| v.as_str()).unwrap_or("").trim();
     let hay = format!("{sender} {subject} {snippet}");
 
-    let re_signal = Regex::new(r"(?i)面试|笔试|测评|初筛|复试|终面|一面|二面|HR面|Offer|录用|简历|应聘|招聘|职位|岗位|测试|开发|北森|beisen|moka|mokahr|飞书招聘|feishu|牛客|nowcoder|智联|zhaopin|前程无忧|51job|拉勾|boss直聘|猎聘").unwrap();
+    let re_signal = Regex::new(r"(?i)面试|笔试|测评|初筛|复试|终面|一面|二面|HR面|\boffer\b|录用|简历|应聘|招聘|职位|岗位|测试|开发|北森|beisen|moka|mokahr|飞书招聘|feishu|牛客|nowcoder|智联|zhaopin|前程无忧|51job|拉勾|boss直聘|猎聘").unwrap();
     let re_noise = Regex::new(r"验证码|登录提醒|账单|信用卡|快递|外卖|促销|会员到期|活动推荐|广告").unwrap();
+    let re_dev_ci_noise = Regex::new(r"(?i)notifications@github\.com|github actions|workflow run|run failed:|run succeeded:|\[[^\]]+/[^\]]+\]\s*(?:run |release |pr |issue )|offerrouter").unwrap();
 
+    if re_dev_ci_noise.is_match(&hay) {
+        return None;
+    }
     if re_noise.is_match(subject) && !re_signal.is_match(subject) {
         return None;
     }
@@ -277,7 +281,7 @@ pub fn classify_recruit_email(mail: &Value) -> Option<Value> {
         return None;
     }
 
-    let re_int = Regex::new(r"(?i)面试邀请|邀请面试|面试邀约|邀约面试|约面|安排面试|视频面试|现场面试|面试通知|一面|二面|终面|笔试邀请|在线笔试|在线测评|Offer|录用通知").unwrap();
+    let re_int = Regex::new(r"(?i)面试邀请|邀请面试|面试邀约|邀约面试|约面|安排面试|视频面试|现场面试|面试通知|一面|二面|终面|笔试邀请|在线笔试|在线测评|\boffer\b|录用通知").unwrap();
     let re_rej = Regex::new(r"感谢您的投递|暂不匹配|未能通过|遗憾通知|暂不合适|停止招聘|不予录用|人才库").unwrap();
 
     let (mapped_status, plat_stage, boss_stage) = if re_int.is_match(&hay) {

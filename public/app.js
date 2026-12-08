@@ -37,6 +37,10 @@ const state = {
   batchRunning: false,
   batchAbortRequested: false,
   jobDetailCache: new Map(),
+  funnelTab: "drill", // "drill" | "platforms" | "blacklist"
+  telemetrySelectedDate: null, // null = auto-pick latest day; "ALL" = all dates summary; "YYYY-MM-DD" = specific day
+  telemetryKwSort: "kept", // "kept" | "rate"
+  telemetryKwSearch: "",
 };
 
 const els = {
@@ -117,9 +121,13 @@ const els = {
   funnelCards: document.getElementById("funnel-cards"),
   platformFunnelStrip: document.getElementById("platform-funnel-strip"),
   patrolKpiStrip: document.getElementById("patrol-kpi-strip"),
-  patrolRunsTableBody: document.querySelector("#patrol-runs-table tbody"),
-  dailyBreakdownTableBody: document.querySelector("#daily-breakdown-table tbody"),
+  telemetryDayList: document.getElementById("telemetry-day-list"),
+  telemetryDetailTitle: document.getElementById("telemetry-detail-title"),
+  telemetryDetailSub: document.getElementById("telemetry-detail-sub"),
+  telemetryDayRuns: document.getElementById("telemetry-day-runs"),
+  telemetryKwSearch: document.getElementById("telemetry-kw-search"),
   keywordStatsTableBody: document.querySelector("#keyword-stats-table tbody"),
+  cntBlacklist: document.getElementById("cnt-blacklist"),
   tracksConfigList: document.getElementById("tracks-config-list"),
   settingsForm: document.getElementById("settings-form"),
   blacklistForm: document.getElementById("blacklist-form"),
@@ -2513,147 +2521,294 @@ els.resumeEditForm.addEventListener("submit", async (e) => {
 // ============================================================================
 // VIEW 3 & VIEW 4: Telemetry, Blacklist & Clean Settings
 // ============================================================================
+function switchFunnelTab(tabKey) {
+  state.funnelTab = tabKey || "drill";
+  document.querySelectorAll("[data-funnel-tab]").forEach((btn) => {
+    const active = btn.dataset.funnelTab === state.funnelTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  ["drill", "platforms", "blacklist"].forEach((k) => {
+    const panel = document.getElementById(`funnel-panel-${k}`);
+    if (panel) panel.hidden = k !== state.funnelTab;
+  });
+}
+
+document.querySelectorAll("[data-funnel-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchFunnelTab(btn.dataset.funnelTab));
+});
+
+els.telemetryKwSearch?.addEventListener("input", () => {
+  state.telemetryKwSearch = els.telemetryKwSearch.value.trim().toLowerCase();
+  renderTelemetryDetailPane();
+});
+
+document.querySelectorAll("[data-kw-sort]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    state.telemetryKwSort = btn.dataset.kwSort || "kept";
+    document.querySelectorAll("[data-kw-sort]").forEach((b) => b.classList.toggle("active", b === btn));
+    renderTelemetryDetailPane();
+  });
+});
+
+if (els.telemetryDayList && els.telemetryDayList.dataset.bound !== "1") {
+  els.telemetryDayList.dataset.bound = "1";
+  els.telemetryDayList.addEventListener("click", (e) => {
+    const item = e.target.closest("[data-pick-day]");
+    if (!item) return;
+    state.telemetrySelectedDate = item.dataset.pickDay;
+    renderTelemetryDayList();
+    renderTelemetryDetailPane();
+  });
+}
+
+if (els.keywordStatsTableBody && els.keywordStatsTableBody.dataset.bound !== "1") {
+  els.keywordStatsTableBody.dataset.bound = "1";
+  els.keywordStatsTableBody.addEventListener("click", (e) => {
+    const jump = e.target.closest("[data-jump-kw]");
+    if (!jump) return;
+    const kw = jump.dataset.jumpKw || "";
+    if (!kw || kw === "未知来源") return;
+    state.searchText = kw.toLowerCase();
+    state.searchScope = "all";
+    state.currentPage = 1;
+    if (els.jobSearchInput) els.jobSearchInput.value = kw;
+    syncSearchScopeBtn();
+    switchView("jobs");
+    renderJobList(true);
+    renderInspector(false);
+    els.liveLogLatest.textContent = `已按巡检关键词「${kw}」筛选岗位（含来源词与全文）`;
+  });
+}
+
 function renderFunnel() {
   const f = state.data?.funnel;
   if (!f) return;
   const replyRate = f.delivered > 0 ? Math.round((f.replied / f.delivered) * 100) : 0;
   const ivRate = f.delivered > 0 ? Math.round((f.interviews / f.delivered) * 100) : 0;
-  els.funnelCards.innerHTML = `
-    <div class="funnel-card">
-      <strong>精选岗位池</strong>
-      <div class="muted">精选保留 ${esc(f.eligible_jobs ?? f.total_jobs)} 条（累计抓 ${esc(f.total_jobs)}）</div>
-      <div class="muted">自动过滤杂岗 ${esc(f.filtered_out ?? 0)} 条</div>
-    </div>
-    <div class="funnel-card">
-      <strong>匹配分布</strong>
-      <div class="muted">高匹配推荐：${esc(f.direct_apply ?? 0)} 条</div>
-      <div class="muted">良好可聊：${esc(f.revise_first ?? 0)} 条</div>
-    </div>
-    <div class="funnel-card">
-      <strong>全平台投递转化</strong>
-      <div class="muted">已投 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%)${f.drafts ? ` · 草稿 ${esc(f.drafts)}` : ""}</div>
-      <div class="muted">约面/笔试 ${esc(f.interviews ?? 0)} (${ivRate}%)</div>
-    </div>
-  `;
+  if (els.funnelCards) {
+    els.funnelCards.innerHTML = `
+      <span class="meta-pill">精选保留 ${esc(f.eligible_jobs ?? f.total_jobs)} / ${esc(f.total_jobs)}</span>
+      <span class="meta-pill">高匹配 ${esc(f.direct_apply ?? 0)}</span>
+      <span class="meta-pill">已投 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%) · 面试 ${esc(f.interviews ?? 0)} (${ivRate}%)</span>
+    `;
+  }
 
   if (els.platformFunnelStrip) {
     const byPlat = Array.isArray(f.by_platform) ? f.by_platform : [];
-    if (byPlat.length === 0) {
-      els.platformFunnelStrip.innerHTML = "";
-    } else {
-      els.platformFunnelStrip.innerHTML = byPlat
-        .map((p) => `
-          <div class="funnel-card plat-funnel-card">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-              ${platformBadgeHtml(p.platform)}
-              <span class="muted" style="font-size:11.5px;">回复率 ${esc(p.reply_rate ?? 0)}%</span>
-            </div>
-            <div style="font-size:13px;font-weight:600;margin-top:4px;">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
-            <div class="muted" style="font-size:11.5px;">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
+    els.platformFunnelStrip.innerHTML = byPlat
+      .map((p) => `
+        <div class="funnel-card plat-funnel-card">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            ${platformBadgeHtml(p.platform)}
+            <span class="muted" style="font-size:11.5px;">回复率 ${esc(p.reply_rate ?? 0)}%</span>
           </div>
-        `)
-        .join("");
+          <div style="font-size:13.5px;font-weight:700;margin-top:4px;">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
+          <div class="muted" style="font-size:11.5px;">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
+        </div>
+      `)
+      .join("");
+  }
+
+  if (els.cntBlacklist) {
+    els.cntBlacklist.textContent = String((state.data?.blacklist || []).length);
+  }
+  switchFunnelTab(state.funnelTab);
+  renderScrapeTelemetry();
+}
+
+function getTelemetryActiveDate() {
+  const days = state.data?.scrape_telemetry?.by_day || [];
+  if (state.telemetrySelectedDate === "ALL") return "ALL";
+  if (state.telemetrySelectedDate && days.some((d) => d.run_date === state.telemetrySelectedDate)) {
+    return state.telemetrySelectedDate;
+  }
+  return days.length ? days[0].run_date : "ALL";
+}
+
+function renderTelemetryDayList() {
+  if (!els.telemetryDayList) return;
+  const st = state.data?.scrape_telemetry;
+  if (!st) return;
+  const days = st.by_day || [];
+  const activeDate = getTelemetryActiveDate();
+  state.telemetrySelectedDate = activeDate;
+  const allKwsCount = (st.by_keyword || []).length;
+  const totalRate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
+
+  const allItemHtml = `
+    <button type="button" class="day-item ${activeDate === "ALL" ? "active" : ""}" role="option" aria-selected="${activeDate === "ALL"}" data-pick-day="ALL">
+      <div class="day-item-top">
+        <strong>全部日期汇总</strong>
+        <span class="day-kw-badge">${allKwsCount} 词</span>
+      </div>
+      <div class="day-item-stats">
+        <span>抓 ${esc(st.total_jobs)}</span>
+        <span class="num-kept">留 ${esc(st.total_kept)}</span>
+        <span class="muted">留存 ${totalRate}%</span>
+      </div>
+    </button>
+  `;
+
+  const dayItemsHtml = days.map((d) => {
+    const selected = activeDate === d.run_date;
+    const rate = d.new_count > 0 ? Math.round((d.kept_count / d.new_count) * 100) : 0;
+    const kwCount = d.keyword_count ?? (Array.isArray(d.keywords) ? d.keywords.length : 0);
+    const preview = Array.isArray(d.keywords_preview) && d.keywords_preview.length
+      ? d.keywords_preview
+      : (Array.isArray(d.keywords) ? d.keywords.slice(0, 3).map((x) => x.keyword) : []);
+    const moreCnt = Math.max(0, kwCount - preview.length);
+    return `
+      <button type="button" class="day-item ${selected ? "active" : ""}" role="option" aria-selected="${selected}" data-pick-day="${esc(d.run_date)}">
+        <div class="day-item-top">
+          <strong>${esc(d.run_date)}</strong>
+          <span class="day-kw-badge">${kwCount} 词</span>
+        </div>
+        <div class="day-item-stats">
+          <span>新抓 ${esc(d.new_count)}</span>
+          <span class="num-kept">留 ${esc(d.kept_count)}</span>
+          <span class="num-filt">滤 ${esc(d.filtered_count)}</span>
+          <span class="muted">${rate}%</span>
+        </div>
+        ${preview.length ? `
+          <div class="day-kw-preview">
+            ${preview.map((kw) => `<span class="day-kw-chip">${esc(kw)}</span>`).join("")}
+            ${moreCnt > 0 ? `<span class="day-kw-more">+${moreCnt}</span>` : ""}
+          </div>` : ""}
+      </button>
+    `;
+  }).join("");
+
+  els.telemetryDayList.innerHTML = allItemHtml + (dayItemsHtml || `<div class="empty-state" style="padding:20px;">暂无按日抓取记录。</div>`);
+}
+
+function renderTelemetryDetailPane() {
+  const st = state.data?.scrape_telemetry;
+  const runs = state.data?.patrol_runs || [];
+  if (!st || !els.keywordStatsTableBody) return;
+
+  const activeDate = getTelemetryActiveDate();
+  const days = st.by_day || [];
+  const dayObj = activeDate === "ALL" ? null : days.find((d) => d.run_date === activeDate);
+  let kws = dayObj
+    ? (Array.isArray(dayObj.keywords) ? [...dayObj.keywords] : [])
+    : [...(st.by_keyword || [])];
+
+  if (els.telemetryDetailTitle) {
+    els.telemetryDetailTitle.textContent = dayObj
+      ? `${dayObj.run_date} · 当日搜索关键词（共 ${kws.length} 词）`
+      : `全部日期汇总 · 岗位关键词产出（共 ${kws.length} 词）`;
+  }
+  if (els.telemetryDetailSub) {
+    if (dayObj) {
+      const rate = dayObj.new_count > 0 ? Math.round((dayObj.kept_count / dayObj.new_count) * 100) : 0;
+      els.telemetryDetailSub.textContent = `当日新抓 ${dayObj.new_count} · 精选 ${dayObj.kept_count} · 留存 ${rate}%`;
+    } else {
+      const rate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
+      els.telemetryDetailSub.textContent = `累计 ${st.total_jobs} · 精选 ${st.total_kept} · 留存 ${rate}%`;
     }
   }
 
-  renderScrapeTelemetry();
+  // Show patrol run badges for the selected day (or latest 4 runs for ALL)
+  if (els.telemetryDayRuns) {
+    const matchedRuns = dayObj
+      ? runs.filter((r) => r.run_date === dayObj.run_date)
+      : runs.slice(0, 4);
+    if (matchedRuns.length) {
+      els.telemetryDayRuns.hidden = false;
+      els.telemetryDayRuns.innerHTML = `<span class="runs-strip-label">${dayObj ? "当日批次" : "最近批次"}</span>` + matchedRuns.map((r) => {
+        const modeText = r.mode === "SINGLE" ? "单词快采" : "每日巡检";
+        const timeShort = r.finished_at ? fmtTime(r.finished_at).slice(dayObj ? 11 : 5, 16) : r.run_date;
+        const quotaTxt = r.planned_quota ? `${r.scanned_count}/${r.planned_quota}` : `${r.scanned_count}`;
+        return `<span class="run-pill"><strong>${esc(timeShort)}</strong> ${esc(modeText)} · 扫 ${esc(quotaTxt)} / 留 ${esc(r.kept_count)}</span>`;
+      }).join("");
+    } else {
+      els.telemetryDayRuns.hidden = true;
+      els.telemetryDayRuns.innerHTML = "";
+    }
+  }
+
+  if (state.telemetryKwSearch) {
+    kws = kws.filter((k) => String(k.keyword || "").toLowerCase().includes(state.telemetryKwSearch));
+  }
+  if (state.telemetryKwSort === "rate") {
+    kws.sort((a, b) => {
+      const ra = a.total > 0 ? a.kept / a.total : 0;
+      const rb = b.total > 0 ? b.kept / b.total : 0;
+      return rb - ra || (b.kept - a.kept);
+    });
+  } else {
+    kws.sort((a, b) => (b.kept - a.kept) || (b.total - a.total));
+  }
+
+  els.keywordStatsTableBody.innerHTML = kws.length
+    ? kws.map((k) => {
+        const pct = k.total > 0 ? Math.round((k.kept / k.total) * 100) : 0;
+        const canJump = k.keyword && k.keyword !== "未知来源";
+        return `
+          <tr>
+            <td><strong>${esc(k.keyword)}</strong></td>
+            <td>${esc(k.total)}</td>
+            <td class="num-kept">${esc(k.kept)}</td>
+            <td class="num-filt">${esc(k.filtered)}</td>
+            <td>
+              <div class="rate-cell">
+                <span class="rate-bar"><i style="width:${pct}%"></i></span>
+                <span class="rate-num">${pct}%</span>
+              </div>
+            </td>
+            <td style="text-align:right;">
+              ${canJump ? `<button type="button" class="kw-jump-btn" data-jump-kw="${esc(k.keyword)}">看岗 →</button>` : `<span class="muted">-</span>`}
+            </td>
+          </tr>
+        `;
+      }).join("")
+    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">该筛选下暂无关键词记录。</td></tr>`;
 }
 
 function renderScrapeTelemetry() {
   const st = state.data?.scrape_telemetry;
-  const runs = state.data?.patrol_runs || [];
+  const f = state.data?.funnel || {};
   if (!st || !els.patrolKpiStrip) return;
 
   const quotaBadge = st.today_quota_filled
-    ? `<span class="zone-tag zone-GREEN" style="margin-left:4px;">今日已满</span>`
+    ? `<span class="zone-tag zone-GREEN" style="margin-left:4px;">已满</span>`
     : st.today_ran
-      ? `<span class="zone-tag zone-YELLOW" style="margin-left:4px;">进行中/未满</span>`
-      : `<span class="meta-pill" style="margin-left:4px;">今日待巡检</span>`;
+      ? `<span class="zone-tag zone-YELLOW" style="margin-left:4px;">进行中</span>`
+      : `<span class="meta-pill" style="margin-left:4px;">待巡检</span>`;
+  const replyRate = f.delivered > 0 ? Math.round((f.replied / f.delivered) * 100) : 0;
+  const keepRate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
 
   els.patrolKpiStrip.innerHTML = `
     <div class="funnel-card">
       <strong>今日巡检进度 ${quotaBadge}</strong>
-      <div style="font-size:15px;font-weight:700;">${esc(st.today_patrol_scanned)} / ${esc(st.planned_quota)} 条次</div>
-      <div class="muted">${esc(st.keyword_count)} 词 × ${esc(st.profiles_count)} 账号 × ${esc(st.max_per_keyword)} 条/词</div>
+      <div class="kpi-num">${esc(st.today_patrol_scanned)} / ${esc(st.planned_quota)}</div>
+      <div class="muted">${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词</div>
     </div>
     <div class="funnel-card">
-      <strong>今日新发现岗位</strong>
-      <div style="font-size:15px;font-weight:700;">新抓 ${esc(st.today_new_count)} → 留下 ${esc(st.today_new_kept)} 条</div>
-      <div class="muted">过滤不符 ${esc(st.today_new_filtered)} 条</div>
+      <strong>今日新发现</strong>
+      <div class="kpi-num">抓 ${esc(st.today_new_count)} · 留 ${esc(st.today_new_kept)}</div>
+      <div class="muted">自动过滤 ${esc(st.today_new_filtered)} 条</div>
     </div>
     <div class="funnel-card">
-      <strong>历史累计去重池</strong>
-      <div style="font-size:15px;font-weight:700;">累计 ${esc(st.total_jobs)} → 精选 ${esc(st.total_kept)} 条</div>
-      <div class="muted">留存率 ${st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0}%</div>
+      <strong>历史精选去重池</strong>
+      <div class="kpi-num">${esc(st.total_kept)} / ${esc(st.total_jobs)}</div>
+      <div class="muted">留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条</div>
     </div>
     <div class="funnel-card">
-      <strong>命中理想薪资</strong>
-      <div style="font-size:15px;font-weight:700;">${esc(st.salary_ideal_count)} 条</div>
-      <div class="muted">在设置里填写理想薪资范围后自动高亮</div>
+      <strong>全平台投递转化</strong>
+      <div class="kpi-num">已投 ${esc(f.delivered ?? 0)} · 回 ${esc(f.replied ?? 0)}</div>
+      <div class="muted">回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}</div>
     </div>
   `;
 
-  if (els.patrolRunsTableBody) {
-    els.patrolRunsTableBody.innerHTML = runs.length
-      ? runs
-          .map((r) => {
-            const quotaTxt = r.planned_quota ? `${r.scanned_count}/${r.planned_quota}` : `${r.scanned_count}`;
-            const statusText = r.status === "OK" ? "完成" : "待验证";
-            const modeText = r.mode === "SINGLE" ? "单词快采" : "每日巡检";
-            const timeShort = r.finished_at ? fmtTime(r.finished_at).slice(5, 16) : r.run_date;
-            return `
-              <tr>
-                <td><strong>${esc(timeShort)}</strong> <span class="muted">${esc(modeText)}</span></td>
-                <td>${esc(quotaTxt)}</td>
-                <td>${esc(r.new_count)}</td>
-                <td class="num-kept">${esc(r.kept_count)} <span class="num-filt">(/ 滤${esc(r.filtered_count)})</span></td>
-                <td><span class="meta-pill">${esc(statusText)}</span></td>
-              </tr>
-            `;
-          })
-          .join("")
-      : `<tr><td colspan="5" class="muted">暂无记录。</td></tr>`;
-  }
-
-  if (els.dailyBreakdownTableBody) {
-    const days = st.by_day || [];
-    els.dailyBreakdownTableBody.innerHTML = days.length
-      ? days
-          .map((d) => `
-            <tr>
-              <td><strong>${esc(d.run_date)}</strong></td>
-              <td>${esc(d.new_count)} 条</td>
-              <td class="num-kept">${esc(d.kept_count)} 条</td>
-              <td class="num-filt">${esc(d.filtered_count)} 条</td>
-            </tr>
-          `)
-          .join("")
-      : `<tr><td colspan="4" class="muted">暂无记录。</td></tr>`;
-  }
-
-  if (els.keywordStatsTableBody) {
-    const kws = st.by_keyword || [];
-    els.keywordStatsTableBody.innerHTML = kws.length
-      ? kws
-          .map((k) => {
-            const pct = k.total > 0 ? Math.round((k.kept / k.total) * 100) : 0;
-            return `
-              <tr>
-                <td><strong>${esc(k.keyword)}</strong></td>
-                <td>${esc(k.total)} 条</td>
-                <td class="num-kept">${esc(k.kept)} 条</td>
-                <td class="num-filt">${esc(k.filtered)} 条</td>
-                <td>${pct}%</td>
-              </tr>
-            `;
-          })
-          .join("")
-      : `<tr><td colspan="5" class="muted">暂无记录。</td></tr>`;
-  }
+  renderTelemetryDayList();
+  renderTelemetryDetailPane();
 }
 
 function renderBlacklist() {
   const items = state.data?.blacklist || [];
+  if (els.cntBlacklist) els.cntBlacklist.textContent = String(items.length);
   if (items.length === 0) {
     els.blacklistItems.innerHTML = `<span class="muted">暂无黑名单公司。</span>`;
     return;

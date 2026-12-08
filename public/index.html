@@ -349,62 +349,64 @@
         </section>
       </section>
 
-      <!-- VIEW 3: Scrape Records, Funnel & Blacklist -->
+      <!-- VIEW 3: Scrape Records, Funnel & Blacklist (Compact 1-Screen Cockpit) -->
       <section id="view-funnel" class="view-pane scroll-pane" hidden>
         <div class="view-header">
           <div>
-            <h2>每日抓取统计、沟通记录与黑名单</h2>
-            <p class="muted">查看每日抓岗进度、各关键词精选留存率、近期打招呼历史与避坑黑名单公司。</p>
+            <h2>巡检记录与转化分析</h2>
+            <p class="muted">点选任意日期即可查看当天搜过的关键词与留存产出；支持一键跳回岗位池筛选对应关键词。</p>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" data-export-json>导出备份 JSON</button>
         </div>
 
-        <section class="surface-box" style="margin-bottom:14px;">
-          <h3>抓取与留存总览</h3>
-          <div id="patrol-kpi-strip" class="funnel-grid" style="margin-bottom:14px;"></div>
-          <div class="two-col-grid">
-            <div>
-              <h4 class="sub-section-title">最近巡检与采集批次</h4>
-              <div class="table-scroll">
-                <table class="compact-table" id="patrol-runs-table">
-                  <thead>
-                    <tr>
-                      <th>时间 / 模式</th>
-                      <th>扫描</th>
-                      <th>新增</th>
-                      <th>精选留下</th>
-                      <th>状态</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
+        <div id="patrol-kpi-strip" class="funnel-kpi-row"></div>
+
+        <div class="funnel-tabs-bar">
+          <div class="segmented" role="tablist" aria-label="巡检记录模块切换">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-funnel-tab="drill">按日与关键词</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="platforms">各平台转化与记录</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="blacklist">企业避坑黑名单 <span id="cnt-blacklist">0</span></button>
+          </div>
+        </div>
+
+        <!-- TAB 1: Per-Day Keyword Drill-Down (Fixed-Height Master-Detail) -->
+        <section id="funnel-panel-drill" class="surface-box telemetry-cockpit" role="tabpanel">
+          <div class="telemetry-split">
+            <div class="telemetry-days-col">
+              <div class="telemetry-col-head">
+                <span class="sub-section-title">巡检日期</span>
+                <span class="muted" style="font-size:11.5px;">点日期查当日词</span>
               </div>
-              <h4 class="sub-section-title" style="margin-top:14px;">按日期汇总</h4>
-              <div class="table-scroll">
-                <table class="compact-table" id="daily-breakdown-table">
-                  <thead>
-                    <tr>
-                      <th>日期</th>
-                      <th>首次新抓</th>
-                      <th>精选留下</th>
-                      <th>自动过滤</th>
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
-              </div>
+              <div id="telemetry-day-list" class="telemetry-day-list" role="listbox" aria-label="按日期筛选巡检记录"></div>
             </div>
-            <div>
-              <h4 class="sub-section-title">各岗位词产出率</h4>
-              <div class="table-scroll">
+
+            <div class="telemetry-detail-col">
+              <div class="telemetry-detail-head">
+                <div class="telemetry-detail-title-wrap">
+                  <strong id="telemetry-detail-title">全部日期 · 关键词产出</strong>
+                  <span id="telemetry-detail-sub" class="muted" style="font-size:12px;"></span>
+                </div>
+                <div class="telemetry-detail-controls">
+                  <input type="search" id="telemetry-kw-search" class="input-compact" placeholder="筛关键词..." aria-label="筛选关键词" style="width:130px;">
+                  <div class="mini-seg" role="group" aria-label="关键词排序">
+                    <button type="button" class="mini-seg-btn active" data-kw-sort="kept">按精选</button>
+                    <button type="button" class="mini-seg-btn" data-kw-sort="rate">按留存率</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="telemetry-day-runs" class="telemetry-runs-strip" hidden></div>
+
+              <div class="telemetry-table-wrap">
                 <table class="compact-table" id="keyword-stats-table">
                   <thead>
                     <tr>
                       <th>岗位关键词</th>
-                      <th>累计抓到</th>
-                      <th>精选留下</th>
-                      <th>已过滤</th>
+                      <th>抓到</th>
+                      <th>精选</th>
+                      <th>过滤</th>
                       <th>留存率</th>
+                      <th style="width:68px;text-align:right;">操作</th>
                     </tr>
                   </thead>
                   <tbody></tbody>
@@ -414,30 +416,39 @@
           </div>
         </section>
 
-        <div class="two-col-grid">
-          <section class="surface-box">
-            <h3>沟通转化概览（全平台汇总）</h3>
-            <div id="funnel-cards" class="funnel-grid"></div>
-            <div id="platform-funnel-strip" class="platform-funnel-grid" style="margin-top:12px;"></div>
-            <hr class="hairline">
-            <h3>近期打招呼记录（自动防重复沟通）</h3>
-            <div class="logs-list" id="delivery-logs-list">
-              <p class="muted">暂无打招呼记录。</p>
-            </div>
-          </section>
+        <!-- TAB 2: Cross-Platform Funnel & Recent Delivery Logs -->
+        <section id="funnel-panel-platforms" class="surface-box" role="tabpanel" hidden>
+          <div class="funnel-section-head">
+            <h3>各平台投递与回复转化</h3>
+            <div id="funnel-cards" class="funnel-inline-summary"></div>
+          </div>
+          <div id="platform-funnel-strip" class="platform-funnel-row"></div>
+          <hr class="hairline">
+          <h3 style="margin-bottom:10px;">近期打招呼与同步流水（自动防重复沟通）</h3>
+          <div class="logs-list logs-list-tall" id="delivery-logs-list">
+            <p class="muted">暂无打招呼记录。</p>
+          </div>
+        </section>
 
-          <section class="surface-box">
-            <h3>企业避坑黑名单</h3>
-            <p class="muted">拉黑后自动匹配集团/子公司名称，在岗位列表中直接拦截不予投递。</p>
-            <form id="blacklist-form" class="stack-sm">
-              <textarea id="blacklist-input" rows="3" placeholder="输入要屏蔽的公司名称，每行一家或逗号分隔"></textarea>
-              <div class="right-row">
-                <button type="submit" class="btn btn-secondary btn-sm">加入黑名单</button>
-              </div>
-            </form>
-            <div id="blacklist-items" class="blacklist-pills"></div>
-          </section>
-        </div>
+        <!-- TAB 3: Company Blacklist -->
+        <section id="funnel-panel-blacklist" class="surface-box" role="tabpanel" hidden>
+          <div class="blacklist-split">
+            <div>
+              <h3>添加避坑黑名单公司</h3>
+              <p class="muted" style="margin-bottom:10px;">拉黑后自动匹配集团/子公司名称，在岗位列表与批量投递中直接拦截。</p>
+              <form id="blacklist-form" class="stack-sm">
+                <textarea id="blacklist-input" rows="4" placeholder="输入要屏蔽的公司名称，每行一家或逗号分隔"></textarea>
+                <div class="right-row">
+                  <button type="submit" class="btn btn-primary btn-sm">加入黑名单</button>
+                </div>
+              </form>
+            </div>
+            <div>
+              <h3>已屏蔽公司清单</h3>
+              <div id="blacklist-items" class="blacklist-pills" style="margin-top:10px;"></div>
+            </div>
+          </div>
+        </section>
       </section>
 
       <!-- VIEW 4: Clean Settings with Collapsible Advanced Section -->

@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-08
+
+### Changed
+- **巡检记录重塑为一屏紧凑驾驶舱**：顶部 4 格 KPI 汇总 + 三页签（`按日与关键词` / `各平台转化与记录` / `企业避坑黑名单`）切换，彻底解决长表格拉爆整页高度与右栏大面积空白问题。
+- **按日钻取当日搜索关键词**：后端 `scrape_telemetry.by_day` 新增按日关键词聚合（`keyword_count` / `keywords_preview` / 完整 `keywords` 明细）；左侧点选任意日期右侧即刻联动展示当天搜过的全部关键词、当日采集批次、留存进度条，并支持按精选/留存率排序、关键词速筛及一键「看岗 →」跳回岗位列表筛选。
+
+### Fixed
+- **163 邮箱误判过滤**：屏蔽 GitHub Actions / CI 通知邮件并将 `offer` 改为单词边界匹配，避免把 CI 构建通知误标为「面试邀约邮件」。
+
 ## [1.1.2] - 2026-12-07
 
 ### Added
