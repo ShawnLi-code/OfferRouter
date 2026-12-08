@@ -149,7 +149,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Generate and upload latest.json release manifest
+      - name: Sync CHANGELOG release notes and upload latest.json manifest
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -164,6 +164,30 @@ jobs:
           const raw = JSON.parse(fs.readFileSync("raw_release.json", "utf8"));
           const tag = raw.tagName;
           const version = String(tag || "").replace(/^v/i, "");
+
+          // Extract matching version section from CHANGELOG.md so GitHub Releases & in-app updater show real notes
+          let releaseBody = String(raw.body || "");
+          if (fs.existsSync("CHANGELOG.md")) {
+            const cl = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+            const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const re = new RegExp(`^## \\[${escaped}\\][^\\n]*\\n([\\s\\S]*?)(?=^## \\[|$)`, "m");
+            const m = cl.match(re);
+            if (m && m[1] && m[1].trim()) {
+              const section = m[1].trim();
+              releaseBody = [
+                `## OfferRouter ${tag}`,
+                "",
+                section,
+                "",
+                "### 下载对应安装包",
+                "- **Windows (x64)**：`*-setup.exe`（安装包）、`*.msi` 或 `OfferRouter-portable-x64.exe`（单文件便携版）",
+                "- **macOS (Apple Silicon / Intel)**：`*aarch64.dmg` / `*x64.dmg`（首次打开若提示未签名可执行 `xattr -cr /Applications/OfferRouter.app`）",
+                "- **Linux (x64)**：`*.AppImage`、`*.deb` 或 `OfferRouter-linux-x64`",
+              ].join("\n");
+              fs.writeFileSync("release_notes.md", releaseBody + "\n", "utf8");
+            }
+          }
+
           const assets = (raw.assets || [])
             .filter((a) => a && a.name && a.name !== "latest.json")
             .map((a) => {
@@ -184,9 +208,12 @@ jobs:
             name: raw.name || `OfferRouter ${tag}`,
             published_at: raw.publishedAt || "",
             html_url: raw.url || "",
-            body: String(raw.body || "").slice(0, 4000),
+            body: releaseBody.slice(0, 4000),
             assets,
           };
           fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
           EOF
+          if [ -f release_notes.md ]; then
+            gh release edit "$TAG" --notes-file release_notes.md
+          fi
           gh release upload "$TAG" latest.json --clobber

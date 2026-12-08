@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-08
+
+### Changed
+- **软件版本更新弹窗重塑**：新增带品牌 Logo 与状态徽章（`已是最新` / `可更新`）的版本信息头卡（展示当前/线上版本、发布日期、安装包体积与一键「重新检查」）；内置安全的 Markdown 富文本更新日志渲染器（支持分级标题、项目符号、加粗与代码胶囊，彻底告别原始 `## / **` 代码块展示）。
+- **发版工作流自动同步真实更新日志**：CI `publish-manifest` 自动提取 `CHANGELOG.md` 对应版本条目写入 GitHub Release 说明与 `latest.json`，应用内和官网直接看到真实变更内容。
+
 ## [1.1.4] - 2026-12-08
 
 ### Fixed

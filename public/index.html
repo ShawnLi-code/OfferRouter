@@ -855,23 +855,46 @@
 
   <!-- GitHub Release Update Dialog -->
   <dialog id="update-modal" closedby="any" aria-labelledby="update-modal-title">
-    <div class="modal-shell modal-shell-sm">
+    <div class="modal-shell update-modal-shell">
       <header class="modal-head">
         <h1 id="update-modal-title" class="modal-title-h1">软件版本更新</h1>
         <form method="dialog">
           <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus>关闭</button>
         </form>
       </header>
-      <div class="modal-pad stack-sm">
-        <div id="update-status-text" role="status" aria-live="polite" class="muted">正在检查 GitHub Releases...</div>
-        <pre id="update-notes-box" class="code-box" hidden></pre>
-        <div id="update-progress-wrap" class="stack-sm" hidden>
-          <label for="update-progress" class="muted" id="update-progress-label">准备下载更新包...</label>
+      <div class="modal-pad update-modal-body">
+        <div class="update-hero" id="update-hero">
+          <img src="/logo.png" alt="OfferRouter" width="38" height="38" class="update-hero-logo">
+          <div class="update-hero-copy">
+            <div class="update-hero-title-row">
+              <strong id="update-status-text" role="status" aria-live="polite">正在检查更新...</strong>
+              <span id="update-state-badge" class="update-state-badge" hidden>已是最新</span>
+            </div>
+            <div id="update-meta-row" class="update-meta-row">正在连接 GitHub Releases 清单...</div>
+          </div>
+          <button type="button" id="btn-recheck-update" class="btn btn-ghost btn-xs">重新检查</button>
+        </div>
+
+        <div id="update-notes-wrap" class="update-notes-wrap" hidden>
+          <div class="update-notes-head">
+            <span class="update-notes-label">更新日志</span>
+            <span id="update-notes-tag" class="meta-pill"></span>
+          </div>
+          <div id="update-notes-box" class="update-notes-md"></div>
+        </div>
+
+        <div id="update-progress-wrap" class="update-progress-card" hidden>
+          <div class="update-progress-top">
+            <label for="update-progress" id="update-progress-label">准备下载更新包...</label>
+          </div>
           <progress id="update-progress" max="100" value="0"></progress>
         </div>
-        <div class="right-row">
-          <a id="update-release-link" class="btn btn-ghost btn-sm" href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noopener noreferrer">前往 GitHub</a>
-          <button type="button" id="btn-apply-update" class="btn btn-boss btn-sm" hidden>立即下载并重启更新</button>
+
+        <div class="update-modal-foot">
+          <a id="update-release-link" class="btn btn-ghost btn-xs" href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noopener noreferrer">前往 GitHub Releases ↗</a>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button type="button" id="btn-apply-update" class="btn btn-primary btn-sm" hidden>立即下载并重启更新</button>
+          </div>
         </div>
       </div>
     </div>

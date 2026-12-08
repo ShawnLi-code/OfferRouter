@@ -59,6 +59,11 @@ const els = {
   btnDismissUpdateBanner: document.getElementById("btn-dismiss-update-banner"),
   updateModal: document.getElementById("update-modal"),
   updateStatusText: document.getElementById("update-status-text"),
+  updateStateBadge: document.getElementById("update-state-badge"),
+  updateMetaRow: document.getElementById("update-meta-row"),
+  btnRecheckUpdate: document.getElementById("btn-recheck-update"),
+  updateNotesWrap: document.getElementById("update-notes-wrap"),
+  updateNotesTag: document.getElementById("update-notes-tag"),
   updateNotesBox: document.getElementById("update-notes-box"),
   updateProgressWrap: document.getElementById("update-progress-wrap"),
   updateProgressLabel: document.getElementById("update-progress-label"),
@@ -4047,13 +4052,101 @@ els.btnSaveWatchlist.addEventListener("click", async () => {
   els.liveLogLatest.textContent = `已保存 ${state.watchlist.length} 个默认巡检词`;
 });
 
+// Safe minimal Markdown -> HTML renderer for in-app Release Notes (strictly XSS-escaped)
+function formatInlineMd(raw) {
+  let s = esc(raw || "");
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  return s;
+}
+
+function renderReleaseNotesHtml(rawMd) {
+  const text = String(rawMd || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+  const lines = text.split("\n");
+  const blocks = [];
+  let listItems = [];
+  let quoteLines = [];
+
+  const flushList = () => {
+    if (!listItems.length) return;
+    blocks.push(`<ul class="upd-md-list">${listItems.map((li) => `<li>${formatInlineMd(li)}</li>`).join("")}</ul>`);
+    listItems = [];
+  };
+  const flushQuote = () => {
+    if (!quoteLines.length) return;
+    blocks.push(`<div class="upd-md-quote">${quoteLines.map((q) => formatInlineMd(q)).join("<br>")}</div>`);
+    quoteLines = [];
+  };
+
+  // If real changelog headings exist (Added/Fixed/Changed/Performance/新增/修复/优化),
+  // hide verbose static installer instructions inside the in-app updater dialog.
+  const hasRealChangelog = /^###\s+(Added|Fixed|Changed|Performance|新增|修复|优化|变更)/im.test(text);
+  let skippingInstallSection = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) {
+      flushList();
+      flushQuote();
+      continue;
+    }
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      flushList();
+      flushQuote();
+      const title = hMatch[2].trim();
+      if (hasRealChangelog && /^(下载对应安装包|使用前仅需一步)/.test(title)) {
+        skippingInstallSection = true;
+        continue;
+      }
+      skippingInstallSection = false;
+      const lvl = hMatch[1].length <= 2 ? "h4" : "h5";
+      const labelMap = { Added: "新增功能", Fixed: "问题修复", Changed: "体验优化", Performance: "性能优化" };
+      const cleanTitle = labelMap[title] || title;
+      blocks.push(`<${lvl} class="upd-md-${lvl}">${formatInlineMd(cleanTitle)}</${lvl}>`);
+      continue;
+    }
+    if (skippingInstallSection) continue;
+
+    const liMatch = line.match(/^[-*]\s+(.+)$/);
+    if (liMatch) {
+      flushQuote();
+      listItems.push(liMatch[1].trim());
+      continue;
+    }
+    const qMatch = line.match(/^>\s*(.+)$/);
+    if (qMatch) {
+      flushList();
+      quoteLines.push(qMatch[1].trim());
+      continue;
+    }
+    flushList();
+    flushQuote();
+    blocks.push(`<p class="upd-md-p">${formatInlineMd(line)}</p>`);
+  }
+  flushList();
+  flushQuote();
+  return blocks.join("");
+}
+
+function formatBytesMb(bytes) {
+  const n = Number(bytes || 0);
+  if (!n || n <= 0) return "";
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 // GitHub Update Flow
 async function checkUpdates({ openModal = false, silent = false } = {}) {
   if (openModal) {
-    els.updateStatusText.textContent = "正在连接 GitHub Releases 检查更新...";
-    els.updateNotesBox.hidden = true;
+    els.updateStatusText.textContent = "正在检查最新版本...";
+    if (els.updateStateBadge) els.updateStateBadge.hidden = true;
+    if (els.updateMetaRow) els.updateMetaRow.textContent = "正在连接 GitHub Releases 清单...";
+    if (els.updateNotesWrap) els.updateNotesWrap.hidden = true;
+    els.updateNotesBox.innerHTML = "";
     els.updateProgressWrap.hidden = true;
     els.btnApplyUpdate.hidden = true;
+    if (els.btnRecheckUpdate) els.btnRecheckUpdate.disabled = true;
     if (!els.updateModal.open) els.updateModal.showModal();
   }
   try {
@@ -4070,11 +4163,42 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
       els.updateBanner.hidden = false;
     }
     if (openModal || !silent) {
-      els.updateStatusText.textContent = info.message;
-      if (info.release_notes) {
-        els.updateNotesBox.textContent = info.release_notes;
-        els.updateNotesBox.hidden = false;
+      const curVer = info.current_version || state.data?.version || "";
+      const latVer = info.latest_version || curVer;
+      els.updateStatusText.textContent = info.has_update
+        ? `发现新版本 v${latVer}`
+        : `当前已是最新版本 v${curVer}`;
+
+      if (els.updateStateBadge) {
+        els.updateStateBadge.hidden = false;
+        els.updateStateBadge.textContent = info.has_update ? "可更新" : "已是最新";
+        els.updateStateBadge.className = `update-state-badge ${info.has_update ? "is-available" : "is-latest"}`;
       }
+
+      if (els.updateMetaRow) {
+        const modeLabel = info.install_mode === "portable"
+          ? "便携单文件版"
+          : info.install_mode === "installer"
+            ? "标准安装版"
+            : info.install_mode === "dmg"
+              ? "macOS 应用"
+              : "桌面客户端";
+        const parts = [`当前 v${curVer}`];
+        if (latVer && latVer !== curVer) parts.push(`线上 v${latVer}`);
+        if (info.published_at) parts.push(`发布于 ${String(info.published_at).slice(0, 10)}`);
+        if (info.asset?.size) parts.push(`${modeLabel} · ${formatBytesMb(info.asset.size)}`);
+        else parts.push(modeLabel);
+        els.updateMetaRow.textContent = parts.join(" · ");
+      }
+
+      if (info.release_notes) {
+        els.updateNotesBox.innerHTML = renderReleaseNotesHtml(info.release_notes);
+        if (els.updateNotesTag) els.updateNotesTag.textContent = latVer ? `v${latVer}` : "";
+        if (els.updateNotesWrap) els.updateNotesWrap.hidden = false;
+      } else if (els.updateNotesWrap) {
+        els.updateNotesWrap.hidden = true;
+      }
+
       const canApply = Boolean(info.has_update && info.asset?.download_url);
       els.btnApplyUpdate.hidden = !canApply;
       if (canApply) {
@@ -4091,11 +4215,22 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
       if (!els.updateModal.open && !silent) els.updateModal.showModal();
     }
   } catch (err) {
-    if (openModal) els.updateStatusText.textContent = `检查更新出错：${err.message}`;
+    if (openModal) {
+      els.updateStatusText.textContent = "检查更新失败";
+      if (els.updateStateBadge) {
+        els.updateStateBadge.hidden = false;
+        els.updateStateBadge.textContent = "网络异常";
+        els.updateStateBadge.className = "update-state-badge is-error";
+      }
+      if (els.updateMetaRow) els.updateMetaRow.textContent = err.message || "无法连接 GitHub Releases";
+    }
+  } finally {
+    if (els.btnRecheckUpdate) els.btnRecheckUpdate.disabled = false;
   }
 }
 
 els.btnCheckUpdate.addEventListener("click", () => checkUpdates({ openModal: true }));
+els.btnRecheckUpdate?.addEventListener("click", () => checkUpdates({ openModal: true }));
 els.btnOpenUpdateModal.addEventListener("click", () => checkUpdates({ openModal: true }));
 els.btnDismissUpdateBanner.addEventListener("click", () => { els.updateBanner.hidden = true; });
 els.updateReleaseLink?.addEventListener("click", (e) => {
