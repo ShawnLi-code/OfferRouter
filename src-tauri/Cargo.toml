@@ -1,6 +1,6 @@
 [package]
 name = "boss-ai-router"
-version = "1.1.11"
+version = "1.1.12"
 description = "OfferRouter - Pure Rust Native Single-Binary Job Discovery & Outreach Desktop App"
 authors = ["ShawnLi-code"]
 edition = "2021"
@@ -18,7 +18,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "fs"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "system-proxy", "http2"] }
 regex = "1"
 chrono = { version = "0.4", features = ["clock"] }
 base64 = "0.22"

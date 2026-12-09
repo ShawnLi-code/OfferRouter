@@ -1092,6 +1092,28 @@
     </div>
   </dialog>
 
+  <div id="app-toast-stack" class="app-toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <dialog id="app-feedback-modal" class="app-feedback-dialog" aria-labelledby="app-feedback-title">
+    <div class="app-feedback-shell">
+      <header class="app-feedback-head">
+        <div class="app-feedback-title-wrap">
+          <span id="app-feedback-ico" class="app-feedback-ico is-info" aria-hidden="true"></span>
+          <h2 id="app-feedback-title">提示</h2>
+        </div>
+        <button type="button" id="app-feedback-close" class="btn btn-ghost btn-xs" aria-label="关闭">×</button>
+      </header>
+      <div id="app-feedback-body" class="app-feedback-body"></div>
+      <footer class="app-feedback-foot">
+        <button type="button" id="app-feedback-copy" class="btn btn-ghost btn-xs" hidden>复制内容</button>
+        <div class="app-feedback-actions">
+          <button type="button" id="app-feedback-cancel" class="btn btn-secondary btn-sm" hidden>取消</button>
+          <button type="button" id="app-feedback-ok" class="btn btn-primary btn-sm">确定</button>
+        </div>
+      </footer>
+    </div>
+  </dialog>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

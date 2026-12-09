@@ -265,6 +265,162 @@ function fmtTime(iso) {
   }
 }
 
+const FEEDBACK_ICONS = {
+  success: "✓",
+  warn: "!",
+  error: "!",
+  danger: "!",
+  info: "i",
+};
+
+function showToast(message, { type = "info", duration = 3600 } = {}) {
+  const stack = document.getElementById("app-toast-stack");
+  const text = String(message || "").trim();
+  if (!stack || !text) return;
+  while (stack.children.length >= 4) {
+    stack.firstElementChild?.remove();
+  }
+  const kind = ["success", "warn", "error", "info"].includes(type) ? type : "info";
+  const toast = document.createElement("div");
+  toast.className = `app-toast is-${kind}`;
+  toast.setAttribute("role", kind === "error" ? "alert" : "status");
+  toast.innerHTML = `
+    <span class="app-toast-ico" aria-hidden="true">${FEEDBACK_ICONS[kind] || "i"}</span>
+    <span class="app-toast-msg">${esc(text)}</span>
+    <button type="button" class="app-toast-close" aria-label="关闭">×</button>
+  `;
+  let timer = null;
+  const dismiss = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (!toast.isConnected) return;
+    toast.classList.add("is-leaving");
+    setTimeout(() => toast.remove(), 170);
+  };
+  const armTimer = () => {
+    if (duration > 0) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(dismiss, duration);
+    }
+  };
+  toast.addEventListener("mouseenter", () => { if (timer) { clearTimeout(timer); timer = null; } });
+  toast.addEventListener("mouseleave", armTimer);
+  toast.querySelector(".app-toast-close")?.addEventListener("click", dismiss);
+  stack.appendChild(toast);
+  armTimer();
+}
+
+let _feedbackDialogQueue = Promise.resolve();
+
+function openFeedbackDialog({
+  message,
+  title = "提示",
+  type = "info",
+  confirmMode = false,
+  okText = "确定",
+  cancelText = "取消",
+  danger = false,
+  copyable = false,
+} = {}) {
+  const run = () => new Promise((resolve) => {
+    const dlg = document.getElementById("app-feedback-modal");
+    const titleEl = document.getElementById("app-feedback-title");
+    const icoEl = document.getElementById("app-feedback-ico");
+    const bodyEl = document.getElementById("app-feedback-body");
+    const okBtn = document.getElementById("app-feedback-ok");
+    const cancelBtn = document.getElementById("app-feedback-cancel");
+    const closeBtn = document.getElementById("app-feedback-close");
+    const copyBtn = document.getElementById("app-feedback-copy");
+    if (!dlg || !bodyEl || !okBtn) {
+      showToast(message, { type: type === "danger" ? "error" : type });
+      resolve(!confirmMode);
+      return;
+    }
+    const kind = danger ? "danger" : (type === "error" ? "danger" : (["success", "warn", "danger", "info"].includes(type) ? type : "info"));
+    if (titleEl) titleEl.textContent = title;
+    if (icoEl) {
+      icoEl.className = `app-feedback-ico is-${kind}`;
+      icoEl.textContent = FEEDBACK_ICONS[kind] || "i";
+    }
+    const msgText = String(message || "");
+    bodyEl.textContent = msgText;
+    okBtn.textContent = okText;
+    okBtn.className = `btn btn-sm ${danger ? "btn-danger" : "btn-primary"}`;
+    if (cancelBtn) {
+      cancelBtn.hidden = !confirmMode;
+      cancelBtn.textContent = cancelText;
+    }
+    if (copyBtn) {
+      copyBtn.hidden = !copyable;
+      copyBtn.textContent = "复制内容";
+    }
+
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      okBtn.removeEventListener("click", onOk);
+      cancelBtn?.removeEventListener("click", onCancel);
+      closeBtn?.removeEventListener("click", onCancel);
+      copyBtn?.removeEventListener("click", onCopy);
+      dlg.removeEventListener("cancel", onNativeCancel);
+      dlg.removeEventListener("click", onBackdrop);
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onNativeCancel = (e) => { e.preventDefault(); finish(false); };
+    const onBackdrop = (e) => { if (e.target === dlg) finish(false); };
+    const onCopy = async () => {
+      try {
+        await navigator.clipboard.writeText(msgText);
+        if (copyBtn) copyBtn.textContent = "已复制";
+      } catch {
+        showToast("复制失败，请手动选中文本", { type: "warn" });
+      }
+    };
+
+    okBtn.addEventListener("click", onOk);
+    cancelBtn?.addEventListener("click", onCancel);
+    closeBtn?.addEventListener("click", onCancel);
+    copyBtn?.addEventListener("click", onCopy);
+    dlg.addEventListener("cancel", onNativeCancel);
+    dlg.addEventListener("click", onBackdrop);
+    if (typeof dlg.showModal === "function") dlg.showModal();
+    else dlg.setAttribute("open", "");
+    requestAnimationFrame(() => okBtn.focus());
+  });
+  const next = _feedbackDialogQueue.then(run, run);
+  _feedbackDialogQueue = next.catch(() => {});
+  return next;
+}
+
+function appAlert(message, opts = {}) {
+  const isErr = opts.type === "error" || opts.type === "danger";
+  return openFeedbackDialog({
+    message,
+    title: opts.title || (isErr ? "操作失败" : "提示"),
+    type: opts.type || "info",
+    confirmMode: false,
+    okText: opts.okText || "知道了",
+    danger: Boolean(opts.danger),
+    copyable: opts.copyable ?? isErr,
+  });
+}
+
+function appConfirm(message, opts = {}) {
+  return openFeedbackDialog({
+    message,
+    title: opts.title || "请确认操作",
+    type: opts.danger ? "danger" : (opts.type || "warn"),
+    confirmMode: true,
+    okText: opts.okText || "确定",
+    cancelText: opts.cancelText || "取消",
+    danger: Boolean(opts.danger),
+    copyable: false,
+  });
+}
+
 const isTauriRuntime = () => Boolean(window.__TAURI__?.core?.invoke);
 
 async function api(url, options = {}) {
@@ -532,7 +688,7 @@ els.patrolAutoAi?.addEventListener("change", async () => {
     const labelMap = { false: "关闭（按需手动）", selective: "仅精选高分自动", true: "全量自动分析" };
     els.liveLogLatest.textContent = `已更新新岗 AI 分析策略：${labelMap[mode] || mode}`;
   } catch (err) {
-    alert(`保存新岗 AI 策略失败：${err.message}`);
+    appAlert(`保存新岗 AI 策略失败：${err.message}`, { title: "保存失败", type: "error" });
   }
 });
 
@@ -1292,7 +1448,7 @@ async function toggleJobFavorite(jobId) {
     if (cached) cached.is_favorite = !nextFav;
     renderSidebarSummary();
     renderJobList();
-    alert(`收藏操作失败：${err.message}`);
+    appAlert(`收藏操作失败：${err.message}`, { title: "收藏操作失败", type: "error" });
   }
 }
 
@@ -1444,7 +1600,7 @@ async function moveJobFilterStatus(jobId, nextStatus) {
     renderSidebarSummary();
     renderJobList(false);
     renderInspector(false);
-    alert(`操作失败：${err.message}`);
+    appAlert(`操作失败：${err.message}`, { title: "操作失败", type: "error" });
   }
 }
 
@@ -2738,7 +2894,7 @@ async function renderInspector(fetchFresh = false) {
       stopAiJobTask(taskJobId, scope);
       updateLiveAiBannerDom(taskJobId, scope);
       setScopeButtonsBusy(scope, false);
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       if (usesEgoWorker) setWorkerBusy(false);
     }
@@ -2839,7 +2995,7 @@ async function renderInspector(fetchFresh = false) {
       const res = await api(`/api/jobs/${job.id}/open-chrome`, { method: "POST", body: "{}" });
       els.liveLogLatest.textContent = `已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`;
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     }
   });
 
@@ -2850,14 +3006,14 @@ async function renderInspector(fetchFresh = false) {
       await api(`/api/jobs/${job.id}/open`, { method: "POST", body: JSON.stringify({ profileId }) });
       els.liveLogLatest.textContent = `已在 Ego (${profileId}) 打开岗位详情页`;
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       setWorkerBusy(false);
     }
   });
 
   document.getElementById("insp-ban-btn").addEventListener("click", async () => {
-    if (!confirm(`确定将「${job.company_name}」加入黑名单屏蔽吗？`)) return;
+    if (!(await appConfirm(`确定将「${job.company_name}」加入黑名单屏蔽吗？`, { title: "加入企业黑名单", okText: "确认拉黑", danger: true }))) return;
     await api("/api/blacklist", { method: "POST", body: JSON.stringify({ company_name: job.company_name, reason: "工作台拉黑" }) });
     await refreshState();
   });
@@ -2881,7 +3037,7 @@ async function renderInspector(fetchFresh = false) {
       await renderInspector(false);
       els.liveLogLatest.textContent = "已刷新原始工商与网页口碑资料（未消耗 AI Token）";
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       setWorkerBusy(false);
     }
@@ -2910,7 +3066,7 @@ async function renderInspector(fetchFresh = false) {
         hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">前往填免费高德 Key →</button>`;
         document.getElementById("insp-goto-amap-settings")?.addEventListener("click", () => switchView("settings"));
       } else {
-        alert(msg);
+        showToast(msg, { type: "info" });
       }
       if (btn) { btn.disabled = false; btn.textContent = "测算通勤"; }
     } finally {
@@ -2922,14 +3078,14 @@ async function renderInspector(fetchFresh = false) {
     const profileId = document.getElementById("insp-profile-select").value;
     const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
     const crossRepeat = !onlySendImage && !sameRepeat && crossPlatformHistory.length > 0;
-    if (sameRepeat && !confirm(`防重复提醒：当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`)) {
+    if (sameRepeat && !(await appConfirm(`当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`, { title: "防重复提醒", okText: "仍要发送" }))) {
       return;
     }
-    if (crossRepeat && !confirm(`跨平台防重复提醒：该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`)) {
+    if (crossRepeat && !(await appConfirm(`该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`, { title: "跨平台防重复提醒", okText: "继续投递" }))) {
       return;
     }
     if (!onlySendImage && !greetingEl.value.trim()) {
-      alert("请先输入打招呼内容");
+      showToast("请先输入打招呼内容", { type: "warn" });
       greetingEl.focus();
       return;
     }
@@ -2961,7 +3117,7 @@ async function renderInspector(fetchFresh = false) {
       await refreshState();
       await renderInspector(true);
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       setWorkerBusy(false);
       mainDeliverBtn.disabled = false;
@@ -3188,7 +3344,7 @@ function renderResumes() {
       }
       await refreshState();
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       setWorkerBusy(false);
     }
@@ -3233,7 +3389,7 @@ function renderResumes() {
       await refreshState();
       els.liveLogLatest.textContent = `已更新高清图片简历（${file.name}）`;
     } catch (err) {
-      alert(`上传生成失败：${err.message}`);
+      appAlert(`上传生成失败：${err.message}`, { title: "上传生成失败", type: "error" });
     } finally {
       fileInp.value = "";
       setWorkerBusy(false);
@@ -3245,7 +3401,7 @@ function renderResumes() {
       await copyResumeImageToClipboard();
       els.liveLogLatest.textContent = "已复制高清图片简历到剪贴板";
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     }
   });
 
@@ -3256,7 +3412,7 @@ function renderResumes() {
       await refreshState();
       els.liveLogLatest.textContent = "已生成高清图片简历";
     } catch (err) {
-      alert(err.message);
+      appAlert(err.message, { type: "error" });
     } finally {
       setWorkerBusy(false);
     }
@@ -3273,7 +3429,7 @@ function renderResumes() {
     btn.addEventListener("click", async () => {
       const sec = btn.dataset.delSec;
       const idx = Number(btn.dataset.idx);
-      if (!confirm("确定删除这一条记录吗？")) return;
+      if (!(await appConfirm("确定删除这一条记录吗？", { title: "删除简历记录", okText: "确认删除", danger: true }))) return;
       const next = structuredCloneResume(r);
       if (sec === "work") next.experiences.splice(idx, 1);
       if (sec === "proj") next.projects.splice(idx, 1);
@@ -4103,7 +4259,7 @@ function renderPlatformHealthStrip() {
         await api(`/api/platforms/${encodeURIComponent(btn.dataset.clearPlatBreaker)}/clear-breaker`, { method: "POST", body: "{}" });
         await refreshState();
       } catch (err) {
-        alert(err.message);
+        appAlert(err.message, { type: "error" });
       }
     });
   });
@@ -4289,7 +4445,7 @@ function renderDeliveries() {
       await api(`/api/jobs/${btn.dataset.delivOpen}/open`, {
         method: "POST",
         body: JSON.stringify({ profileId: btn.dataset.delivProfile }),
-      }).catch((err) => alert(err.message));
+      }).catch((err) => appAlert(err.message, { type: "error" }));
     });
   });
 
@@ -4307,7 +4463,7 @@ function renderDeliveries() {
         else els.liveLogLatest.textContent = res.delivery?.message || "已完成补发图片尝试";
         await refreshState();
       } catch (err) {
-        alert(err.message);
+        appAlert(err.message, { type: "error" });
       } finally {
         setWorkerBusy(false);
       }
@@ -4370,10 +4526,10 @@ els.btnSyncAllPlatforms?.addEventListener("click", async () => {
     if (brokenList.length > 0) summaryParts.push(`单平台熔断：${brokenList.join("、")}`);
     const msg = `全平台只读同步完成：${summaryParts.join("；")}`;
     els.liveLogLatest.textContent = msg;
-    alert(msg);
+    showToast(msg, { type: "info" });
     await refreshState();
   } catch (err) {
-    alert(err.message.includes("Not found") ? "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。" : err.message);
+    appAlert(err.message.includes("Not found") ? "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。" : err.message, { title: "全平台同步提示", type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -4407,11 +4563,11 @@ els.btnSyncBossChats?.addEventListener("click", async () => {
         ? `同步完成：新增 ${nNew} 条、更新 ${nUpd} 条最新回复/状态（${(res.matchedCompanies || []).slice(0, 4).join("、")}）`
         : "同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「连续沟通」即可自动拉取。";
       els.liveLogLatest.textContent = msg;
-      alert(msg);
+      showToast(msg, { type: "info" });
     }
     await refreshState();
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -4734,7 +4890,7 @@ async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
       return;
     }
     if (!silentNotFound && res.chatStatus === "NOT_FOUND" && res.message) {
-      alert(res.message);
+      showToast(res.message, { type: "success" });
     }
     state.followupMessages = res.messages || [];
     state.followupCanSendImg = Boolean(res.canSendImage);
@@ -4750,7 +4906,7 @@ async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
     renderFollowupModalBody();
     pulseFollowupReplies();
   } catch (err) {
-    if (!silentNotFound) alert(err.message);
+    if (!silentNotFound) appAlert(err.message, { type: "error" });
     else els.followupStrategyTip.textContent = `拉取实时对话失败：${err.message}`;
   } finally {
     els.followupSyncBtn.disabled = false;
@@ -4791,7 +4947,7 @@ els.followupRecalcBtn?.addEventListener("click", async () => {
     renderFollowupModalBody();
     pulseFollowupReplies();
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     setFollowupAiProgress(false);
   }
@@ -4818,7 +4974,7 @@ els.followupSendBtn?.addEventListener("click", async () => {
   if (!state.followupJobId) return;
   const replyText = els.followupReplyTextarea.value.trim();
   const sendImageResume = Boolean(els.followupSendImgChk.checked);
-  if (!replyText && !sendImageResume) return alert("请先选择或输入回复内容，或勾选图片简历");
+  if (!replyText && !sendImageResume) return showToast("请先选择或输入回复内容，或勾选图片简历", { type: "warn" });
   els.followupSendBtn.disabled = true;
   setWorkerBusy(true, "正在通过 Ego 发送跟进回复...");
   try {
@@ -4841,9 +4997,9 @@ els.followupSendBtn?.addEventListener("click", async () => {
     els.liveLogLatest.textContent = res.delivery?.message || "已发送回复";
     await refreshState();
     renderFollowupModalBody();
-    alert(res.delivery?.message || "已发送回复");
+    showToast(res.delivery?.message || "已发送回复", { type: "success" });
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     els.followupSendBtn.disabled = false;
     setWorkerBusy(false);
@@ -4903,7 +5059,7 @@ els.btnBatchFavorite?.addEventListener("click", async () => {
     }
     els.liveLogLatest.textContent = `已批量收藏 ${res.updated ?? ids.length} 个岗位，可在「已收藏」分类中查看`;
   } catch (err) {
-    alert(`批量收藏失败：${err.message}`);
+    appAlert(`批量收藏失败：${err.message}`, { title: "批量收藏失败", type: "error" });
   }
 });
 
@@ -4942,11 +5098,11 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
   const sendImageResume = Boolean(els.batchSendImgChk?.checked && state.data?.resume_image?.exists);
 
   if (!llmReady && !greetingText) {
-    alert("未配置 AI 模型，请先填写批量使用的打招呼内容");
+    showToast("未配置 AI 模型，请先填写批量使用的打招呼内容", { type: "warn" });
     els.batchGreetingInput?.focus();
     return;
   }
-  if (!confirm(`确认批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`)) {
+  if (!(await appConfirm(`确认批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`, { title: "确认批量投递", okText: "开始发送", type: "info" }))) {
     return;
   }
 
@@ -5028,7 +5184,7 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
         : `批量投递完成：成功 ${okCount} 条、防重/黑名单跳过 ${skippedCount} 条、失败 ${failedCount} 条${failedCount > 0 ? "\n\n可在「沟通跟进」查看每条原因。" : ""}`;
     if (els.batchProgressText) els.batchProgressText.textContent = summary;
     els.liveLogLatest.textContent = summary;
-    alert(summary);
+    appAlert(summary, { title: "批量打招呼完成", type: "success" });
   }
 });
 
@@ -5283,7 +5439,7 @@ els.btnApplyUpdate.addEventListener("click", async () => {
 // Patrol & Quick Scrape & Re-score
 els.btnPatrol.addEventListener("click", async () => {
   const keywords = [...state.selectedWatchlist];
-  if (keywords.length === 0) return alert("请至少勾选 1 个巡检岗位词");
+  if (keywords.length === 0) return showToast("请至少勾选 1 个巡检岗位词", { type: "warn" });
   const modeVal = els.scrapeMode.value || "";
   const scanMode = "single";
   const profileId = modeVal.startsWith("single:") ? modeVal.slice("single:".length) : getPrimaryProfileId();
@@ -5308,7 +5464,7 @@ els.btnPatrol.addEventListener("click", async () => {
     }
     await refreshState();
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -5330,7 +5486,7 @@ els.btnClosePatrolDrawer?.addEventListener("click", () => {
 });
 
 els.btnPatrolRunDrawer?.addEventListener("click", () => {
-  if (state.selectedWatchlist.size === 0) return alert("请至少勾选 1 个巡检岗位词");
+  if (state.selectedWatchlist.size === 0) return showToast("请至少勾选 1 个巡检岗位词", { type: "warn" });
   if (els.patrolDrawer) els.patrolDrawer.hidden = true;
   if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
   els.btnPatrol?.click();
@@ -5339,7 +5495,7 @@ els.btnPatrolRunDrawer?.addEventListener("click", () => {
 els.btnScrape?.addEventListener("click", async () => {
   const query = els.scrapeQuery?.value.trim() || state.watchlist[0] || "";
   if (!query) {
-    alert("请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）");
+    showToast("请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）", { type: "warn" });
     els.scrapeQuery?.focus();
     return;
   }
@@ -5362,7 +5518,7 @@ els.btnScrape?.addEventListener("click", async () => {
     if (res.status === "VERIFICATION_REQUIRED") showVerifyBanner(res);
     await refreshState();
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -5382,7 +5538,7 @@ async function reEvaluateAll() {
     await refreshState();
     els.liveLogLatest.textContent = `已按最新简历重算全部 ${res.count} 条岗位（精选保留 ${res.passCount} 条）`;
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -5392,7 +5548,7 @@ els.btnRecalcAll.addEventListener("click", reEvaluateAll);
 
 els.btnPurgeFiltered.addEventListener("click", async () => {
   const cnt = Number(els.cntFiltered.textContent || 0);
-  if (!confirm(`确定清空这 ${cnt} 条已过滤的杂岗吗？`)) return;
+  if (!(await appConfirm(`确定清空这 ${cnt} 条已过滤的杂岗吗？`, { title: "清空已过滤杂岗", okText: "确认清空", danger: true }))) return;
   await api("/api/jobs/purge-filtered", { method: "POST" });
   await refreshState();
 });
@@ -5405,10 +5561,12 @@ els.btnCalcCommute.addEventListener("click", async () => {
     els.liveLogLatest.textContent = `已完成 ${res.updated} 个精选岗位的通勤测算`;
   } catch (err) {
     const msg = String(err?.message || "通勤测算失败");
-    if (msg.includes("高德") && confirm(`${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`)) {
-      switchView("settings");
+    if (msg.includes("高德")) {
+      if (await appConfirm(`${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`, { title: "需要高德通勤 Key", okText: "前往设置", type: "info" })) {
+        switchView("settings");
+      }
     } else {
-      alert(msg);
+      appAlert(msg, { title: "批量测算通勤失败", type: "error" });
     }
   } finally {
     setWorkerBusy(false);
@@ -5508,9 +5666,9 @@ document.getElementById("btn-save-ai")?.addEventListener("click", async () => {
   btn.disabled = true;
   try {
     await saveAiConfigOnly();
-    alert("AI 模型与提示词已保存，现在打开「连续沟通」将默认使用大模型生成回复。");
+    showToast("AI 模型与提示词已保存，现在打开「连续沟通」将默认使用大模型生成回复。", { type: "success", duration: 4200 });
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     btn.disabled = false;
   }
@@ -5539,7 +5697,7 @@ document.getElementById("btn-fetch-models")?.addEventListener("click", async () 
     if (hint) hint.textContent = models.length ? `已拉取 ${models.length} 个模型，可下拉选择或自由手填` : "未拉取到模型，可自由手填";
     els.liveLogLatest.textContent = models.length ? `已拉取 ${models.length} 个模型` : "未拉取到模型";
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     btn.disabled = false;
     btn.textContent = "拉取模型";
@@ -5570,9 +5728,9 @@ document.getElementById("btn-test-llm")?.addEventListener("click", async () => {
       }),
     });
     await saveAiConfigOnly();
-    alert(`${res.message || "模型连接成功"} 已自动保存并设为默认回复引擎。`);
+    showToast(`${res.message || "模型连接成功"} 已自动保存并设为默认回复引擎。`, { type: "success", duration: 4200 });
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     btn.disabled = false;
     btn.textContent = "测试并保存启用";
@@ -5591,7 +5749,7 @@ async function cancelActiveTask() {
     const label = res.aborted?.abortedLabel;
     els.liveLogLatest.textContent = label ? `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "已释放任务锁";
   } catch (err) {
-    alert(err.message);
+    appAlert(err.message, { type: "error" });
   } finally {
     if (stopTopBtn) stopTopBtn.disabled = false;
     if (stopSideBtn) stopSideBtn.disabled = false;
@@ -5665,7 +5823,7 @@ document.addEventListener("click", async (e) => {
     setTimeout(() => URL.revokeObjectURL(url), 1500);
     els.liveLogLatest.textContent = "已导出本地备份 JSON";
   } catch (err) {
-    alert(`导出失败：${err.message}`);
+    appAlert(`导出失败：${err.message}`, { title: "导出失败", type: "error" });
   }
 });
 
@@ -5812,7 +5970,7 @@ function bindPreflightGuideHandlers(targetEl, { isOnboarding = false } = {}) {
         await runPreflightCheck({ probeProfiles: true, targetEl });
         if (isOnboarding) populateOnboardingControls();
       } catch (err) {
-        alert(`保存路径失败：${err.message}`);
+        appAlert(`保存路径失败：${err.message}`, { title: "保存路径失败", type: "error" });
         saveBtn.disabled = false;
       }
     });
@@ -6153,7 +6311,7 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
     await refreshState();
     els.liveLogLatest.textContent = "求职画像已就绪，点击左上角「巡检新岗」即可开始抓取岗位。";
   } catch (err) {
-    alert(`保存引导配置失败：${err.message}`);
+    appAlert(`保存引导配置失败：${err.message}`, { title: "保存引导配置失败", type: "error" });
   } finally {
     if (finishBtn) finishBtn.disabled = false;
   }

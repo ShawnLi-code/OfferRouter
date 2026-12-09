@@ -128,7 +128,7 @@ fn test_profiles_presets_and_city_lookups() {
         .find(|p| p["key"] == "commandcode")
         .expect("Command Code GOAT must remain available");
     assert_eq!(goat["base_url"], "https://api.commandcode.ai/provider/v1");
-    assert_eq!(goat["model"], "deepseek/deepseek-v4.1-flash-fast");
+    assert_eq!(goat["model"], "deepseek/deepseek-v4.1-flash");
 
     assert_eq!(find_boss_city_by_code("101280600").unwrap().name, "深圳");
     assert_eq!(find_boss_city_by_name("深圳市").unwrap().code, "101280600");

@@ -4,6 +4,14 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.12] - 2026-12-09
+
+### Changed
+- **全应用零原生白框：统一主题化 Toast 与 `<dialog>` 确认弹窗**：将前端全部 53 处浏览器原生 `alert()` / `confirm()` 弹窗全面替换为自适应「黑金曜石 / 暖铂浅色 / 曜石冷银」三主题的应用内 Toast 浮层（成功/校验轻提示 3.6 秒自动收起、悬停暂停）与主题化 `<dialog>` 确认/报错弹窗（高危操作配红色确认按钮，接口报错支持一键「复制内容」），彻底告别 WebView2 `tauri.localhost 显示` 白框。
+
+### Fixed
+- **修复桌面端系统代理读取与拉取模型报错排查体验**：为 `reqwest` 补回 `system-proxy` 与 `http2` 特性（确保桌面快捷方式启动也能稳定识别 Windows 系统代理），在 `fetch_models` 与 `test_llm_connection` 中展开 `e.source()` 完整网络错误链并增加代理异常时直连回退重试；同步将 Command Code 预设默认模型由 `-fast` 调整为 `deepseek/deepseek-v4.1-flash`。
+
 ## [1.1.11] - 2026-12-08
 
 ### Added

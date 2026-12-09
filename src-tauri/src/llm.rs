@@ -173,6 +173,31 @@ pub fn parse_models_response(body: &str) -> Result<Vec<String>, String> {
     Ok(models)
 }
 
+fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut chain = Vec::new();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let msg = src.to_string();
+        if !msg.is_empty() && chain.last().map(|s: &String| s != &msg).unwrap_or(true) {
+            chain.push(msg);
+        }
+        cur = src.source();
+    }
+    let hint = if err.is_timeout() {
+        "请求超时（请检查网络/代理节点响应）"
+    } else if err.is_connect() {
+        "网络连接/代理握手失败"
+    } else {
+        "网络请求异常"
+    };
+    if chain.is_empty() {
+        format!("{prefix}：{hint}（{err}）")
+    } else {
+        format!("{prefix}：{hint}（{}）", chain.join(" -> "))
+    }
+}
+
 pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
     let base = base_url.trim();
     let key = api_key.trim();
@@ -184,15 +209,35 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<String>, 
     }
     let url = build_models_url(base);
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {key}"))
-        .send()
-        .await
-        .map_err(|e| format!("请求模型列表失败: {e}"))?;
+
+    let send_once = |cli: &reqwest::Client| {
+        cli.get(&url)
+            .header("Authorization", format!("Bearer {key}"))
+            .send()
+    };
+
+    let resp = match send_once(&client).await {
+        Ok(r) => r,
+        Err(first_err) => {
+            // If system proxy/node hiccupped, fall back once to direct no_proxy client.
+            let direct = reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(15))
+                .build();
+            match direct {
+                Ok(dc) => match send_once(&dc).await {
+                    Ok(r) => r,
+                    Err(_) => return Err(format_reqwest_error("请求模型列表失败", &first_err)),
+                },
+                Err(_) => return Err(format_reqwest_error("请求模型列表失败", &first_err)),
+            }
+        }
+    };
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -211,6 +256,7 @@ pub async fn test_llm_connection(settings: &HashMap<String, String>) -> Result<V
     let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("");
 
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("http client init failed: {e}"))?;
@@ -228,7 +274,7 @@ pub async fn test_llm_connection(settings: &HashMap<String, String>) -> Result<V
         }))
         .send()
         .await
-        .map_err(|e| format!("请求 LLM 失败: {e}"))?;
+        .map_err(|e| format_reqwest_error("请求 LLM 失败", &e))?;
 
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();

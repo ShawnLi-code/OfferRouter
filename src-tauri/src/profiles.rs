@@ -367,7 +367,7 @@ pub fn llm_provider_presets() -> Value {
         { "key": "moonshot", "label": "Moonshot Kimi", "base_url": "https://api.moonshot.cn/v1", "model": "moonshot-v1-8k" },
         { "key": "openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini" },
         { "key": "ollama", "label": "Ollama 本地模型", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:7b" },
-        { "key": "commandcode", "label": "Command Code GOAT", "base_url": "https://api.commandcode.ai/provider/v1", "model": "deepseek/deepseek-v4.1-flash-fast" },
+        { "key": "commandcode", "label": "Command Code GOAT", "base_url": "https://api.commandcode.ai/provider/v1", "model": "deepseek/deepseek-v4.1-flash" },
         { "key": "custom", "label": "自定义 OpenAI 兼容接口", "base_url": "", "model": "" }
     ])
 }
