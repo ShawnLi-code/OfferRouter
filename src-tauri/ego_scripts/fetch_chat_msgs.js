@@ -87,15 +87,34 @@ try {
       if (lines[0] && /^(已读|送达|未读)$/.test(lines[0])) {
         lines.shift();
       }
-      const chatImgEl = el.querySelector("img.message-image, .message-image-content img, .msg-img img, .image-content img");
+      const chatImgEl = el.querySelector("img.message-image, .message-image-content img, .msg-img img, .image-content img, .item-image img, [class*='image'] img:not(.figure img):not(.avatar img)");
       const imageUrl = chatImgEl?.getAttribute("src") || chatImgEl?.src || "";
-      const cleanText = lines.join("\n").trim();
+      const vue = el.__vue__ || el.closest("li")?.__vue__ || {};
+      const vMsg = vue.message || vue.data || vue.msg || vue._props?.message || {};
+      const vBody = vMsg.body || {};
+      const resumeCardEl = el.querySelector(".item-resume, [class*='resume'], .message-card-wrap, .message-card, .file-card, [class*='attach'], a[href*='resume']");
+      const cardTitle = (
+        el.querySelector(".message-card-top-title, .resume-name, .file-name, .card-title")?.innerText
+        || vBody.title
+        || vBody.fileName
+        || vMsg.pushText
+        || ""
+      ).trim();
+      const isResumeCard = Boolean(
+        resumeCardEl
+        || /resume/i.test(cls)
+        || /附件简历|微简历|已发送.*简历|\.pdf\b/i.test(`${raw} ${cardTitle}`)
+      );
+      let cleanText = lines.join("\n").trim();
+      if (isResumeCard && !cleanText) {
+        cleanText = cardTitle || (sender === "ME" ? "[已发送附件简历]" : "[对方发送的简历]");
+      }
       if (!cleanText && !imageUrl) continue;
       messages.push({
         sender,
         time,
         text: cleanText || "[图片消息]",
-        ...(imageUrl ? { kind: "image", imageUrl } : {}),
+        ...(imageUrl ? { kind: "image", imageUrl } : isResumeCard ? { kind: "resume" } : {}),
       });
     }
     const imgWrap = document.querySelector(".btn-sendimg, [aria-label='发送图片']");

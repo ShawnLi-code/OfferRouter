@@ -327,6 +327,8 @@ pub fn reconcile_platform_items(
     let mut synced_count = 0usize;
     let mut updated_count = 0usize;
     let mut matched_companies: HashSet<String> = HashSet::new();
+    let mut matched_job_ids: Vec<i64> = Vec::new();
+    let mut updated_job_ids: Vec<i64> = Vec::new();
     let mut new_events: Vec<Value> = Vec::new();
     let existing_logs = db.list_delivery_logs(300);
 
@@ -436,6 +438,14 @@ pub fn reconcile_platform_items(
         let mj_cname = mj.get("company_name").and_then(|v| v.as_str()).unwrap_or(cname);
         let mj_jtitle = mj.get("job_title").and_then(|v| v.as_str()).unwrap_or(jtitle);
         matched_companies.insert(format!("{mj_cname}·{mj_jtitle}"));
+        if job_id > 0 && !matched_job_ids.contains(&job_id) {
+            matched_job_ids.push(job_id);
+        }
+        let changed_this_round = is_new_record
+            || next_msgs.len() > prev_msgs.len()
+            || status_advance
+            || unread_count != prev_unread
+            || (!next_plat_stage.is_empty() && next_plat_stage != prev_stage);
 
         let existing_log = existing_logs
             .iter()
@@ -464,8 +474,14 @@ pub fn reconcile_platform_items(
                 "detail": detail_text,
             }));
             synced_count += 1;
+            if job_id > 0 && !updated_job_ids.contains(&job_id) {
+                updated_job_ids.push(job_id);
+            }
         } else {
             updated_count += 1;
+            if changed_this_round && job_id > 0 && !updated_job_ids.contains(&job_id) {
+                updated_job_ids.push(job_id);
+            }
         }
 
         let mut emit_evt = |event_type: &str, sig: &str, summary: String| {
@@ -522,6 +538,8 @@ pub fn reconcile_platform_items(
         "syncedCount": synced_count,
         "updatedCount": updated_count,
         "matchedCompanies": matched_companies.into_iter().collect::<Vec<_>>(),
+        "matchedJobIds": matched_job_ids,
+        "updatedJobIds": updated_job_ids,
         "newEvents": new_events,
     })
 }
@@ -558,6 +576,7 @@ where
     let mut platform_results = Map::new();
     let mut skipped_broken: Vec<Value> = Vec::new();
     let mut all_new_events: Vec<Value> = Vec::new();
+    let mut all_updated_job_ids: Vec<i64> = Vec::new();
 
     for plat in target_list {
         let state_row = states
@@ -742,6 +761,15 @@ where
                 if let Some(evts) = rec.get("newEvents").and_then(|v| v.as_array()) {
                     all_new_events.extend(evts.clone());
                 }
+                if let Some(ids) = rec.get("updatedJobIds").and_then(|v| v.as_array()) {
+                    for idv in ids {
+                        if let Some(jid) = idv.as_i64() {
+                            if !all_updated_job_ids.contains(&jid) {
+                                all_updated_job_ids.push(jid);
+                            }
+                        }
+                    }
+                }
 
                 let fetched = normalized_items.len();
                 let synced = rec.get("syncedCount").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -790,6 +818,7 @@ where
         "mode": mode,
         "changed": !all_new_events.is_empty(),
         "new_events": all_new_events,
+        "updated_job_ids": all_updated_job_ids,
         "skipped_broken": skipped_broken,
         "platform_results": platform_results,
         "platforms_status": db.get_platform_sync_states(),

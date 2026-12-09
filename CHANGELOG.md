@@ -4,6 +4,13 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.13] - 2026-12-09
+
+### Fixed
+- **修复同步历史对话误扣「今日打招呼」额度并补全台账展示**：`count_today_deliveries` 严格排除 `BOSS_HISTORY_SYNC` / `PLATFORM_SYNC` / `PLATFORM_IMPORT` / `EMAIL_DRAFT_IMPORT` / `BOSS_ALREADY_CONTACTED` 同步记录，同步回来的 HR 回复不再占用今日 `180` 额度；同步将前端 `buildConversationLedger` 纳入 `SENT` 状态，彻底消除「后端计数 +7 但台账列表看不见」的割裂。
+- **修复「仅同步 Boss」不刷新顶部时间并新增新同步会话置顶高亮**：`sync_boss_chats_once` 同步更新 `platform_sync_state` 时间戳并返回 `updatedJobIds`；点击「仅同步 Boss」或「同步全部平台」后，刚刚同步或更新的会话自动置顶并以香槟金左竖条 + `刚刚同步` 徽标高亮，顶部同步摘要条支持一键「清除高亮」。
+- **修复连续沟通拉取 Boss 对话漏抓「附件简历」卡片**：增强 `fetch_chat_msgs.js` 对 Boss 聊天流中 `.item-resume` / `[class*='resume']` / `.message-card` 附件简历与图片消息的 DOM/Vue 提取，并在连续沟通弹窗内以专属「附件简历」徽标气泡清晰呈现。
+
 ## [1.1.12] - 2026-12-09
 
 ### Changed

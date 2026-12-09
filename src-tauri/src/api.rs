@@ -1160,6 +1160,7 @@ pub async fn sync_boss_chats_once(
     } else {
         "增量同步 Boss 最近活跃/未读会话"
     };
+    let sync_start = crate::db::now_iso();
     let timeout_secs = if mode == "full" { 150 } else { 75 };
     let run_res = run_ego_script_in_slot(
         &state.slots,
@@ -1196,6 +1197,23 @@ pub async fn sync_boss_chats_once(
         .map(crate::platform_sync::normalize_boss_chat_item)
         .collect();
     let rec = reconcile_platform_items(&state.db, "boss", &norm_items, profile_id);
+    let new_ev_cnt = rec["newEvents"].as_array().map(|a| a.len()).unwrap_or(0);
+    let _ = state.db.update_platform_sync_state(
+        "boss",
+        &json!({
+            "status": "OK",
+            "breaker_date": "",
+            "breaker_reason": "",
+            "last_sync_at": sync_start,
+            "last_ok_at": crate::db::now_iso(),
+            "last_summary": {
+                "fetched": chats.len(),
+                "syncedCount": rec["syncedCount"],
+                "updatedCount": rec["updatedCount"],
+                "newEventsCount": new_ev_cnt
+            }
+        }),
+    );
     Ok(json!({
         "ok": true,
         "status": "OK",
@@ -1204,8 +1222,11 @@ pub async fn sync_boss_chats_once(
         "syncedCount": rec["syncedCount"],
         "updatedCount": rec["updatedCount"],
         "matchedCompanies": rec["matchedCompanies"],
+        "matchedJobIds": rec["matchedJobIds"],
+        "updatedJobIds": rec["updatedJobIds"],
         "newEvents": rec["newEvents"],
-        "newEventsCount": rec["newEvents"].as_array().map(|a| a.len()).unwrap_or(0),
+        "newEventsCount": new_ev_cnt,
+        "platforms_status": state.db.get_platform_sync_states(),
     }))
 }
 

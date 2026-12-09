@@ -26,6 +26,8 @@ const state = {
   deliveryMaterial: "ALL",
   deliveryProfile: null,
   deliverySearch: "",
+  justSyncedJobIds: new Set(),
+  lastSyncSummary: null,
   followupJobId: null,
   followupProfileId: null,
   followupMessages: [],
@@ -4082,7 +4084,7 @@ const BOSS_STAGE_LABELS = {
 };
 
 function buildConversationLedger() {
-  const logs = (state.data?.logs || []).filter((l) => l.status === "DELIVERED" || l.status === "DRAFT");
+  const logs = (state.data?.logs || []).filter((l) => l.status === "DELIVERED" || l.status === "DRAFT" || l.status === "SENT");
   const jobsList = state.data?.jobs || [];
   const jobsMap = new Map(jobsList.map((j) => [j.id, j]));
   const groups = new Map();
@@ -4184,13 +4186,21 @@ function buildConversationLedger() {
       hasText,
       lastSender,
       lastText,
+      isJustSynced: Boolean(latest.job_id && state.justSyncedJobIds.has(latest.job_id)),
     });
   }
+  items.sort((a, b) => {
+    if (a.isJustSynced !== b.isJustSynced) return a.isJustSynced ? -1 : 1;
+    const ta = String(a.created_at || "");
+    const tb = String(b.created_at || "");
+    return tb.localeCompare(ta);
+  });
   return items;
 }
 
 function deliveryConvBadgesHtml(c) {
   const platBadge = platformBadgeHtml(c.platform || "boss");
+  const syncBadge = c.isJustSynced ? `<span class="just-synced-pill"><span class="just-synced-dot" aria-hidden="true"></span>刚刚同步</span>` : "";
   const unreadHtml = c.unreadCount > 0 ? `<span class="zone-tag zone-RED">未读 ${esc(c.unreadCount)}</span>` : "";
   const stageColor = c.bossStage === "INTERVIEW" || c.bossStage === "EXCHANGED"
     ? "zone-GREEN"
@@ -4214,7 +4224,7 @@ function deliveryConvBadgesHtml(c) {
         : `<span class="meta-pill">HR主动发来</span>`;
   }
 
-  return `${platBadge} ${unreadHtml} ${stageBadge} ${materialBadge}`.trim();
+  return `${syncBadge} ${platBadge} ${unreadHtml} ${stageBadge} ${materialBadge}`.trim();
 }
 
 function renderPlatformHealthStrip() {
@@ -4364,7 +4374,18 @@ function renderDeliveries() {
   }
 
   const hasResumeImg = Boolean(state.data?.resume_image?.exists);
-  els.deliveriesList.innerHTML = filtered
+  const syncBannerHtml = state.lastSyncSummary
+    ? `
+      <div class="sync-summary-banner" id="sync-summary-banner">
+        <div class="sync-summary-banner-left">
+          <span class="just-synced-pill"><span class="just-synced-dot" aria-hidden="true"></span>${esc(state.lastSyncSummary.label)}</span>
+          <span>${esc(state.lastSyncSummary.text)}</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-sync-hl">清除高亮</button>
+      </div>
+    `
+    : "";
+  els.deliveriesList.innerHTML = syncBannerHtml + filtered
     .map((c) => {
       const isBoss = (c.platform || "boss") === "boss";
       const canSendImg = Boolean(isBoss && c.job_id && hasResumeImg && !c.hasImg);
@@ -4376,7 +4397,7 @@ function renderDeliveries() {
             ? "HR主动发来："
             : "对方最新动态：";
       return `
-        <article class="delivery-card">
+        <article class="delivery-card ${c.isJustSynced ? "is-just-synced" : ""}">
           <div class="delivery-card-head">
             <div>
               <strong>${esc(c.company_name)}</strong>${c.job_title ? ` · <span>${esc(c.job_title)}</span>` : ""}
@@ -4407,6 +4428,12 @@ function renderDeliveries() {
       `;
     })
     .join("");
+
+  els.deliveriesList.querySelector("#btn-clear-sync-hl")?.addEventListener("click", () => {
+    state.justSyncedJobIds.clear();
+    state.lastSyncSummary = null;
+    renderDeliveries();
+  });
 
   els.deliveriesList.querySelectorAll("[data-conv-stage]").forEach((sel) => {
     sel.addEventListener("change", async () => {
@@ -4517,16 +4544,32 @@ els.btnSyncAllPlatforms?.addEventListener("click", async () => {
       body: JSON.stringify({ mode: "interactive" }),
     });
     const newCnt = (res.new_events || []).length;
+    const updIds = [
+      ...(Array.isArray(res.updated_job_ids) ? res.updated_job_ids : []),
+      ...(Array.isArray(res.new_events) ? res.new_events.map((e) => e.job_id).filter(Boolean) : []),
+    ];
+    state.justSyncedJobIds = new Set(updIds);
     const brokenList = Object.entries(res.platform_results || {})
       .filter(([, r]) => r.status === "VERIFICATION_REQUIRED" || r.status === "AUTH_EXPIRED")
       .map(([p, r]) => `${platformShortLabel(p)}(${r.status === "AUTH_EXPIRED" ? "需重登" : "需验证"})`);
     const summaryParts = [];
     if (newCnt > 0) summaryParts.push(`发现 ${newCnt} 条新动态/回复`);
+    else if (updIds.length > 0) summaryParts.push(`更新 ${updIds.length} 条会话记录`);
     else summaryParts.push("各平台均已是最新状态");
     if (brokenList.length > 0) summaryParts.push(`单平台熔断：${brokenList.join("、")}`);
     const msg = `全平台只读同步完成：${summaryParts.join("；")}`;
+    state.lastSyncSummary = {
+      label: "全平台同步",
+      text: updIds.length > 0 ? `已置顶高亮 ${updIds.length} 条刚刚同步/更新的会话（${summaryParts.join("；")}）` : msg,
+    };
+    if (updIds.length > 0) {
+      state.deliveryPlatform = "ALL";
+      state.deliveryFilter = "ALL";
+      document.querySelectorAll(".plat-pill[data-delivery-platform]").forEach((b) => b.classList.toggle("active", b.dataset.deliveryPlatform === "ALL"));
+      document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((b) => b.classList.toggle("active", b.dataset.deliveryFilter === "ALL"));
+    }
     els.liveLogLatest.textContent = msg;
-    showToast(msg, { type: "info" });
+    showToast(msg, { type: updIds.length > 0 ? "success" : "info" });
     await refreshState();
   } catch (err) {
     appAlert(err.message.includes("Not found") ? "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。" : err.message, { title: "全平台同步提示", type: "error" });
@@ -4559,11 +4602,29 @@ els.btnSyncBossChats?.addEventListener("click", async () => {
     } else {
       const nNew = res.syncedCount || 0;
       const nUpd = res.updatedCount || 0;
+      const updIds = [
+        ...(Array.isArray(res.updatedJobIds) ? res.updatedJobIds : []),
+        ...(Array.isArray(res.newEvents) ? res.newEvents.map((e) => e.job_id).filter(Boolean) : []),
+      ];
+      state.justSyncedJobIds = new Set(updIds);
+      const names = (res.matchedCompanies || []).slice(0, 4).join("、");
       const msg = (nNew > 0 || nUpd > 0)
-        ? `同步完成：新增 ${nNew} 条、更新 ${nUpd} 条最新回复/状态（${(res.matchedCompanies || []).slice(0, 4).join("、")}）`
+        ? `Boss 同步完成：新增 ${nNew} 条、更新 ${nUpd} 条（${names || "已更新台账"}）`
         : "同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「连续沟通」即可自动拉取。";
+      state.lastSyncSummary = {
+        label: "仅同步 Boss",
+        text: updIds.length > 0
+          ? `本次同步置顶高亮 ${updIds.length} 条会话：${names || msg}`
+          : msg,
+      };
+      if (updIds.length > 0) {
+        state.deliveryPlatform = "ALL";
+        state.deliveryFilter = "ALL";
+        document.querySelectorAll(".plat-pill[data-delivery-platform]").forEach((b) => b.classList.toggle("active", b.dataset.deliveryPlatform === "ALL"));
+        document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((b) => b.classList.toggle("active", b.dataset.deliveryFilter === "ALL"));
+      }
       els.liveLogLatest.textContent = msg;
-      showToast(msg, { type: "info" });
+      showToast(msg, { type: updIds.length > 0 ? "success" : "info" });
     }
     await refreshState();
   } catch (err) {
@@ -4633,6 +4694,7 @@ function renderFollowupModalBody() {
         const cleanBody = m.text;
         const isImgPlaceholder = /^\[图片(?:消息|简历)?\]$/.test(cleanBody);
         const isImg = Boolean(m.imageUrl || m.kind === "image" || isImgPlaceholder);
+        const isResume = Boolean(m.kind === "resume" || /附件简历|微简历|已发送.*简历/i.test(cleanBody));
         const senderLabel = m.sender === "ME" ? "我" : (m.sender === "HR" ? "HR" : "系统");
         const rowCls = m.sender === "ME" ? "is-me" : (m.sender === "HR" ? "is-hr" : "is-system");
         const bubbleCls = m.sender === "ME" ? "chat-bubble-me" : (m.sender === "HR" ? "chat-bubble-hr" : "chat-bubble-system");
@@ -4648,9 +4710,12 @@ function renderFollowupModalBody() {
           : isImg
             ? `<div class="muted" style="font-size:12px;">[图片未加载，点右上角「拉取最新 Boss 对话」查看]</div>`
             : "";
-        const showText = cleanBody && !(isImg && isImgPlaceholder);
+        const resumeBadgeHtml = isResume && !isImg
+          ? `<div class="chat-bubble-attach">附件简历 · ${esc(cleanBody.replace(/^\[|\]$/g, "") || "已发送附件简历")}</div>`
+          : "";
+        const showText = cleanBody && !(isImg && isImgPlaceholder) && !resumeBadgeHtml;
         const timeText = m.time ? esc(m.time) : "";
-        return `<div class="chat-msg-row ${rowCls}"><div class="chat-bubble-meta">${senderLabel}${timeText ? ` · ${timeText}` : ""}</div><div class="chat-bubble ${bubbleCls}">${showText ? `<div class="chat-bubble-text">${esc(cleanBody)}</div>` : ""}${imgHtml}</div></div>`;
+        return `<div class="chat-msg-row ${rowCls}"><div class="chat-bubble-meta">${senderLabel}${timeText ? ` · ${timeText}` : ""}</div><div class="chat-bubble ${bubbleCls}">${showText ? `<div class="chat-bubble-text">${esc(cleanBody)}</div>` : ""}${resumeBadgeHtml}${imgHtml}</div></div>`;
       })
       .join("");
     if (hasImgAsset) {

@@ -2074,3 +2074,56 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
     let _ = server_handle.join();
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_sync_logs_do_not_consume_daily_delivery_quota() {
+    let tmp = std::env::temp_dir().join(format!(
+        "offerrouter_quota_sync_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let db = Database::open_in_dir(&tmp).unwrap();
+    let (jid, _) = db
+        .upsert_job(&json!({
+            "external_id": "quota-sync-test-1",
+            "job_title": "测试岗",
+            "company_name": "测试同步企业",
+            "platform": "boss"
+        }))
+        .unwrap();
+
+    // Sync/import actions must NOT consume today's outbound greeting quota
+    for action in ["BOSS_HISTORY_SYNC", "PLATFORM_SYNC", "PLATFORM_IMPORT", "EMAIL_DRAFT_IMPORT"] {
+        db.insert_delivery_log(&json!({
+            "job_id": jid,
+            "company_name": "测试同步企业",
+            "job_title": "测试岗",
+            "profile_id": "Profile 1",
+            "platform": "boss",
+            "action": action,
+            "greeting_text": "同步历史消息",
+            "status": "SENT",
+            "detail": "sync",
+        }))
+        .unwrap();
+    }
+    assert_eq!(db.count_today_deliveries("Profile 1"), 0);
+
+    // Real outbound delivery DOES increment today's quota
+    db.insert_delivery_log(&json!({
+        "job_id": jid,
+        "company_name": "真实投递企业",
+        "job_title": "测试岗",
+        "profile_id": "Profile 1",
+        "platform": "boss",
+        "action": "AUTO_SEND",
+        "greeting_text": "您好！",
+        "status": "DELIVERED",
+        "detail": "ok",
+    }))
+    .unwrap();
+    assert_eq!(db.count_today_deliveries("Profile 1"), 1);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

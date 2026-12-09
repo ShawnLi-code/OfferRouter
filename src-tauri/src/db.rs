@@ -960,7 +960,11 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let today = today_date_str();
         conn.query_row(
-            "SELECT COUNT(*) FROM delivery_logs WHERE profile_id = ?1 AND status IN ('DELIVERED', 'SENT') AND substr(created_at, 1, 10) = ?2",
+            "SELECT COUNT(*) FROM delivery_logs
+             WHERE profile_id = ?1
+               AND status IN ('DELIVERED', 'SENT')
+               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED')
+               AND substr(created_at, 1, 10) = ?2",
             params![profile_id, today],
             |r| r.get(0),
         )
