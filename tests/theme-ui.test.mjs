@@ -77,7 +77,7 @@ test("2. HTML 关键 ID、雨燕水印与 FOUC 防闪脚本完整保留", () => 
   assert.match(indexHtml, /class="sidebar-spacer"[\s\S]*class="sidebar-swift-watermark"[^>]*aria-hidden="true"/);
   assert.match(stylesCss, /@container\s*\(max-height:\s*108px\)/);
   assert.match(stylesCss, /@media\s*\(max-height:\s*670px\)/);
-  assert.match(stylesCss, /\.settings-save-bar[\s\S]*backdrop-filter:\s*blur\(8px\)/);
+  assert.match(stylesCss, /\.settings-save-bar[\s\S]*backdrop-filter:\s*blur\(14px\)/);
 });
 
 test("3. FOUC 内联脚本与三态主题切换状态机（black-gold → light → dark → black-gold）", () => {

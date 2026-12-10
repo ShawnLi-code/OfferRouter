@@ -945,6 +945,11 @@ function kwDisplayName(kw) {
   return kw === "未知来源" ? t("funnel.unknownSource", "未知来源") : kw;
 }
 
+// Backend seed account name; display mapping only — saved values stay raw.
+function profileListName(name) {
+  return name === "默认账号" ? t("common.defaultAccount", "默认账号") : name;
+}
+
 function getBatchSelectableJobs() {
   const activeProfileId = getPrimaryProfileId();
   return getFilteredSortedJobs().filter((j) => {
@@ -3237,7 +3242,7 @@ function renderResumes() {
     education: [],
   };
   const profilesList = tracks.length
-    ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
+    ? tracks.map((t) => ({ id: t.profile_id, name: profileListName(t.profile_name) }))
     : (state.egoProfiles.length ? state.egoProfiles : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }]);
 
   const avatarChar = (r.candidate_name || t("resume.avatarFallback", "简")).trim().slice(0, 1);
@@ -3972,7 +3977,7 @@ function renderSettings() {
   const { tracks, settings } = state.data;
   const profilesList = state.egoProfiles.length
     ? state.egoProfiles
-    : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
+    : tracks.map((t) => ({ id: t.profile_id, name: profileListName(t.profile_name) }));
 
   els.tracksConfigList.innerHTML = tracks
     .map(
@@ -3986,7 +3991,7 @@ function renderSettings() {
           <label class="field">
             <span>${t("settings.track.profile", "绑定 Ego 浏览器配置")}</span>
             <select data-track-profile="${esc(trk.track_key)}">
-              ${profilesList.map((p) => `<option value="${esc(p.id)}" data-name="${esc(p.name)}" ${p.id === trk.profile_id ? "selected" : ""}>${esc(p.name)} (${esc(p.id)})</option>`).join("")}
+              ${profilesList.map((p) => `<option value="${esc(p.id)}" data-name="${esc(p.name)}" ${p.id === trk.profile_id ? "selected" : ""}>${esc(profileListName(p.name))} (${esc(p.id)})</option>`).join("")}
             </select>
           </label>
           <label class="field">
@@ -5069,8 +5074,8 @@ async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
     renderFollowupModalBody();
     pulseFollowupReplies();
   } catch (err) {
-    if (!silentNotFound) appAlert(err.message, { type: "error" });
-    else els.followupStrategyTip.textContent = t("followup.syncFail", `拉取实时对话失败：${err.message}`, { msg: err.message });
+    if (!silentNotFound) appAlert(localizeEgoError(err.message), { type: "error" });
+    else els.followupStrategyTip.textContent = t("followup.syncFail", `拉取实时对话失败：${err.message}`, { msg: localizeEgoError(err.message) });
   } finally {
     els.followupSyncBtn.disabled = false;
     setFollowupAiProgress(false);
@@ -5162,7 +5167,7 @@ els.followupSendBtn?.addEventListener("click", async () => {
     renderFollowupModalBody();
     showToast(res.delivery?.message || t("followup.sendDone", "已发送回复"), { type: "success" });
   } catch (err) {
-    appAlert(err.message, { type: "error" });
+    appAlert(localizeEgoError(err.message), { type: "error" });
   } finally {
     els.followupSendBtn.disabled = false;
     setWorkerBusy(false);
@@ -6205,6 +6210,17 @@ function egoStatusMessage(info) {
   return t("ego.msg.notInstalled", "No ego-browser executable detected on this machine (offline filtering and AI chat still work)");
 }
 
+// Backend Ego hints/errors are zh; EN mode maps the known patterns to
+// localized guidance while any other error passes through unchanged.
+function localizeEgoError(msg) {
+  const s = String(msg || "");
+  if (getUiLocale() !== "en") return s;
+  if (/未检测到 ego-browser.*DMG/.test(s)) return t("ego.hint.mac", s);
+  if (/未检测到 ego-browser/.test(s)) return t("ego.hint.win", s);
+  if (/Linux 暂无官方/.test(s)) return t("ego.hint.linux", s);
+  return s;
+}
+
 function renderPreflightCards(info, targetEl) {
   if (!targetEl) return;
   const normOs = detectNormalizedOs(info.os?.platform);
@@ -6406,10 +6422,10 @@ function populateOnboardingControls() {
   const profSel = document.getElementById("ob-profile-select");
   if (profSel) {
     const tracks = state.data?.tracks || [];
-    const pool = state.egoProfiles.length ? state.egoProfiles : tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }));
+    const pool = state.egoProfiles.length ? state.egoProfiles : tracks.map((t) => ({ id: t.profile_id, name: profileListName(t.profile_name) }));
     const curPid = tracks[0]?.profile_id || "Profile 1";
     profSel.innerHTML = (pool.length ? pool : [{ id: curPid, name: curPid }])
-      .map((p) => `<option value="${esc(p.id)}" ${p.id === curPid ? "selected" : ""}>${esc(p.name || p.id)} (${esc(p.id)})</option>`)
+      .map((p) => `<option value="${esc(p.id)}" ${p.id === curPid ? "selected" : ""}>${esc(profileListName(p.name) || p.id)} (${esc(p.id)})</option>`)
       .join("");
   }
   const limitEl = document.getElementById("ob-daily-limit");
