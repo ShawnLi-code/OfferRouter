@@ -22,7 +22,7 @@
 <body>
   <div class="desktop-frame">
     <!-- Left Navigation Rail -->
-    <aside class="sidebar" aria-label="主导航">
+    <aside class="sidebar" aria-label="主导航" data-i18n-aria="nav aria.main">
       <div class="sidebar-brand">
         <img src="/logo.png" alt="OfferRouter" width="30" height="30" class="sidebar-logo">
         <div class="sidebar-brand-copy">
@@ -30,33 +30,33 @@
             <span class="sidebar-title">OfferRouter</span>
             <span id="app-version-tag" class="sidebar-version">v1.0.0</span>
           </div>
-          <span class="sidebar-subtitle">智能求职路由</span>
+          <span class="sidebar-subtitle" data-i18n="sidebar.subtitle">智能求职路由</span>
         </div>
       </div>
 
-      <nav class="sidebar-nav" aria-label="工作区模块">
+      <nav class="sidebar-nav" aria-label="工作区模块" data-i18n-aria="nav aria.workspaces">
         <button type="button" class="nav-item" data-view="jobs" aria-current="page">
           <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></svg>
-          <span>发现岗位</span>
+          <span data-i18n="nav.discover">发现岗位</span>
           <span class="nav-count" id="nav-jobs-count">0</span>
         </button>
         <button type="button" class="nav-item" data-view="deliveries">
           <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5h16v11H9l-5 4z"/></svg>
-          <span>沟通跟进</span>
+          <span data-i18n="nav.followup">沟通跟进</span>
           <span class="nav-count" id="nav-deliveries-count">0</span>
         </button>
         <button type="button" class="nav-item" data-view="resumes">
           <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5h7l4 4v13H7z"/><path d="M14 3.5v4h4M10 12h5M10 15.5h5"/></svg>
-          <span>我的简历</span>
+          <span data-i18n="nav.resumes">我的简历</span>
         </button>
         <button type="button" class="nav-item" data-view="funnel">
           <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16l-6.5 7.5v6l-3 1.5v-7.5z"/></svg>
-          <span>巡检记录</span>
+          <span data-i18n="nav.patrolLog">巡检记录</span>
         </button>
         <hr class="sidebar-divider">
         <button type="button" class="nav-item" data-view="settings">
           <svg class="nav-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
-          <span>偏好设置</span>
+          <span data-i18n="nav.settings">偏好设置</span>
         </button>
       </nav>
 
@@ -83,32 +83,32 @@
 
       <div class="sidebar-quota">
         <div class="quota-row">
-          <span class="quota-name" id="side-a-label">今日打招呼</span>
+          <span class="quota-name" id="side-a-label" data-i18n="sidebar.todayGreet">今日打招呼</span>
           <span class="quota-val" id="side-a-quota">0 / 180</span>
         </div>
         <div class="quota-meter" aria-hidden="true"><div class="quota-meter-fill" id="side-quota-fill"></div></div>
-        <button type="button" class="quota-link" id="side-scrape-retention" title="点击查看每日抓取与留存明细">加载中...</button>
-        <div class="quota-note" id="side-patrol-status">今日巡检：待执行</div>
+        <button type="button" class="quota-link" id="side-scrape-retention" title="点击查看每日抓取与留存明细" data-i18n-title="patrol.retentionTooltip">加载中...</button>
+        <div class="quota-note" id="side-patrol-status" data-i18n="sidebar.patrolIdle">今日巡检：待执行</div>
       </div>
 
       <div class="sidebar-footer">
-        <div id="worker-pill" class="engine-status" role="button" tabindex="0" title="点击查看本机引擎与 Ego 环境自检">
+        <div id="worker-pill" class="engine-status" role="button" tabindex="0" title="点击查看本机引擎与 Ego 环境自检" data-i18n-title="worker.tooltip">
           <span class="dot" aria-hidden="true"></span>
-          <span id="worker-status-text">Ego 空闲</span>
-          <button type="button" id="btn-cancel-task" class="icon-btn" title="停止当前任务" aria-label="停止当前任务" hidden>
+          <span id="worker-status-text" data-i18n="worker.idle">Ego 空闲</span>
+          <button type="button" id="btn-cancel-task" class="icon-btn" title="停止当前任务" aria-label="停止当前任务" data-i18n-title="worker.stop" data-i18n-aria="worker.stop" hidden>
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
           </button>
         </div>
         <div class="sidebar-tools">
-          <button type="button" id="btn-open-onboarding" class="icon-btn" title="新手引导" aria-label="新手引导">
+          <button type="button" id="btn-open-onboarding" class="icon-btn" title="新手引导" aria-label="新手引导" data-i18n-title="btn.onboarding" data-i18n-aria="btn.onboarding">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M14.8 9.4l-2 4.6-4.6 2 2-4.6z"/></svg>
           </button>
-          <button type="button" id="btn-check-update" class="icon-btn" title="检查更新" aria-label="检查更新">
+          <button type="button" id="btn-check-update" class="icon-btn" title="检查更新" aria-label="检查更新" data-i18n-title="btn.checkUpdate" data-i18n-aria="btn.checkUpdate">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10M8 10.5l4 4 4-4M5 19h14"/></svg>
           </button>
           <button type="button" id="theme-toggle-btn" class="theme-pill-btn" data-current-theme="black-gold" title="当前主题：黑金（点击切换至暖铂）" aria-label="当前主题：黑金，点击切换至暖铂">
             <span class="theme-dot" aria-hidden="true"></span>
-            <span id="theme-toggle-label">黑金</span>
+            <span id="theme-toggle-label" data-i18n="theme.black_gold">黑金</span>
           </button>
         </div>
       </div>
@@ -118,23 +118,23 @@
     <main class="workspace">
       <section id="update-banner" class="alert-strip alert-info" hidden>
         <div>
-          <strong id="update-banner-title">发现 GitHub 新版本</strong>
+          <strong id="update-banner-title" data-i18n="update.bannerTitle">发现 GitHub 新版本</strong>
           <span id="update-banner-desc" class="alert-desc"></span>
         </div>
         <div class="alert-actions">
-          <button type="button" id="btn-open-update-modal" class="btn btn-primary btn-xs">查看更新</button>
-          <button type="button" id="btn-dismiss-update-banner" class="btn btn-ghost btn-xs">忽略</button>
+          <button type="button" id="btn-open-update-modal" class="btn btn-primary btn-xs" data-i18n="update.viewBtn">查看更新</button>
+          <button type="button" id="btn-dismiss-update-banner" class="btn btn-ghost btn-xs" data-i18n="update.dismiss">忽略</button>
         </div>
       </section>
 
       <section id="verify-banner" class="alert-strip alert-warn" hidden>
         <div>
-          <strong id="verify-title">需要人工安全验证（已触发当日防封保护）</strong>
-          <span id="verify-desc" class="alert-desc">请在 Ego 浏览器完成验证后点击右侧按钮。</span>
+          <strong id="verify-title" data-i18n="verify.title">需要人工安全验证（已触发当日防封保护）</strong>
+          <span id="verify-desc" class="alert-desc" data-i18n="verify.desc">请在 Ego 浏览器完成验证后点击右侧按钮。</span>
         </div>
         <div class="alert-actions">
-          <button type="button" id="verify-done-btn" class="btn btn-primary btn-xs">已完成验证</button>
-          <button type="button" id="verify-dismiss-btn" class="btn btn-ghost btn-xs">收起</button>
+          <button type="button" id="verify-done-btn" class="btn btn-primary btn-xs" data-i18n="verify.done">已完成验证</button>
+          <button type="button" id="verify-dismiss-btn" class="btn btn-ghost btn-xs" data-i18n="verify.dismiss">收起</button>
         </div>
       </section>
 
@@ -142,21 +142,21 @@
       <section id="view-jobs" class="view-pane">
         <header class="toolbar">
           <div class="toolbar-inputs">
-            <button type="button" id="btn-patrol" class="btn btn-primary btn-sm">巡检新岗</button>
-            <button type="button" id="btn-stop-patrol" class="btn btn-danger btn-sm" hidden>停止</button>
+            <button type="button" id="btn-patrol" class="btn btn-primary btn-sm" data-i18n="patrol.run">巡检新岗</button>
+            <button type="button" id="btn-stop-patrol" class="btn btn-danger btn-sm" hidden data-i18n="patrol.stop">停止</button>
             <button type="button" id="btn-toggle-patrol-cfg" class="btn btn-secondary btn-sm patrol-cfg-btn" aria-expanded="false" aria-controls="patrol-drawer">
-              <span>巡检配置</span>
-              <span id="patrol-summary-pill" class="patrol-summary-pill">待配置</span>
+              <span data-i18n="patrol.cfg">巡检配置</span>
+              <span id="patrol-summary-pill" class="patrol-summary-pill" data-i18n="patrol.summaryDefault">待配置</span>
               <span class="caret" aria-hidden="true">▾</span>
             </button>
             <div class="toolbar-search-wrap">
-              <input type="search" id="job-search-input" placeholder="搜岗位 / 公司（按 / 快捷聚焦）" aria-label="搜索岗位" class="input-compact toolbar-search">
-              <button type="button" id="btn-search-scope" class="search-scope-btn" title="当前仅匹配岗位标题与公司名，点击切换含 JD 全文搜索">标题/公司</button>
+              <input type="search" id="job-search-input" placeholder="搜岗位 / 公司（按 / 快捷聚焦）" aria-label="搜索岗位" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" class="input-compact toolbar-search">
+              <button type="button" id="btn-search-scope" class="search-scope-btn" title="当前仅匹配岗位标题与公司名，点击切换含 JD 全文搜索" data-i18n-title="search.scopeTipTitle" data-i18n="search.scopeTitle">标题/公司</button>
             </div>
           </div>
           <div class="toolbar-actions">
-            <span id="live-log-latest" class="live-log-inline" aria-live="polite">就绪 · 选定岗位即可查看匹配、打招呼与企业背调</span>
-            <button type="button" id="btn-toggle-filters" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="filters-drawer">筛选 ▾<span id="filter-count-dot" class="filter-dot" hidden></span></button>
+            <span id="live-log-latest" class="live-log-inline" aria-live="polite" data-i18n="live.default">就绪 · 选定岗位即可查看匹配、打招呼与企业背调</span>
+            <button type="button" id="btn-toggle-filters" class="btn btn-secondary btn-sm" aria-expanded="false" aria-controls="filters-drawer"><span data-i18n="filters.btnClean">筛选</span> ▾<span id="filter-count-dot" class="filter-dot" hidden></span></button>
           </div>
         </header>
 
@@ -165,16 +165,16 @@
           <div class="patrol-sec">
             <div class="patrol-sec-head">
               <div class="patrol-sec-title-group">
-                <span class="patrol-sec-title">巡检关键词</span>
+                <span class="patrol-sec-title" data-i18n="patrol.kwTitle">巡检关键词</span>
                 <span id="patrol-kw-count" class="patrol-kw-count">已选 0 / 0</span>
-                <span class="muted patrol-kw-hint">点标签勾选或取消本次巡检</span>
-                <button type="button" id="btn-watchlist-all" class="btn-text">全选</button>
-                <button type="button" id="btn-watchlist-clear" class="btn-text">清空</button>
+                <span class="muted patrol-kw-hint" data-i18n="patrol.kwHint">点标签勾选或取消本次巡检</span>
+                <button type="button" id="btn-watchlist-all" class="btn-text" data-i18n="patrol.all">全选</button>
+                <button type="button" id="btn-watchlist-clear" class="btn-text" data-i18n="patrol.clear">清空</button>
               </div>
               <div class="inline-add-group">
-                <input type="text" id="new-watchlist-kw" placeholder="新增岗位词，回车添加" class="input-compact input-kw">
-                <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs">添加</button>
-                <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs">保存默认</button>
+                <input type="text" id="new-watchlist-kw" placeholder="新增岗位词，回车添加" data-i18n-placeholder="patrol.newKwPlaceholder" class="input-compact input-kw">
+                <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs" data-i18n="patrol.add">添加</button>
+                <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs" data-i18n="patrol.saveDefault">保存默认</button>
               </div>
             </div>
             <div id="watchlist-chips" class="watchlist-chips"></div>
@@ -182,46 +182,46 @@
 
           <div class="patrol-params-grid">
             <label class="patrol-param-field">
-              <span>采集城市</span>
+              <span data-i18n="patrol.city">采集城市</span>
               <select id="scrape-city" class="input-compact">
                 <option value="100010000">全国</option>
               </select>
             </label>
             <label class="patrol-param-field">
-              <span>HR 活跃度</span>
+              <span data-i18n="patrol.hrActive">HR 活跃度</span>
               <select id="scrape-hr-active" class="input-compact">
-                <option value="week">本周内活跃</option>
-                <option value="3days">3日内活跃</option>
-                <option value="today">仅今日活跃</option>
-                <option value="month">本月内活跃</option>
-                <option value="all">不限</option>
+                <option value="week" data-i18n="patrol.hrActive.week">本周内活跃</option>
+                <option value="3days" data-i18n="patrol.hrActive.3days">3日内活跃</option>
+                <option value="today" data-i18n="patrol.hrActive.today">仅今日活跃</option>
+                <option value="month" data-i18n="patrol.hrActive.month">本月内活跃</option>
+                <option value="all" data-i18n="patrol.hrActive.all">不限</option>
               </select>
             </label>
             <label class="patrol-param-field">
-              <span>每词抓取上限</span>
+              <span data-i18n="patrol.maxPer">每词抓取上限</span>
               <input type="number" id="scrape-max" min="1" max="50" value="10" class="input-compact">
             </label>
             <label class="patrol-param-field">
-              <span>采集账号</span>
+              <span data-i18n="patrol.account">采集账号</span>
               <select id="scrape-mode" class="input-compact">
                 <option value="single:Profile 1">主力账号</option>
               </select>
             </label>
-            <label class="patrol-param-field" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）">
-              <span>新岗 AI 策略</span>
+            <label class="patrol-param-field" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）" data-i18n-title="patrol.autoAiTooltip">
+              <span data-i18n="patrol.autoAi">新岗 AI 策略</span>
               <select id="patrol-auto-ai" class="input-compact">
-                <option value="false">关闭（按需手动）</option>
-                <option value="selective">仅精选高分自动</option>
-                <option value="true">全量自动分析</option>
+                <option value="false" data-i18n="patrol.autoAi.off">关闭（按需手动）</option>
+                <option value="selective" data-i18n="patrol.autoAi.selective">仅精选高分自动</option>
+                <option value="true" data-i18n="patrol.autoAi.on">全量自动分析</option>
               </select>
             </label>
           </div>
 
           <div class="patrol-drawer-foot">
-            <span id="patrol-plan-hint" class="muted">将按已选关键词开始巡检</span>
+            <span id="patrol-plan-hint" class="muted" data-i18n="patrol.planDefault">将按已选关键词开始巡检</span>
             <div class="patrol-drawer-actions">
-              <button type="button" id="btn-close-patrol-drawer" class="btn btn-ghost btn-xs">收起</button>
-              <button type="button" id="btn-patrol-run-drawer" class="btn btn-primary btn-xs">按此配置开始巡检</button>
+              <button type="button" id="btn-close-patrol-drawer" class="btn btn-ghost btn-xs" data-i18n="patrol.collapse">收起</button>
+              <button type="button" id="btn-patrol-run-drawer" class="btn btn-primary btn-xs" data-i18n="patrol.runBtn">按此配置开始巡检</button>
             </div>
           </div>
         </div>
@@ -229,96 +229,96 @@
         <!-- 抽屉 2：岗位列表筛选、排序与已有库批处理 -->
         <div id="filters-drawer" class="filters-drawer" hidden>
           <div class="filter-group">
-            <span class="filter-label">列表筛选</span>
+            <span class="filter-label" data-i18n="filters.listTitle">列表筛选</span>
             <label class="inline-ctrl">
-              <span>城市</span>
-              <select id="job-city-filter" aria-label="按城市筛选" class="input-compact">
-                <option value="all">全部城市</option>
+              <span data-i18n="filters.city">城市</span>
+              <select id="job-city-filter" aria-label="按城市筛选" data-i18n-aria="filters.aria.city" class="input-compact">
+                <option value="all" data-i18n="filters.allCitiesStatic">全部城市</option>
               </select>
             </label>
             <label class="inline-ctrl" id="job-commute-filter-wrap" hidden>
-              <span>通勤上限</span>
-              <select id="job-commute-filter" aria-label="按通勤筛选" class="input-compact">
-                <option value="all">不限</option>
-                <option value="60">≤ 60 分钟</option>
-                <option value="45">≤ 45 分钟</option>
+              <span data-i18n="filters.commuteCap">通勤上限</span>
+              <select id="job-commute-filter" aria-label="按通勤筛选" data-i18n-aria="filters.aria.commute" class="input-compact">
+                <option value="all" data-i18n="filters.unlimited">不限</option>
+                <option value="60" data-i18n="filters.maxMinutes60">≤ 60 分钟</option>
+                <option value="45" data-i18n="filters.maxMinutes45">≤ 45 分钟</option>
               </select>
             </label>
             <label class="inline-ctrl">
-              <span>排序</span>
-              <select id="job-sort-select" aria-label="排序方式" class="input-compact">
-                <option value="match">匹配度优先</option>
-                <option value="fav">收藏优先</option>
-                <option value="commute" id="job-sort-commute-opt">通勤最近</option>
-                <option value="recent">最新抓取</option>
+              <span data-i18n="filters.sort">排序</span>
+              <select id="job-sort-select" aria-label="排序方式" data-i18n-aria="filters.aria.sort" class="input-compact">
+                <option value="match" data-i18n="filters.sortMatch">匹配度优先</option>
+                <option value="fav" data-i18n="filters.sortFav">收藏优先</option>
+                <option value="commute" id="job-sort-commute-opt" data-i18n="filters.sortCommute">通勤最近</option>
+                <option value="recent" data-i18n="filters.sortRecent">最新抓取</option>
               </select>
             </label>
             <div class="drawer-tools-right">
-              <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden>批量测算通勤</button>
-              <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs">重算匹配分</button>
-              <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs">多选批量投递</button>
-              <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden>清空杂岗</button>
+              <button type="button" id="btn-calc-commute" class="btn btn-ghost btn-xs" hidden data-i18n="filters.calcCommute">批量测算通勤</button>
+              <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs" data-i18n="filters.recalc">重算匹配分</button>
+              <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs" data-i18n="filters.batch">多选批量投递</button>
+              <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden data-i18n="filters.purge">清空杂岗</button>
             </div>
           </div>
 
           <div class="filter-group" id="custom-tags-group" hidden>
-            <span class="filter-label">自定义标签</span>
+            <span class="filter-label" data-i18n="filters.customTags">自定义标签</span>
             <div id="custom-tag-chips" class="watchlist-chips"></div>
           </div>
         </div>
 
         <div class="subbar">
-          <div class="segmented" role="group" aria-label="岗位分类筛选">
-            <button type="button" class="seg-btn active" data-filter="ALL">待看 <span id="cnt-all">0</span></button>
-            <button type="button" class="seg-btn" data-filter="FAVORITES">已收藏 <span id="cnt-favorites">0</span></button>
-            <button type="button" class="seg-btn" data-filter="CONTACTED">已沟通 <span id="cnt-contacted">0</span></button>
-            <button type="button" class="seg-btn" data-filter="FILTERED">已过滤 <span id="cnt-filtered">0</span></button>
+          <div class="segmented" role="group" aria-label="岗位分类筛选" data-i18n-aria="seg.aria.jobs">
+            <button type="button" class="seg-btn active" data-filter="ALL"><span data-i18n="seg.all">待看</span> <span id="cnt-all">0</span></button>
+            <button type="button" class="seg-btn" data-filter="FAVORITES"><span data-i18n="seg.favorites">已收藏</span> <span id="cnt-favorites">0</span></button>
+            <button type="button" class="seg-btn" data-filter="CONTACTED"><span data-i18n="seg.contacted">已沟通</span> <span id="cnt-contacted">0</span></button>
+            <button type="button" class="seg-btn" data-filter="FILTERED"><span data-i18n="seg.filtered">已过滤</span> <span id="cnt-filtered">0</span></button>
           </div>
-          <div class="subbar-tools" aria-label="快捷切片与结果统计">
-            <button type="button" class="slice-pill" data-quick-slice="today" aria-pressed="false">今日新抓</button>
-            <button type="button" class="slice-pill" data-quick-slice="high" aria-pressed="false">高分 ≥85</button>
-            <button type="button" class="slice-pill" data-quick-slice="salary" aria-pressed="false">理想薪资</button>
+          <div class="subbar-tools" aria-label="快捷切片与结果统计" data-i18n-aria="subbar.aria">
+            <button type="button" class="slice-pill" data-quick-slice="today" aria-pressed="false" data-i18n="slice.today">今日新抓</button>
+            <button type="button" class="slice-pill" data-quick-slice="high" aria-pressed="false" data-i18n="slice.high">高分 ≥85</button>
+            <button type="button" class="slice-pill" data-quick-slice="salary" aria-pressed="false" data-i18n="slice.salary">理想薪资</button>
             <span class="list-result-count" id="list-result-count">共 0 岗</span>
-            <button type="button" id="btn-reset-list-filters" class="reset-filter-link" hidden>重置</button>
+            <button type="button" id="btn-reset-list-filters" class="reset-filter-link" hidden data-i18n="list.reset">重置</button>
           </div>
         </div>
 
         <div id="batch-deliver-bar" class="batch-bar" hidden>
           <div class="batch-bar-left">
-            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="20">选前 20</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="50">选前 50</button>
-            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="100">选前 100</button>
-            <button type="button" id="btn-batch-select-new" class="btn btn-ghost btn-xs">全选待沟通</button>
-            <button type="button" id="btn-batch-favorite" class="btn btn-secondary btn-xs" disabled>收藏已选</button>
-            <button type="button" id="btn-batch-clear" class="btn btn-ghost btn-xs">清空</button>
-            <span class="meta-pill">已选 <strong id="batch-selected-count">0</strong> 个</span>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="20" data-i18n="batch.top20">选前 20</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="50" data-i18n="batch.top50">选前 50</button>
+            <button type="button" class="btn btn-secondary btn-xs" data-batch-top="100" data-i18n="batch.top100">选前 100</button>
+            <button type="button" id="btn-batch-select-new" class="btn btn-ghost btn-xs" data-i18n="batch.selectAll">全选待沟通</button>
+            <button type="button" id="btn-batch-favorite" class="btn btn-secondary btn-xs" disabled data-i18n="batch.favSelected">收藏已选</button>
+            <button type="button" id="btn-batch-clear" class="btn btn-ghost btn-xs" data-i18n="batch.clear">清空</button>
+            <span class="meta-pill"><span data-i18n="batch.selPrefix">已选</span> <strong id="batch-selected-count">0</strong><span data-i18n="batch.selSuffix">个</span></span>
           </div>
           <div class="batch-bar-right">
             <label class="inline-ctrl" id="batch-style-wrap">
-              <span>话术类型</span>
+              <span data-i18n="batch.style">话术类型</span>
               <select id="batch-template-style" class="input-compact">
-                <option value="auto">智能推荐（自动匹配岗位/HR）</option>
-                <option value="direct">高匹配直投（突出亮点+到岗）</option>
-                <option value="tech">突出技术成果（自动化/压测/排障）</option>
-                <option value="bridge">精炼礼貌破冰（温和询问发简历）</option>
+                <option value="auto" data-i18n="batch.style.auto">智能推荐（自动匹配岗位/HR）</option>
+                <option value="direct" data-i18n="batch.style.direct">高匹配直投（突出亮点+到岗）</option>
+                <option value="tech" data-i18n="batch.style.tech">突出技术成果（自动化/压测/排障）</option>
+                <option value="bridge" data-i18n="batch.style.bridge">精炼礼貌破冰（温和询问发简历）</option>
               </select>
             </label>
             <label class="inline-ctrl" id="batch-greeting-wrap" hidden>
-              <span>打招呼内容</span>
-              <input type="text" id="batch-greeting-input" class="input-compact" maxlength="120" placeholder="未配置模型时，批量使用这一条手写内容">
+              <span data-i18n="batch.greetingLabel">打招呼内容</span>
+              <input type="text" id="batch-greeting-input" class="input-compact" maxlength="120" placeholder="未配置模型时，批量使用这一条手写内容" data-i18n-placeholder="batch.greetingPlaceholder">
             </label>
             <label class="inline-ctrl">
-              <span>账号</span>
+              <span data-i18n="batch.account">账号</span>
               <select id="batch-profile-select" class="input-compact">
                 <option value="Profile 1">主力账号</option>
               </select>
             </label>
             <label class="check-label" for="batch-send-img-chk">
               <input type="checkbox" id="batch-send-img-chk" checked>
-              <span>附图片简历</span>
+              <span data-i18n="batch.sendImg">附图片简历</span>
             </label>
-            <button type="button" id="btn-batch-deliver" class="btn btn-primary btn-sm" disabled>批量打招呼 (0)</button>
-            <button type="button" id="btn-batch-stop" class="btn btn-ghost btn-xs" hidden>停止</button>
+            <button type="button" id="btn-batch-deliver" class="btn btn-primary btn-sm" disabled data-i18n="batch.deliver0">批量打招呼 (0)</button>
+            <button type="button" id="btn-batch-stop" class="btn btn-ghost btn-xs" hidden data-i18n="batch.stop">停止</button>
           </div>
           <div id="batch-progress-text" class="batch-progress-note" hidden></div>
         </div>
@@ -326,15 +326,15 @@
         <div class="split-workspace">
           <!-- Left List Column (Paginated 50/page + Keyboard Triage) -->
           <div class="job-list-col">
-            <div class="job-list-pane" id="job-list-pane" role="listbox" aria-label="岗位列表">
-              <div class="empty-state">暂无岗位，点击左上角「巡检新岗」开始采集。</div>
+            <div class="job-list-pane" id="job-list-pane" role="listbox" aria-label="岗位列表" data-i18n-aria="list.paneAria">
+              <div class="empty-state" data-i18n="list.emptyInitial">暂无岗位，点击左上角「巡检新岗」开始采集。</div>
             </div>
             <div id="job-pagination" class="job-pagination" hidden></div>
           </div>
 
           <!-- Right Inspector -->
           <div class="job-inspector-pane" id="job-inspector-pane">
-            <div class="empty-state">在左侧点击任意岗位，即可查看匹配摘要、打招呼与企业背调。</div>
+            <div class="empty-state" data-i18n="inspector.empty">在左侧点击任意岗位，即可查看匹配摘要、打招呼与企业背调。</div>
           </div>
         </div>
       </section>
@@ -348,13 +348,13 @@
       <section id="view-deliveries" class="view-pane scroll-pane" hidden>
         <div class="view-header">
           <div>
-            <h2>沟通记录与防重复台账</h2>
-            <p class="muted">统一归集 Boss / 智联 / 51job / 牛客 / 163邮箱 的投递进展、HR 回复与草稿状态，并支持跨平台公司防重复拦截。</p>
+            <h2 data-i18n="deliv.header">沟通记录与防重复台账</h2>
+            <p class="muted" data-i18n="deliv.headerDesc">统一归集 Boss / 智联 / 51job / 牛客 / 163邮箱 的投递进展、HR 回复与草稿状态，并支持跨平台公司防重复拦截。</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-            <button type="button" id="btn-sync-all-platforms" class="btn btn-boss btn-sm">同步全部平台</button>
-            <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm">仅同步 Boss</button>
-            <button type="button" class="btn btn-secondary btn-sm" data-export-json>导出备份 JSON</button>
+            <button type="button" id="btn-sync-all-platforms" class="btn btn-boss btn-sm" data-i18n="deliv.syncAll">同步全部平台</button>
+            <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm" data-i18n="deliv.syncBoss">仅同步 Boss</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-export-json data-i18n="deliv.export">导出备份 JSON</button>
           </div>
         </div>
 
@@ -363,39 +363,39 @@
         <div id="delivery-kpi-strip" class="funnel-grid" style="margin-bottom:14px;"></div>
 
         <section class="surface-box">
-          <div class="platform-filter-bar" role="group" aria-label="按投递平台筛选">
-            <button type="button" class="plat-pill active" data-delivery-platform="ALL">全部平台 <span id="pcnt-all">0</span></button>
+          <div class="platform-filter-bar" role="group" aria-label="按投递平台筛选" data-i18n-aria="deliv.filter.aria">
+            <button type="button" class="plat-pill active" data-delivery-platform="ALL"><span data-i18n="deliv.plat.all">全部平台</span> <span id="pcnt-all">0</span></button>
             <button type="button" class="plat-pill" data-delivery-platform="boss">Boss <span id="pcnt-boss">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="zhaopin">智联 <span id="pcnt-zhaopin">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="zhaopin"><span data-i18n="plat.zhaopin.short">智联</span> <span id="pcnt-zhaopin">0</span></button>
             <button type="button" class="plat-pill" data-delivery-platform="job51">51job <span id="pcnt-job51">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="nowcoder">牛客 <span id="pcnt-nowcoder">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="email163">163邮箱 <span id="pcnt-email163">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="nowcoder"><span data-i18n="plat.nowcoder.short">牛客</span> <span id="pcnt-nowcoder">0</span></button>
+            <button type="button" class="plat-pill" data-delivery-platform="email163"><span data-i18n="plat.email163.short">163邮箱</span> <span id="pcnt-email163">0</span></button>
           </div>
           <div class="subbar" style="padding:0 0 12px;border-bottom:1px solid var(--border-line);margin-bottom:12px;">
-            <div class="segmented" role="group" aria-label="沟通状态筛选">
-              <button type="button" class="seg-btn active" data-delivery-filter="ALL">全部 <span id="dcnt-all">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="UNREAD">未读 <span id="dcnt-unread">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="NEW_GREET">新招呼 <span id="dcnt-new-greet">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="CHATTING">跟进中 <span id="dcnt-chatting">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="EXCHANGED">有交换 <span id="dcnt-exchanged">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW">面试/通知 <span id="dcnt-interview">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="DRAFT">草稿待发 <span id="dcnt-draft">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED">不合适 <span id="dcnt-not-interested">0</span></button>
+            <div class="segmented" role="group" aria-label="沟通状态筛选" data-i18n-aria="deliv.stage.aria">
+              <button type="button" class="seg-btn active" data-delivery-filter="ALL"><span data-i18n="deliv.stage.all">全部</span> <span id="dcnt-all">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="UNREAD"><span data-i18n="deliv.stage.unread">未读</span> <span id="dcnt-unread">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="NEW_GREET"><span data-i18n="deliv.stage.newGreet">新招呼</span> <span id="dcnt-new-greet">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="CHATTING"><span data-i18n="deliv.stage.chatting">跟进中</span> <span id="dcnt-chatting">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="EXCHANGED"><span data-i18n="deliv.stage.exchanged">有交换</span> <span id="dcnt-exchanged">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW"><span data-i18n="deliv.stage.interview">面试/通知</span> <span id="dcnt-interview">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="DRAFT"><span data-i18n="deliv.stage.draft">草稿待发</span> <span id="dcnt-draft">0</span></button>
+              <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED"><span data-i18n="deliv.stage.notInterested">不合适</span> <span id="dcnt-not-interested">0</span></button>
             </div>
             <div class="subbar-right">
-              <select id="delivery-material-filter" aria-label="按发送内容筛选" class="input-compact">
-                <option value="ALL">全部发送内容</option>
-                <option value="TEXT_ONLY">已发送文字</option>
-                <option value="WITH_IMAGE">已发送文字+图片</option>
+              <select id="delivery-material-filter" aria-label="按发送内容筛选" data-i18n-aria="deliv.material.aria" class="input-compact">
+                <option value="ALL" data-i18n="deliv.material.all">全部发送内容</option>
+                <option value="TEXT_ONLY" data-i18n="deliv.material.text">已发送文字</option>
+                <option value="WITH_IMAGE" data-i18n="deliv.material.img">已发送文字+图片</option>
               </select>
-              <select id="delivery-profile-filter" aria-label="按账号筛选" class="input-compact" hidden>
-                <option value="ALL">全部账号</option>
+              <select id="delivery-profile-filter" aria-label="按账号筛选" data-i18n-aria="deliv.account.aria" class="input-compact" hidden>
+                <option value="ALL" data-i18n="deliv.account.all">全部账号</option>
               </select>
-              <input type="search" id="delivery-search-input" placeholder="搜公司 / 岗位 / 招呼语..." aria-label="搜索沟通记录" class="input-compact" style="width:200px;">
+              <input type="search" id="delivery-search-input" placeholder="搜公司 / 岗位 / 招呼语..." aria-label="搜索沟通记录" data-i18n-placeholder="deliv.searchPlaceholder" data-i18n-aria="deliv.searchAria" class="input-compact" style="width:200px;">
             </div>
           </div>
           <div class="deliveries-feed" id="deliveries-list">
-            <p class="muted">暂无沟通记录。</p>
+            <p class="muted" data-i18n="deliveries.empty">暂无沟通记录。</p>
           </div>
         </section>
       </section>
@@ -404,19 +404,19 @@
       <section id="view-funnel" class="view-pane scroll-pane" hidden>
         <div class="view-header">
           <div>
-            <h2>巡检记录与转化分析</h2>
-            <p class="muted">点选任意日期即可查看当天搜过的关键词与留存产出；支持一键跳回岗位池筛选对应关键词。</p>
+            <h2 data-i18n="funnel.header">巡检记录与转化分析</h2>
+            <p class="muted" data-i18n="funnel.headerDesc">点选任意日期即可查看当天搜过的关键词与留存产出；支持一键跳回岗位池筛选对应关键词。</p>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" data-export-json>导出备份 JSON</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-export-json data-i18n="deliv.export">导出备份 JSON</button>
         </div>
 
         <div id="patrol-kpi-strip" class="funnel-kpi-row"></div>
 
         <div class="funnel-tabs-bar">
-          <div class="segmented" role="tablist" aria-label="巡检记录模块切换">
-            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-funnel-tab="drill">按日与关键词</button>
-            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="platforms">各平台转化与记录</button>
-            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="blacklist">企业避坑黑名单 <span id="cnt-blacklist">0</span></button>
+          <div class="segmented" role="tablist" aria-label="巡检记录模块切换" data-i18n-aria="funnel.tabs.aria">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-funnel-tab="drill" data-i18n="funnel.tab.drill">按日与关键词</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="platforms" data-i18n="funnel.tab.platforms">各平台转化与记录</button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="blacklist"><span data-i18n="funnel.tab.blacklist">企业避坑黑名单</span> <span id="cnt-blacklist">0</span></button>
           </div>
         </div>
 
@@ -425,10 +425,10 @@
           <div class="telemetry-split">
             <div class="telemetry-days-col">
               <div class="telemetry-col-head">
-                <span class="sub-section-title">巡检日期</span>
-                <span class="muted" style="font-size:11.5px;">点日期查当日词</span>
+                <span class="sub-section-title" data-i18n="funnel.drill.colHead">巡检日期</span>
+                <span class="muted" style="font-size:11.5px;" data-i18n="funnel.drill.colHint">点日期查当日词</span>
               </div>
-              <div id="telemetry-day-list" class="telemetry-day-list" role="listbox" aria-label="按日期筛选巡检记录"></div>
+              <div id="telemetry-day-list" class="telemetry-day-list" role="listbox" aria-label="按日期筛选巡检记录" data-i18n-aria="funnel.drill.dayListAria"></div>
             </div>
 
             <div class="telemetry-detail-col">
@@ -438,10 +438,10 @@
                   <span id="telemetry-detail-sub" class="muted" style="font-size:12px;"></span>
                 </div>
                 <div class="telemetry-detail-controls">
-                  <input type="search" id="telemetry-kw-search" class="input-compact" placeholder="筛关键词..." aria-label="筛选关键词" style="width:130px;">
-                  <div class="mini-seg" role="group" aria-label="关键词排序">
-                    <button type="button" class="mini-seg-btn active" data-kw-sort="kept">按精选</button>
-                    <button type="button" class="mini-seg-btn" data-kw-sort="rate">按留存率</button>
+                  <input type="search" id="telemetry-kw-search" class="input-compact" placeholder="筛关键词..." aria-label="筛选关键词" data-i18n-placeholder="funnel.drill.kwSearchPlaceholder" data-i18n-aria="funnel.drill.kwSearchAria" style="width:130px;">
+                  <div class="mini-seg" role="group" aria-label="关键词排序" data-i18n-aria="funnel.drill.kwSortAria">
+                    <button type="button" class="mini-seg-btn active" data-kw-sort="kept" data-i18n="funnel.drill.sortKept">按精选</button>
+                    <button type="button" class="mini-seg-btn" data-kw-sort="rate" data-i18n="funnel.drill.sortRate">按留存率</button>
                   </div>
                 </div>
               </div>
@@ -452,12 +452,12 @@
                 <table class="compact-table" id="keyword-stats-table">
                   <thead>
                     <tr>
-                      <th>岗位关键词</th>
-                      <th>抓到</th>
-                      <th>精选</th>
-                      <th>过滤</th>
-                      <th>留存率</th>
-                      <th style="width:68px;text-align:right;">操作</th>
+                      <th data-i18n="funnel.table.kw">岗位关键词</th>
+                      <th data-i18n="funnel.table.scraped">抓到</th>
+                      <th data-i18n="funnel.table.kept">精选</th>
+                      <th data-i18n="funnel.table.filtered">过滤</th>
+                      <th data-i18n="funnel.table.retention">留存率</th>
+                      <th style="width:68px;text-align:right;" data-i18n="funnel.table.actions">操作</th>
                     </tr>
                   </thead>
                   <tbody></tbody>
@@ -470,14 +470,14 @@
         <!-- TAB 2: Cross-Platform Funnel & Recent Delivery Logs -->
         <section id="funnel-panel-platforms" class="surface-box" role="tabpanel" hidden>
           <div class="funnel-section-head">
-            <h3>各平台投递与回复转化</h3>
+            <h3 data-i18n="funnel.platforms.head">各平台投递与回复转化</h3>
             <div id="funnel-cards" class="funnel-inline-summary"></div>
           </div>
           <div id="platform-funnel-strip" class="platform-funnel-row"></div>
           <hr class="hairline">
-          <h3 style="margin-bottom:10px;">近期打招呼与同步流水（自动防重复沟通）</h3>
+          <h3 style="margin-bottom:10px;" data-i18n="funnel.platforms.logsHead">近期打招呼与同步流水（自动防重复沟通）</h3>
           <div class="logs-list logs-list-tall" id="delivery-logs-list">
-            <p class="muted">暂无打招呼记录。</p>
+            <p class="muted" data-i18n="logs.empty">暂无打招呼记录。</p>
           </div>
         </section>
 
@@ -485,17 +485,17 @@
         <section id="funnel-panel-blacklist" class="surface-box" role="tabpanel" hidden>
           <div class="blacklist-split">
             <div>
-              <h3>添加避坑黑名单公司</h3>
-              <p class="muted" style="margin-bottom:10px;">拉黑后自动匹配集团/子公司名称，在岗位列表与批量投递中直接拦截。</p>
+              <h3 data-i18n="funnel.blacklist.addTitle">添加避坑黑名单公司</h3>
+              <p class="muted" style="margin-bottom:10px;" data-i18n="funnel.blacklist.addDesc">拉黑后自动匹配集团/子公司名称，在岗位列表与批量投递中直接拦截。</p>
               <form id="blacklist-form" class="stack-sm">
-                <textarea id="blacklist-input" rows="4" placeholder="输入要屏蔽的公司名称，每行一家或逗号分隔"></textarea>
+                <textarea id="blacklist-input" rows="4" placeholder="输入要屏蔽的公司名称，每行一家或逗号分隔" data-i18n-placeholder="funnel.blacklist.inputPlaceholder"></textarea>
                 <div class="right-row">
-                  <button type="submit" class="btn btn-primary btn-sm">加入黑名单</button>
+                  <button type="submit" class="btn btn-primary btn-sm" data-i18n="funnel.blacklist.addBtn">加入黑名单</button>
                 </div>
               </form>
             </div>
             <div>
-              <h3>已屏蔽公司清单</h3>
+              <h3 data-i18n="funnel.blacklist.listTitle">已屏蔽公司清单</h3>
               <div id="blacklist-items" class="blacklist-pills" style="margin-top:10px;"></div>
             </div>
           </div>
@@ -506,15 +506,30 @@
       <section id="view-settings" class="view-pane scroll-pane" hidden>
         <div class="view-header">
           <div>
-            <h2>巡检与账号设置</h2>
-            <p class="muted">绑定 Boss 主力账号、每日打招呼上限（最高 180）、通勤起点与薪资范围；AI 模型、通勤方式与定时同步在下方分区配置。</p>
+            <h2 data-i18n="settings.header">巡检与账号设置</h2>
+            <p class="muted" data-i18n="settings.headerDesc">绑定 Boss 主力账号、每日打招呼上限（最高 180）、通勤起点与薪资范围；AI 模型、通勤方式与定时同步在下方分区配置。</p>
           </div>
         </div>
         <div class="settings-stack">
+          <section class="surface-box" id="ui-locale-card">
+            <div class="settings-card-head">
+              <h3 data-i18n="settings.langTitle">界面语言</h3>
+              <p class="muted" data-i18n="settings.langDesc">跟随系统（中文系统默认简体中文，其他语言自动英文）；也可手动固定界面语言。</p>
+            </div>
+            <label class="field" style="max-width:320px;">
+              <span data-i18n="settings.langLabel">UI language</span>
+              <select id="ui-locale-select" aria-label="界面语言" data-i18n-aria="settings.langAria">
+                <option value="auto" data-i18n="settings.lang.auto">跟随系统</option>
+                <option value="zh-CN" data-i18n="settings.lang.zh">简体中文</option>
+                <option value="en" data-i18n="settings.lang.en">English</option>
+              </select>
+            </label>
+          </section>
+
           <section class="surface-box">
             <div class="settings-card-head">
-              <h3>1. Boss 账号绑定与额度</h3>
-              <p class="muted">单号稳定巡检并自动去重；每日打招呼上限最高 180，遇安全验证自动保护暂停。</p>
+              <h3 data-i18n="settings.card1.title">1. Boss 账号绑定与额度</h3>
+              <p class="muted" data-i18n="settings.card1.desc">单号稳定巡检并自动去重；每日打招呼上限最高 180，遇安全验证自动保护暂停。</p>
             </div>
             <div id="tracks-config-list" class="stack-sm"></div>
           </section>
@@ -522,95 +537,95 @@
           <form id="settings-form" class="settings-stack">
             <section class="surface-box">
               <div class="settings-card-head">
-                <h3>2. 巡检目标、筛选与通勤偏好</h3>
-                <p class="muted">清晰的 2 列分组排版；居住地址留空将彻底隐藏界面所有通勤选项。</p>
+                <h3 data-i18n="settings.card2.title">2. 巡检目标、筛选与通勤偏好</h3>
+                <p class="muted" data-i18n="settings.card2.desc">清晰的 2 列分组排版；居住地址留空将彻底隐藏界面所有通勤选项。</p>
               </div>
               <div class="form-grid settings-form-grid">
                 <label class="field">
-                  <span>职业赛道预设</span>
+                  <span data-i18n="settings.label.preset">职业赛道预设</span>
                   <select name="job_profile_preset" id="settings-profile-preset"></select>
                 </label>
                 <label class="field">
-                  <span>企业背调偏好</span>
+                  <span data-i18n="settings.label.riskMode">企业背调偏好</span>
                   <select name="company_risk_mode" id="settings-risk-mode"></select>
                 </label>
                 <label class="field field-full">
-                  <span>每日巡检目标岗位词（顿号、逗号或换行分隔）</span>
-                  <textarea name="watchlist_text" rows="2" placeholder="输入想搜索的岗位词，如：前端开发、React、全栈工程师"></textarea>
+                  <span data-i18n="settings.label.watchlist">每日巡检目标岗位词（顿号、逗号或换行分隔）</span>
+                  <textarea name="watchlist_text" rows="2" placeholder="输入想搜索的岗位词，如：前端开发、React、全栈工程师" data-i18n-placeholder="settings.watchlistPlaceholder"></textarea>
                 </label>
                 <label class="field">
-                  <span>期望城市白名单（逗号分隔，留空不限）</span>
-                  <input type="text" name="expected_cities_text" placeholder="如：广州、深圳（留空不限城市）">
+                  <span data-i18n="settings.label.cities">期望城市白名单（逗号分隔，留空不限）</span>
+                  <input type="text" name="expected_cities_text" placeholder="如：广州、深圳（留空不限城市）" data-i18n-placeholder="settings.citiesPlaceholder">
                 </label>
                 <label class="field">
-                  <span>最低起薪门槛 (K，0 表示不限)</span>
+                  <span data-i18n="settings.label.minSalary">最低起薪门槛 (K，0 表示不限)</span>
                   <input type="number" name="filter_min_salary_k" min="0" max="100" step="1" value="0">
                 </label>
                 <label class="field">
-                  <span>理想薪资高亮区间 (K，填 0 关闭)</span>
+                  <span data-i18n="settings.label.idealSalary">理想薪资高亮区间 (K，填 0 关闭)</span>
                   <div class="range-inline">
-                    <input type="number" name="target_salary_min_k" min="0" max="150" value="0" aria-label="理想薪资下限">
+                    <input type="number" name="target_salary_min_k" min="0" max="150" value="0" aria-label="理想薪资下限" data-i18n-aria="settings.aria.salaryMin">
                     <span class="muted">~</span>
-                    <input type="number" name="target_salary_max_k" min="0" max="200" value="0" aria-label="理想薪资上限">
+                    <input type="number" name="target_salary_max_k" min="0" max="200" value="0" aria-label="理想薪资上限" data-i18n-aria="settings.aria.salaryMax">
                   </div>
                 </label>
                 <label class="field">
-                  <span>通勤出行方式</span>
+                  <span data-i18n="settings.label.commuteMode">通勤出行方式</span>
                   <select name="commute_mode">
-                    <option value="transit">公交地铁</option>
-                    <option value="bike">骑行</option>
-                    <option value="drive">驾车</option>
+                    <option value="transit" data-i18n="settings.commuteMode.transit">公交地铁</option>
+                    <option value="bike" data-i18n="settings.commuteMode.bike">骑行</option>
+                    <option value="drive" data-i18n="settings.commuteMode.drive">驾车</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>所在城市（用于通勤定位）</span>
-                  <input type="text" name="home_city" placeholder="选填，如：广州">
+                  <span data-i18n="settings.label.homeCity">所在城市（用于通勤定位）</span>
+                  <input type="text" name="home_city" placeholder="选填，如：广州" data-i18n-placeholder="settings.homeCityPlaceholder">
                 </label>
                 <label class="field">
-                  <span>我的居住地址（留空隐藏通勤功能）</span>
-                  <input type="text" name="home_address" placeholder="选填；留空将彻底隐藏界面所有通勤选项">
+                  <span data-i18n="settings.label.homeAddress">我的居住地址（留空隐藏通勤功能）</span>
+                  <input type="text" name="home_address" placeholder="选填；留空将彻底隐藏界面所有通勤选项" data-i18n-placeholder="settings.homeAddressPlaceholder">
                 </label>
                 <label class="field">
-                  <span>高德地图 Web 服务 Key（免费 5000 次/天 · 0.3 秒精准算通勤）</span>
-                  <input type="password" name="amap_api_key" placeholder="选填；留空也可在岗位页一键跳转高德/百度看路线">
-                  <span class="muted">百度地图网页端已加验证码风控；在高德开放平台创建「Web 服务」Key 即可免浏览器精准算公交/骑行/驾车耗时 <a href="https://lbs.amap.com/api/webservice/create-project-and-key" data-open-https="https://lbs.amap.com/api/webservice/create-project-and-key" target="_blank" rel="noopener noreferrer">申请指引 ↗</a></span>
+                  <span data-i18n="settings.label.amapKey">高德地图 Web 服务 Key（免费 5000 次/天 · 0.3 秒精准算通勤）</span>
+                  <input type="password" name="amap_api_key" placeholder="选填；留空也可在岗位页一键跳转高德/百度看路线" data-i18n-placeholder="settings.amapKeyPlaceholder">
+                  <span class="muted" data-i18n="settings.amapHint">百度地图网页端已加验证码风控；在高德开放平台创建「Web 服务」Key 即可免浏览器精准算公交/骑行/驾车耗时 <a href="https://lbs.amap.com/api/webservice/create-project-and-key" data-open-https="https://lbs.amap.com/api/webservice/create-project-and-key" target="_blank" rel="noopener noreferrer" data-i18n="settings.amapGuide">申请指引 ↗</a></span>
                 </label>
                 <label class="field">
-                  <span>点击「一键打招呼」默认行为</span>
+                  <span data-i18n="settings.label.deliverAutoSend">点击「一键打招呼」默认行为</span>
                   <select name="deliver_auto_send">
-                    <option value="true">全自动发出招呼语 + 图片简历</option>
-                    <option value="false">半自动（填好内容停在聊天页由我点发送）</option>
+                    <option value="true" data-i18n="settings.deliverAutoSend.true">全自动发出招呼语 + 图片简历</option>
+                    <option value="false" data-i18n="settings.deliverAutoSend.false">半自动（填好内容停在聊天页由我点发送）</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>默认顺带发送图片简历</span>
+                  <span data-i18n="settings.label.sendImage">默认顺带发送图片简历</span>
                   <select name="deliver_send_image">
-                    <option value="true">开启（自动附高清图片简历）</option>
-                    <option value="false">关闭（仅发文字招呼语）</option>
+                    <option value="true" data-i18n="settings.sendImage.true">开启（自动附高清图片简历）</option>
+                    <option value="false" data-i18n="settings.sendImage.false">关闭（仅发文字招呼语）</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>每日定时自动巡检</span>
+                  <span data-i18n="settings.label.dailyCheck">每日定时自动巡检</span>
                   <select name="daily_check_enabled">
-                    <option value="true">开启</option>
-                    <option value="false">关闭（仅手动巡检）</option>
+                    <option value="true" data-i18n="settings.dailyCheck.true">开启</option>
+                    <option value="false" data-i18n="settings.dailyCheck.false">关闭（仅手动巡检）</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>每日自动巡检时间</span>
+                  <span data-i18n="settings.label.dailyCheckTime">每日自动巡检时间</span>
                   <input type="time" name="daily_check_time" value="09:30">
                 </label>
                 <label class="field">
-                  <span>自定义加分核心词（逗号分隔）</span>
-                  <input type="text" name="custom_include_keywords" placeholder="如：LangGraph, K8s, B端SaaS">
+                  <span data-i18n="settings.label.includeKeywords">自定义加分核心词（逗号分隔）</span>
+                  <input type="text" name="custom_include_keywords" placeholder="如：LangGraph, K8s, B端SaaS" data-i18n-placeholder="settings.includeKeywordsPlaceholder">
                 </label>
                 <label class="field">
-                  <span>自定义排除词（命中即过滤）</span>
-                  <input type="text" name="custom_exclude_keywords" placeholder="如：外派, 电销, 驻场">
+                  <span data-i18n="settings.label.excludeKeywords">自定义排除词（命中即过滤）</span>
+                  <input type="text" name="custom_exclude_keywords" placeholder="如：外派, 电销, 驻场" data-i18n-placeholder="settings.excludeKeywordsPlaceholder">
                 </label>
                 <label class="field field-full">
-                  <span>自定义专题筛选标签（每行一条：`标签名: 关键词1, 关键词2`；留空则不显示）</span>
-                  <textarea name="custom_smart_tags_text" rows="2" placeholder="示例：&#10;远程/居家: 远程, remote, 居家办公"></textarea>
+                  <span data-i18n="settings.label.smartTags">自定义专题筛选标签（每行一条：`标签名: 关键词1, 关键词2`；留空则不显示）</span>
+                  <textarea name="custom_smart_tags_text" rows="2" placeholder="示例：&#10;远程/居家: 远程, remote, 居家办公" data-i18n-placeholder="settings.smartTagsPlaceholder"></textarea>
                 </label>
               </div>
             </section>
@@ -618,53 +633,53 @@
             <section class="surface-box">
               <div class="settings-box-head">
                 <div class="settings-box-title">
-                  <h3>3. AI 模型配置与个人常用语</h3>
-                  <span id="llm-config-badge" class="zone-tag zone-RED">未保存 Key</span>
+                  <h3 data-i18n="settings.card3.title">3. AI 模型配置与个人常用语</h3>
+                  <span id="llm-config-badge" class="zone-tag zone-RED" data-i18n="settings.badge.noKey">未保存 Key</span>
                 </div>
                 <div class="settings-box-actions">
-                  <select id="llm-provider-preset" class="input-compact" aria-label="选择模型服务商预设"></select>
-                  <button type="button" id="btn-test-llm" class="btn btn-primary btn-xs">测试并保存启用</button>
-                  <button type="button" id="btn-save-ai" class="btn btn-secondary btn-xs">保存 AI 配置</button>
-                  <button type="button" id="btn-reset-prompt" class="btn btn-ghost btn-xs">恢复默认提示词</button>
+                  <select id="llm-provider-preset" class="input-compact" aria-label="选择模型服务商预设" data-i18n-aria="settings.llmPresetAria"></select>
+                  <button type="button" id="btn-test-llm" class="btn btn-primary btn-xs" data-i18n="settings.testLlmBtn">测试并保存启用</button>
+                  <button type="button" id="btn-save-ai" class="btn btn-secondary btn-xs" data-i18n="settings.saveAiBtn">保存 AI 配置</button>
+                  <button type="button" id="btn-reset-prompt" class="btn btn-ghost btn-xs" data-i18n="settings.resetPromptBtn">恢复默认提示词</button>
                 </div>
               </div>
               <div class="form-grid settings-form-grid">
                 <label class="field">
-                  <span>AI Base URL</span>
+                  <span data-i18n="settings.label.baseUrl">AI Base URL</span>
                   <input type="url" name="llm_base_url" placeholder="https://api.deepseek.com/v1">
                 </label>
                 <label class="field">
-                  <span>AI 模型名称</span>
+                  <span data-i18n="settings.label.model">AI 模型名称</span>
                   <div class="range-inline">
                     <input type="text" name="llm_model" list="llm-models-datalist" placeholder="deepseek-chat" style="flex:1;min-width:0;">
-                    <button type="button" id="btn-fetch-models" class="btn btn-secondary btn-xs" style="flex:none;">拉取模型</button>
+                    <button type="button" id="btn-fetch-models" class="btn btn-secondary btn-xs" style="flex:none;" data-i18n="settings.fetchModelsBtn">拉取模型</button>
                   </div>
                   <datalist id="llm-models-datalist"></datalist>
-                  <span id="llm-models-hint" class="muted">可点击拉取并下拉选择，也可自由填写</span>
+                  <span id="llm-models-hint" class="muted" data-i18n="settings.modelsHint">可点击拉取并下拉选择，也可自由填写</span>
                 </label>
                 <label class="field">
-                  <span>AI API Key（仅存本机 SQLite）</span>
-                  <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key">
+                  <span data-i18n="settings.label.apiKey">AI API Key（仅存本机 SQLite）</span>
+                  <input type="password" name="llm_api_key" placeholder="粘贴对应服务商的 API Key" data-i18n-placeholder="settings.apiKeyPlaceholder">
                 </label>
                 <label class="field">
-                  <span>抓取新岗时自动 AI 深度分析</span>
+                  <span data-i18n="settings.label.autoAi">抓取新岗时自动 AI 深度分析</span>
                   <select name="auto_ai_enrich_on_scrape">
-                    <option value="false">关闭（默认 · 仅手动点击「AI 深度分析」时调用）</option>
-                    <option value="selective">精选自动（仅对初筛 ≥80 分且非外包/非红区新岗自动分析）</option>
-                    <option value="true">全量自动（全部通过初筛的新岗自动打分、写招呼语与追问）</option>
+                    <option value="false" data-i18n="settings.autoAi.false">关闭（默认 · 仅手动点击「AI 深度分析」时调用）</option>
+                    <option value="selective" data-i18n="settings.autoAi.selective">精选自动（仅对初筛 ≥80 分且非外包/非红区新岗自动分析）</option>
+                    <option value="true" data-i18n="settings.autoAi.true">全量自动（全部通过初筛的新岗自动打分、写招呼语与追问）</option>
                   </select>
                 </label>
                 <label class="field field-full">
-                  <span>连续沟通回复提示词（指导 AI 说人话、严禁虚构经历）</span>
+                  <span data-i18n="settings.label.replyPrompt">连续沟通回复提示词（指导 AI 说人话、严禁虚构经历）</span>
                   <textarea name="followup_reply_prompt" rows="5" style="font-size:12.5px;line-height:1.55;"></textarea>
                 </label>
               </div>
               <div class="quick-greetings-box">
-                <span class="field-label">个人常用语（未配置 AI 模型时显示，最多 3 条，默认全空无套话）</span>
+                <span class="field-label" data-i18n="settings.quickGreetingsLabel">个人常用语（未配置 AI 模型时显示，最多 3 条，默认全空无套话）</span>
                 <div class="stack-sm">
-                  <input type="text" name="user_quick_greeting_1" maxlength="110" placeholder="个人常用语 1（选填，例如：您好，看到贵司在招…）">
-                  <input type="text" name="user_quick_greeting_2" maxlength="110" placeholder="个人常用语 2（选填）">
-                  <input type="text" name="user_quick_greeting_3" maxlength="110" placeholder="个人常用语 3（选填）">
+                  <input type="text" name="user_quick_greeting_1" maxlength="110" placeholder="个人常用语 1（选填，例如：您好，看到贵司在招…）" data-i18n-placeholder="settings.quickGreetingPlaceholder1">
+                  <input type="text" name="user_quick_greeting_2" maxlength="110" placeholder="个人常用语 2（选填）" data-i18n-placeholder="settings.quickGreetingPlaceholder2">
+                  <input type="text" name="user_quick_greeting_3" maxlength="110" placeholder="个人常用语 3（选填）" data-i18n-placeholder="settings.quickGreetingPlaceholder3">
                 </div>
               </div>
             </section>
@@ -672,122 +687,122 @@
             <section class="surface-box">
               <div class="settings-box-head">
                 <div class="settings-box-title">
-                  <h3>4. 定时同步岗位回复 & 高级设置</h3>
-                  <span id="reply-sync-badge" class="zone-tag zone-SKIP">已关闭</span>
+                  <h3 data-i18n="settings.card4.title">4. 定时同步岗位回复 & 高级设置</h3>
+                  <span id="reply-sync-badge" class="zone-tag zone-SKIP" data-i18n="settings.badge.replyOff">已关闭</span>
                 </div>
-                <span id="reply-sync-status" class="muted">上次自动同步：暂无</span>
+                <span id="reply-sync-status" class="muted" data-i18n="settings.lastSync">上次自动同步：暂无</span>
               </div>
               <div class="form-grid settings-form-grid">
                 <label class="field">
-                  <span>定时自动同步回复</span>
+                  <span data-i18n="settings.label.replySync">定时自动同步回复</span>
                   <select name="reply_sync_enabled">
-                    <option value="true">开启</option>
-                    <option value="false">关闭</option>
+                    <option value="true" data-i18n="settings.replySync.true">开启</option>
+                    <option value="false" data-i18n="settings.replySync.false">关闭</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>同步间隔（叠加 ±15% 拟人抖动）</span>
+                  <span data-i18n="settings.label.syncInterval">同步间隔（叠加 ±15% 拟人抖动）</span>
                   <select name="reply_sync_interval_min">
-                    <option value="10">10 分钟</option>
-                    <option value="15">15 分钟（推荐）</option>
-                    <option value="30">30 分钟</option>
-                    <option value="60">60 分钟</option>
+                    <option value="10" data-i18n="settings.syncInterval10">10 分钟</option>
+                    <option value="15" data-i18n="settings.syncInterval15">15 分钟（推荐）</option>
+                    <option value="30" data-i18n="settings.syncInterval30">30 分钟</option>
+                    <option value="60" data-i18n="settings.syncInterval60">60 分钟</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>同步范围</span>
+                  <span data-i18n="settings.label.syncScope">同步范围</span>
                   <select name="reply_sync_mode">
-                    <option value="incremental">仅增量扫活跃与未读（推荐防风控）</option>
-                    <option value="full">全量同步全部沟通岗位</option>
+                    <option value="incremental" data-i18n="settings.syncScope.incremental">仅增量扫活跃与未读（推荐防风控）</option>
+                    <option value="full" data-i18n="settings.syncScope.full">全量同步全部沟通岗位</option>
                   </select>
                 </label>
                 <label class="field">
-                  <span>活跃时段（夜间静默防异常）</span>
+                  <span data-i18n="settings.label.activeHours">活跃时段（夜间静默防异常）</span>
                   <input type="text" name="reply_sync_active_hours" placeholder="09:00-21:30">
                 </label>
               </div>
 
               <details class="advanced-settings">
-                <summary>展开高级筛选规则、Ego 路径与防封间隔参数</summary>
+                <summary data-i18n="settings.advancedSummary">展开高级筛选规则、Ego 路径与防封间隔参数</summary>
                 <div class="form-grid settings-form-grid" style="margin-top:12px;">
                   <label class="field">
-                    <span>每词单次目标新增条数 (1-25)</span>
+                    <span data-i18n="settings.label.scrapeMaxJobs">每词单次目标新增条数 (1-25)</span>
                     <input type="number" name="scrape_max_jobs" min="1" max="25" value="10">
                   </label>
                   <label class="field">
-                    <span>默认刷岗模式</span>
+                    <span data-i18n="settings.label.scanMode">默认刷岗模式</span>
                     <select name="scan_mode">
-                      <option value="single">单号精刷（自动去重）</option>
+                      <option value="single" data-i18n="settings.scanMode.single">单号精刷（自动去重）</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>经验年限要求过滤</span>
+                    <span data-i18n="settings.label.expMode">经验年限要求过滤</span>
                     <select name="filter_exp_mode" id="settings-exp-mode"></select>
                   </label>
                   <label class="field">
-                    <span>过滤实习 / 兼职</span>
+                    <span data-i18n="settings.label.excludeIntern">过滤实习 / 兼职</span>
                     <select name="filter_exclude_intern">
-                      <option value="true">开启</option>
-                      <option value="false">关闭</option>
+                      <option value="true" data-i18n="settings.excludeIntern.true">开启</option>
+                      <option value="false" data-i18n="settings.excludeIntern.false">关闭</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>过滤偏离目标赛道岗位</span>
+                    <span data-i18n="settings.label.excludeOffDomain">过滤偏离目标赛道岗位</span>
                     <select name="filter_exclude_off_domain">
-                      <option value="true">开启（按当前职业赛道过滤杂岗）</option>
-                      <option value="false">关闭（全量保留搜索结果）</option>
+                      <option value="true" data-i18n="settings.excludeOffDomain.true">开启（按当前职业赛道过滤杂岗）</option>
+                      <option value="false" data-i18n="settings.excludeOffDomain.false">关闭（全量保留搜索结果）</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>过滤跨城 / 异地岗位</span>
+                    <span data-i18n="settings.label.excludeRemote">过滤跨城 / 异地岗位</span>
                     <select name="filter_exclude_remote">
-                      <option value="true">开启（按期望城市白名单过滤）</option>
-                      <option value="false">关闭</option>
+                      <option value="true" data-i18n="settings.excludeRemote.true">开启（按期望城市白名单过滤）</option>
+                      <option value="false" data-i18n="settings.excludeRemote.false">关闭</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>Boss 搜索页原生筛选前置</span>
+                    <span data-i18n="settings.label.bossNativeFilter">Boss 搜索页原生筛选前置</span>
                     <select name="boss_native_filter">
-                      <option value="true">开启（全职 + 经验前置）</option>
-                      <option value="false">关闭</option>
+                      <option value="true" data-i18n="settings.bossNativeFilter.true">开启（全职 + 经验前置）</option>
+                      <option value="false" data-i18n="settings.bossNativeFilter.false">关闭</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>Boss 原生薪资档位限定</span>
+                    <span data-i18n="settings.label.bossSalary">Boss 原生薪资档位限定</span>
                     <select name="boss_salary_filter">
-                      <option value="">不限（本地按门槛精筛）</option>
-                      <option value="405">仅扫 10-20K</option>
-                      <option value="404">仅扫 5-10K</option>
+                      <option value="" data-i18n="settings.bossSalary.none">不限（本地按门槛精筛）</option>
+                      <option value="405" data-i18n="settings.bossSalary.405">仅扫 10-20K</option>
+                      <option value="404" data-i18n="settings.bossSalary.404">仅扫 5-10K</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>大公司自动联网查口碑与企业背调</span>
+                    <span data-i18n="settings.label.webSearch">大公司自动联网查口碑与企业背调</span>
                     <select name="auto_web_search">
-                      <option value="true">开启</option>
-                      <option value="false">关闭（仅手动点背调）</option>
+                      <option value="true" data-i18n="settings.webSearch.true">开启</option>
+                      <option value="false" data-i18n="settings.webSearch.false">关闭（仅手动点背调）</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>启动时自动检查新版本</span>
+                    <span data-i18n="settings.label.autoUpdate">启动时自动检查新版本</span>
                     <select name="auto_check_update">
-                      <option value="true">开启</option>
-                      <option value="false">关闭</option>
+                      <option value="true" data-i18n="settings.autoUpdate.true">开启</option>
+                      <option value="false" data-i18n="settings.autoUpdate.false">关闭</option>
                     </select>
                   </label>
                   <label class="field">
-                    <span>最小拟人间隔 (ms, ≥3000)</span>
+                    <span data-i18n="settings.label.delayMin">最小拟人间隔 (ms, ≥3000)</span>
                     <input type="number" name="delay_min_ms" min="3000" max="20000" value="4500">
                   </label>
                   <label class="field">
-                    <span>最大拟人间隔 (ms)</span>
+                    <span data-i18n="settings.label.delayMax">最大拟人间隔 (ms)</span>
                     <input type="number" name="delay_max_ms" min="4000" max="30000" value="8500">
                   </label>
                   <label class="field">
-                    <span>自定义 Ego 可执行文件路径（留空自动探测）</span>
-                    <input type="text" name="ego_browser_path" placeholder="如：/opt/homebrew/bin/ego-browser 或 C:\...\ego-browser.exe">
+                    <span data-i18n="settings.label.egoPath">自定义 Ego 可执行文件路径（留空自动探测）</span>
+                    <input type="text" name="ego_browser_path" placeholder="如：/opt/homebrew/bin/ego-browser 或 C:\...\ego-browser.exe" data-i18n-placeholder="settings.egoPathPlaceholder">
                   </label>
                   <label class="field">
-                    <span>GitHub 更新仓库</span>
+                    <span data-i18n="settings.label.githubRepo">GitHub 更新仓库</span>
                     <input type="text" name="github_repo" placeholder="ShawnLi-code/OfferRouter">
                   </label>
                 </div>
@@ -795,8 +810,8 @@
             </section>
 
             <div class="form-actions settings-save-bar">
-              <span class="settings-save-hint">配置实时保存在本机 SQLite，API Key 仅本地脱敏存储</span>
-              <button type="submit" class="btn btn-primary btn-sm">保存全部设置</button>
+              <span class="settings-save-hint" data-i18n="settings.saveHint">配置实时保存在本机 SQLite，API Key 仅本地脱敏存储</span>
+              <button type="submit" class="btn btn-primary btn-sm" data-i18n="settings.saveAll">保存全部设置</button>
             </div>
           </form>
         </div>
@@ -808,16 +823,16 @@
   <dialog id="resume-edit-modal" closedby="any" aria-labelledby="resume-edit-modal-title">
     <div class="modal-shell">
       <header class="modal-head">
-        <h1 id="resume-edit-modal-title" class="modal-title-h1">编辑简历模块</h1>
+        <h1 id="resume-edit-modal-title" class="modal-title-h1" data-i18n="resumeModal.editTitle">编辑简历模块</h1>
         <form method="dialog">
-          <button type="submit" class="btn btn-ghost btn-xs" value="cancel">关闭</button>
+          <button type="submit" class="btn btn-ghost btn-xs" value="cancel" data-i18n="common.close">关闭</button>
         </form>
       </header>
       <form id="resume-edit-form" class="stack-sm modal-pad">
         <div id="resume-edit-fields" class="stack-sm"></div>
         <div class="right-row">
-          <button type="button" id="resume-edit-cancel" class="btn btn-ghost btn-sm">取消</button>
-          <button type="submit" class="btn btn-boss btn-sm">保存修改</button>
+          <button type="button" id="resume-edit-cancel" class="btn btn-ghost btn-sm" data-i18n="common.cancel">取消</button>
+          <button type="submit" class="btn btn-boss btn-sm" data-i18n="resumeModal.save">保存修改</button>
         </div>
       </form>
     </div>
@@ -827,9 +842,9 @@
   <dialog id="image-preview-modal" closedby="any" aria-labelledby="image-preview-title">
     <div class="modal-shell modal-shell-lg">
       <header class="modal-head">
-        <h1 id="image-preview-title" class="modal-title-h1">高清图片简历预览（打招呼自动发送此图）</h1>
+        <h1 id="image-preview-title" class="modal-title-h1" data-i18n="resumeModal.imgPreviewTitle">高清图片简历预览（打招呼自动发送此图）</h1>
         <form method="dialog">
-          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus>关闭</button>
+          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus data-i18n="common.close">关闭</button>
         </form>
       </header>
       <div class="modal-pad image-lightbox-body">
@@ -843,14 +858,14 @@
     <div class="modal-shell modal-shell-lg followup-modal-shell">
       <header class="modal-head">
         <div class="followup-head-info">
-          <h1 id="followup-modal-title" class="modal-title-h1">连续沟通与智能回复</h1>
+          <h1 id="followup-modal-title" class="modal-title-h1" data-i18n="followup.title">连续沟通与智能回复</h1>
           <div id="followup-modal-sub" class="dialog-sub"></div>
         </div>
         <div class="followup-head-actions">
-          <a id="followup-open-ext-link" class="btn btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>原平台查看 ↗</a>
-          <button type="button" id="followup-sync-btn" class="btn btn-primary btn-xs">拉取最新 Boss 对话</button>
+          <a id="followup-open-ext-link" class="btn btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden data-i18n="followup.extLink">原平台查看 ↗</a>
+          <button type="button" id="followup-sync-btn" class="btn btn-primary btn-xs" data-i18n="followup.pullBtn">拉取最新 Boss 对话</button>
           <form method="dialog">
-            <button type="submit" class="btn btn-ghost btn-xs" value="close">关闭</button>
+            <button type="submit" class="btn btn-ghost btn-xs" value="close" data-i18n="common.close">关闭</button>
           </form>
         </div>
       </header>
@@ -858,13 +873,13 @@
         <div class="followup-grid">
           <div class="followup-chat-col">
             <div class="followup-col-head">
-              <strong class="followup-section-label">双方历史对话</strong>
-              <span id="followup-img-unlock-pill" class="meta-pill">待拉取实时状态</span>
+              <strong class="followup-section-label" data-i18n="followup.threadLabel">双方历史对话</strong>
+              <span id="followup-img-unlock-pill" class="meta-pill" data-i18n="followup.unlockPending">待拉取实时状态</span>
             </div>
             <div id="followup-chat-thread" class="chat-thread-box"></div>
             <div class="followup-manual-bar">
-              <input type="text" id="followup-manual-hr-input" class="input-compact" placeholder="或手动粘贴 HR 最新一句话...">
-              <button type="button" id="followup-recalc-btn" class="btn btn-secondary btn-xs followup-recalc-btn">重新生成</button>
+              <input type="text" id="followup-manual-hr-input" class="input-compact" placeholder="或手动粘贴 HR 最新一句话..." data-i18n-placeholder="followup.manualPlaceholder">
+              <button type="button" id="followup-recalc-btn" class="btn btn-secondary btn-xs followup-recalc-btn" data-i18n="followup.recalc">重新生成</button>
             </div>
           </div>
 
@@ -872,8 +887,8 @@
             <div id="followup-ai-progress" class="ai-run-banner ai-run-banner-compact" hidden role="status" aria-live="polite"></div>
             <div id="followup-strategy-box" class="followup-intent-bar">
               <div class="followup-intent-head">
-                <strong id="followup-intent-title">识别对方意图：待分析</strong>
-                <span id="followup-model-badge" class="followup-model-badge" hidden>AI 定制</span>
+                <strong id="followup-intent-title" data-i18n="followup.intentPending">识别对方意图：待分析</strong>
+                <span id="followup-model-badge" class="followup-model-badge" hidden data-i18n="followup.aiBadge">AI 定制</span>
               </div>
               <div id="followup-strategy-tip" class="followup-strategy-tip"></div>
               <div id="followup-trace-meta" class="followup-trace-meta" hidden></div>
@@ -881,29 +896,29 @@
 
             <div class="followup-tpl-section">
               <div class="followup-col-head">
-                <strong class="followup-section-label">参考回复</strong>
-                <span class="muted" style="font-size:11.5px;">点选即填入下方编辑</span>
+                <strong class="followup-section-label" data-i18n="followup.tplLabel">参考回复</strong>
+                <span class="muted" style="font-size:11.5px;" data-i18n="followup.tplHint">点选即填入下方编辑</span>
               </div>
               <div id="followup-templates-list" class="followup-tpl-list"></div>
             </div>
 
             <div class="followup-composer">
               <div class="followup-col-head">
-                <label for="followup-reply-textarea" class="followup-section-label">拟发送内容</label>
-                <span class="muted" style="font-size:11.5px;font-variant-numeric:tabular-nums;"><span id="followup-reply-len">0</span> 字</span>
+                <label for="followup-reply-textarea" class="followup-section-label" data-i18n="followup.composerLabel">拟发送内容</label>
+                <span class="muted" style="font-size:11.5px;font-variant-numeric:tabular-nums;"><span id="followup-reply-len">0</span> <span data-i18n="followup.charSuffix">字</span></span>
               </div>
-              <textarea id="followup-reply-textarea" class="greet-textarea followup-textarea" rows="3" placeholder="直接手写回复，或点选上方参考回复..."></textarea>
+              <textarea id="followup-reply-textarea" class="greet-textarea followup-textarea" rows="3" placeholder="直接手写回复，或点选上方参考回复..." data-i18n-placeholder="followup.composerPlaceholder"></textarea>
               <div class="followup-composer-foot">
                 <div id="followup-send-img-wrap" class="followup-img-opts">
                   <label class="check-label" for="followup-send-img-chk">
                     <input type="checkbox" id="followup-send-img-chk">
-                    <span>附图片简历</span>
+                    <span data-i18n="followup.img.chk">附图片简历</span>
                   </label>
-                  <button type="button" id="followup-preview-img-btn" class="btn btn-ghost btn-xs">预览</button>
+                  <button type="button" id="followup-preview-img-btn" class="btn btn-ghost btn-xs" data-i18n="followup.img.preview">预览</button>
                 </div>
                 <div class="followup-send-actions">
-                  <button type="button" id="followup-copy-btn" class="btn btn-secondary btn-sm">复制</button>
-                  <button type="button" id="followup-send-btn" class="btn btn-boss btn-sm">发送到 Boss</button>
+                  <button type="button" id="followup-copy-btn" class="btn btn-secondary btn-sm" data-i18n="followup.copyBtn">复制</button>
+                  <button type="button" id="followup-send-btn" class="btn btn-boss btn-sm" data-i18n="followup.sendBtn">发送到 Boss</button>
                 </div>
               </div>
             </div>
@@ -917,9 +932,9 @@
   <dialog id="update-modal" closedby="any" aria-labelledby="update-modal-title">
     <div class="modal-shell update-modal-shell">
       <header class="modal-head">
-        <h1 id="update-modal-title" class="modal-title-h1">软件版本更新</h1>
+        <h1 id="update-modal-title" class="modal-title-h1" data-i18n="update.title">软件版本更新</h1>
         <form method="dialog">
-          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus>关闭</button>
+          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus data-i18n="common.close">关闭</button>
         </form>
       </header>
       <div class="modal-pad update-modal-body">
@@ -927,17 +942,17 @@
           <img src="/logo.png" alt="OfferRouter" width="38" height="38" class="update-hero-logo">
           <div class="update-hero-copy">
             <div class="update-hero-title-row">
-              <strong id="update-status-text" role="status" aria-live="polite">正在检查更新...</strong>
-              <span id="update-state-badge" class="update-state-badge" hidden>已是最新</span>
+              <strong id="update-status-text" role="status" aria-live="polite" data-i18n="update.checking">正在检查更新...</strong>
+              <span id="update-state-badge" class="update-state-badge" hidden data-i18n="update.badge.latest">已是最新</span>
             </div>
-            <div id="update-meta-row" class="update-meta-row">正在连接 GitHub Releases 清单...</div>
+            <div id="update-meta-row" class="update-meta-row" data-i18n="update.connecting">正在连接 GitHub Releases 清单...</div>
           </div>
-          <button type="button" id="btn-recheck-update" class="btn btn-ghost btn-xs">重新检查</button>
+          <button type="button" id="btn-recheck-update" class="btn btn-ghost btn-xs" data-i18n="update.recheck">重新检查</button>
         </div>
 
         <div id="update-notes-wrap" class="update-notes-wrap" hidden>
           <div class="update-notes-head">
-            <span class="update-notes-label">更新日志</span>
+            <span class="update-notes-label" data-i18n="update.notesLabel">更新日志</span>
             <span id="update-notes-tag" class="meta-pill"></span>
           </div>
           <div id="update-notes-box" class="update-notes-md"></div>
@@ -945,15 +960,15 @@
 
         <div id="update-progress-wrap" class="update-progress-card" hidden>
           <div class="update-progress-top">
-            <label for="update-progress" id="update-progress-label">准备下载更新包...</label>
+            <label for="update-progress" id="update-progress-label" data-i18n="update.progressLabel">准备下载更新包...</label>
           </div>
           <progress id="update-progress" max="100" value="0"></progress>
         </div>
 
         <div class="update-modal-foot">
-          <a id="update-release-link" class="btn btn-ghost btn-xs" href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noopener noreferrer">前往 GitHub Releases ↗</a>
+          <a id="update-release-link" class="btn btn-ghost btn-xs" href="https://github.com/ShawnLi-code/OfferRouter/releases" target="_blank" rel="noopener noreferrer" data-i18n="update.releasesLink">前往 GitHub Releases ↗</a>
           <div style="display:flex;gap:8px;align-items:center;">
-            <button type="button" id="btn-apply-update" class="btn btn-primary btn-sm" hidden>立即下载并重启更新</button>
+            <button type="button" id="btn-apply-update" class="btn btn-primary btn-sm" hidden data-i18n="update.applyBtn">立即下载并重启更新</button>
           </div>
         </div>
       </div>
@@ -964,18 +979,18 @@
   <dialog id="preflight-modal" closedby="any" aria-labelledby="preflight-modal-title">
     <div class="modal-shell">
       <header class="modal-head">
-        <h1 id="preflight-modal-title" class="modal-title-h1">运行环境自检（Windows / macOS / Linux）</h1>
+        <h1 id="preflight-modal-title" class="modal-title-h1" data-i18n="preflight.title">运行环境自检（Windows / macOS / Linux）</h1>
         <form method="dialog">
-          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus>关闭</button>
+          <button type="submit" class="btn btn-ghost btn-xs" value="close" autofocus data-i18n="common.close">关闭</button>
         </form>
       </header>
       <div class="modal-pad stack-sm">
         <div id="preflight-cards" class="stack-sm">
-          <p class="muted">正在检测本机环境...</p>
+          <p class="muted" data-i18n="preflight.checking">正在检测本机环境...</p>
         </div>
         <div class="right-row">
-          <button type="button" id="btn-rerun-preflight" class="btn btn-primary btn-sm">深度检测 Ego 与账号配置</button>
-          <button type="button" id="btn-preflight-to-onboarding" class="btn btn-boss btn-sm">打开新手引导向导</button>
+          <button type="button" id="btn-rerun-preflight" class="btn btn-primary btn-sm" data-i18n="preflight.deepCheck">深度检测 Ego 与账号配置</button>
+          <button type="button" id="btn-preflight-to-onboarding" class="btn btn-boss btn-sm" data-i18n="preflight.toOnboarding">打开新手引导向导</button>
         </div>
       </div>
     </div>
@@ -986,52 +1001,52 @@
     <div class="modal-shell modal-shell-lg">
       <header class="modal-head">
         <div>
-          <h1 id="onboarding-modal-title" class="modal-title-h1" tabindex="-1">欢迎使用 OfferRouter · 3 步打造你的专属求职助手</h1>
+          <h1 id="onboarding-modal-title" class="modal-title-h1" tabindex="-1" data-i18n="onboarding.title">欢迎使用 OfferRouter · 3 步打造你的专属求职助手</h1>
           <div class="ob-steps-bar" id="ob-steps-bar">
-            <span class="ob-step active" data-ob-step-ind="1">1. 环境与 Ego 浏览器</span>
-            <span class="ob-step" data-ob-step-ind="2">2. 职业赛道与筛选偏好</span>
-            <span class="ob-step" data-ob-step-ind="3">3. 账号、简历与 AI 助聊</span>
+            <span class="ob-step active" data-ob-step-ind="1" data-i18n="onboarding.step1">1. 环境与 Ego 浏览器</span>
+            <span class="ob-step" data-ob-step-ind="2" data-i18n="onboarding.step2">2. 职业赛道与筛选偏好</span>
+            <span class="ob-step" data-ob-step-ind="3" data-i18n="onboarding.step3">3. 账号、简历与 AI 助聊</span>
           </div>
         </div>
-        <button type="button" id="btn-ob-skip" class="btn btn-ghost btn-xs">跳过引导</button>
+        <button type="button" id="btn-ob-skip" class="btn btn-ghost btn-xs" data-i18n="onboarding.skip">跳过引导</button>
       </header>
       <div class="modal-pad stack-md">
         <!-- Step 1 -->
         <div id="ob-panel-1" class="ob-panel stack-sm">
-          <p class="muted"><strong>Ego Lite</strong> 用于自动化抓取多平台岗位与自动打招呼；<strong>未安装也不会阻塞使用</strong>，可直接进入下一步体验离线 JD 导入、赛道匹配、企业背调与 AI 助聊。</p>
+          <p class="muted" data-i18n-html="onboarding.p1.intro"><strong>Ego Lite</strong> 用于自动化抓取多平台岗位与自动打招呼；<strong>未安装也不会阻塞使用</strong>，可直接进入下一步体验离线 JD 导入、赛道匹配、企业背调与 AI 助聊。</p>
           <div id="ob-preflight-summary" class="stack-sm">
-            <div class="log-item">正在检测本机运行环境与 Ego 浏览器...</div>
+            <div class="log-item" data-i18n="onboarding.p1.checking">正在检测本机运行环境与 Ego 浏览器...</div>
           </div>
           <div id="ob-probe-row" class="right-row">
-            <button type="button" id="btn-ob-probe-ego" class="btn btn-secondary btn-xs">刷新 Ego 账号配置</button>
+            <button type="button" id="btn-ob-probe-ego" class="btn btn-secondary btn-xs" data-i18n="onboarding.probeBtn">刷新 Ego 账号配置</button>
           </div>
         </div>
 
         <!-- Step 2 -->
         <div id="ob-panel-2" class="ob-panel stack-sm" hidden>
           <div>
-            <strong style="font-size:13px;">选择你的目标职业赛道（点击预设即可自动填充词典与过滤策略）：</strong>
+            <strong style="font-size:13px;" data-i18n="onboarding.p2.pick">选择你的目标职业赛道（点击预设即可自动填充词典与过滤策略）：</strong>
             <div id="ob-preset-grid" class="ob-preset-grid" style="margin-top:8px;"></div>
           </div>
           <div class="form-grid">
             <label class="field" style="grid-column: 1 / -1;">
-              <span>目标搜索岗位关键词（逗号/顿号/换行分隔，可自由删改）</span>
-              <textarea id="ob-watchlist" rows="2" placeholder="如：Java开发, Go后端, 服务端架构"></textarea>
+              <span data-i18n="onboarding.p2.watchlist">目标搜索岗位关键词（逗号/顿号/换行分隔，可自由删改）</span>
+              <textarea id="ob-watchlist" rows="2" placeholder="如：Java开发, Go后端, 服务端架构" data-i18n-placeholder="onboarding.p2.watchlistPlaceholder"></textarea>
             </label>
             <label class="field">
-              <span>期望城市（逗号分隔，留空或填“全国”不限）</span>
-              <input type="text" id="ob-cities" placeholder="如：上海、杭州（留空不限）">
+              <span data-i18n="onboarding.p2.cities">期望城市（逗号分隔，留空或填“全国”不限）</span>
+              <input type="text" id="ob-cities" placeholder="如：上海、杭州（留空不限）" data-i18n-placeholder="onboarding.p2.citiesPlaceholder">
             </label>
             <label class="field">
-              <span>经验要求筛选</span>
+              <span data-i18n="onboarding.p2.expMode">经验要求筛选</span>
               <select id="ob-exp-mode"></select>
             </label>
             <label class="field">
-              <span>最低起薪门槛 (K，0 表示不限)</span>
+              <span data-i18n="onboarding.p2.minSalary">最低起薪门槛 (K，0 表示不限)</span>
               <input type="number" id="ob-min-salary" min="0" max="100" value="0">
             </label>
             <label class="field">
-              <span>重点高亮理想薪资 (K，0 关闭)</span>
+              <span data-i18n="onboarding.p2.idealSalary">重点高亮理想薪资 (K，0 关闭)</span>
               <div class="range-inline">
                 <input type="number" id="ob-target-min" min="0" max="150" value="0">
                 <span class="muted">~</span>
@@ -1039,16 +1054,16 @@
               </div>
             </label>
             <label class="field" style="grid-column: 1 / -1;">
-              <span>企业背调偏好</span>
+              <span data-i18n="onboarding.p2.riskMode">企业背调偏好</span>
               <select id="ob-risk-mode"></select>
             </label>
             <label class="field">
-              <span>常用核心技能补充（逗号分隔，选填）</span>
-              <input type="text" id="ob-skills" placeholder="如：TypeScript, React, Next.js, Node.js">
+              <span data-i18n="onboarding.p2.skills">常用核心技能补充（逗号分隔，选填）</span>
+              <input type="text" id="ob-skills" placeholder="如：TypeScript, React, Next.js, Node.js" data-i18n-placeholder="onboarding.p2.skillsPlaceholder">
             </label>
             <label class="field">
-              <span>居住地 / 通勤起点（选填）</span>
-              <input type="text" id="ob-home-addr" placeholder="选填；留空则隐藏全部通勤选项">
+              <span data-i18n="onboarding.p2.home">居住地 / 通勤起点（选填）</span>
+              <input type="text" id="ob-home-addr" placeholder="选填；留空则隐藏全部通勤选项" data-i18n-placeholder="onboarding.p2.homePlaceholder">
             </label>
           </div>
         </div>
@@ -1057,24 +1072,24 @@
         <div id="ob-panel-3" class="ob-panel stack-sm" hidden>
           <div class="form-grid">
             <label class="field">
-              <span>绑定主力 Ego 浏览器配置（Profile）</span>
+              <span data-i18n="onboarding.p3.profile">绑定主力 Ego 浏览器配置（Profile）</span>
               <select id="ob-profile-select"></select>
             </label>
             <label class="field">
-              <span>每日打招呼安全上限（最高 180）</span>
+              <span data-i18n="onboarding.p3.dailyLimit">每日打招呼安全上限（最高 180）</span>
               <input type="number" id="ob-daily-limit" min="1" max="180" value="180">
             </label>
             <label class="field" style="grid-column: 1 / -1;">
-              <span>个人优势 / 核心经历简述（选填，稍后也可从 Boss 一键同步线上简历）</span>
-              <textarea id="ob-resume-summary" rows="2" placeholder="简述你的工作年限、核心技术栈与代表项目，用于生成更贴合的招呼语"></textarea>
+              <span data-i18n="onboarding.p3.summary">个人优势 / 核心经历简述（选填，稍后也可从 Boss 一键同步线上简历）</span>
+              <textarea id="ob-resume-summary" rows="2" placeholder="简述你的工作年限、核心技术栈与代表项目，用于生成更贴合的招呼语" data-i18n-placeholder="onboarding.p3.summaryPlaceholder"></textarea>
             </label>
             <label class="field">
-              <span>AI 模型服务商（选填，用于生成招呼语、追问与背调总结）</span>
+              <span data-i18n="onboarding.p3.llmPreset">AI 模型服务商（选填，用于生成招呼语、追问与背调总结）</span>
               <select id="ob-llm-preset"></select>
             </label>
             <label class="field">
-              <span>AI API Key（选填，仅存本地 SQLite）</span>
-              <input type="password" id="ob-llm-key" placeholder="留空也可以先体验全部核心功能">
+              <span data-i18n="onboarding.p3.llmKey">AI API Key（选填，仅存本地 SQLite）</span>
+              <input type="password" id="ob-llm-key" placeholder="留空也可以先体验全部核心功能" data-i18n-placeholder="onboarding.p3.llmKeyPlaceholder">
             </label>
             <input type="hidden" id="ob-llm-base">
             <input type="hidden" id="ob-llm-model">
@@ -1082,10 +1097,10 @@
         </div>
 
         <div class="modal-foot-nav">
-          <button type="button" id="btn-ob-prev" class="btn btn-secondary btn-sm" hidden>上一步</button>
+          <button type="button" id="btn-ob-prev" class="btn btn-secondary btn-sm" hidden data-i18n="onboarding.prev">上一步</button>
           <div style="margin-left:auto;display:flex;gap:8px;">
-            <button type="button" id="btn-ob-next" class="btn btn-primary btn-sm">下一步 →</button>
-            <button type="button" id="btn-ob-finish" class="btn btn-boss btn-sm" hidden>完成配置并开始使用</button>
+            <button type="button" id="btn-ob-next" class="btn btn-primary btn-sm" data-i18n="onboarding.next">下一步 →</button>
+            <button type="button" id="btn-ob-finish" class="btn btn-boss btn-sm" hidden data-i18n="onboarding.finish">完成配置并开始使用</button>
           </div>
         </div>
       </div>
@@ -1099,16 +1114,16 @@
       <header class="app-feedback-head">
         <div class="app-feedback-title-wrap">
           <span id="app-feedback-ico" class="app-feedback-ico is-info" aria-hidden="true"></span>
-          <h2 id="app-feedback-title">提示</h2>
+          <h2 id="app-feedback-title" data-i18n="common.tip">提示</h2>
         </div>
-        <button type="button" id="app-feedback-close" class="btn btn-ghost btn-xs" aria-label="关闭">×</button>
+        <button type="button" id="app-feedback-close" class="btn btn-ghost btn-xs" aria-label="关闭" data-i18n-aria="common.ariaClose">×</button>
       </header>
       <div id="app-feedback-body" class="app-feedback-body"></div>
       <footer class="app-feedback-foot">
-        <button type="button" id="app-feedback-copy" class="btn btn-ghost btn-xs" hidden>复制内容</button>
+        <button type="button" id="app-feedback-copy" class="btn btn-ghost btn-xs" hidden data-i18n="common.copyContent">复制内容</button>
         <div class="app-feedback-actions">
-          <button type="button" id="app-feedback-cancel" class="btn btn-secondary btn-sm" hidden>取消</button>
-          <button type="button" id="app-feedback-ok" class="btn btn-primary btn-sm">确定</button>
+          <button type="button" id="app-feedback-cancel" class="btn btn-secondary btn-sm" hidden data-i18n="common.cancel">取消</button>
+          <button type="button" id="app-feedback-ok" class="btn btn-primary btn-sm" data-i18n="common.ok">确定</button>
         </div>
       </footer>
     </div>

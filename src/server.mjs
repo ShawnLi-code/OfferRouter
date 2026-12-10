@@ -5,6 +5,11 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  detectLocaleFromEnv,
+  normalizeUiLocalePref,
+  resolveUiLocaleBackend,
+} from "./locale.mjs";
+import {
   DEFAULT_DAILY_LIMIT,
   DEFAULT_FOLLOWUP_PROMPT,
   DEFAULT_PROFILE_ID,
@@ -673,6 +678,9 @@ function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags = []) {
 
 function buildStatePayload() {
   const settings = getSettings();
+  const uiLocalePref = normalizeUiLocalePref(settings.ui_locale) || "auto";
+  const systemLocale = detectLocaleFromEnv();
+  const resolvedLocale = resolveUiLocaleBackend(settings.ui_locale, systemLocale);
   const tracks = getAccountTracks().map((t) => ({
     ...t,
     today_delivered: countTodayDeliveries(t.profile_id),
@@ -714,6 +722,9 @@ function buildStatePayload() {
     risk_modes: COMPANY_RISK_MODES,
     exp_modes: EXPERIENCE_MODE_OPTIONS,
     smart_tags: smartTags,
+    ui_locale: uiLocalePref,
+    system_locale: systemLocale,
+    resolved_locale: resolvedLocale,
     os_info: { platform: process.platform, arch: process.arch },
   };
 }

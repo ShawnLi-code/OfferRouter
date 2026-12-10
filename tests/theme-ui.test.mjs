@@ -134,6 +134,8 @@ test("3. FOUC 内联脚本与三态主题切换状态机（black-gold → light 
 
   const sandbox = {
     els: { themeToggleBtn, themeToggleLabel },
+    // i18n shim: the theme block renders labels through t(key, zhSource).
+    t: (key, zh) => zh,
     localStorage: {
       getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
       setItem: (k, v) => { storageMap.set(k, String(v)); },

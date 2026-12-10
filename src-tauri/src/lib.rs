@@ -4,6 +4,7 @@ pub mod api;
 pub mod commute;
 pub mod db;
 pub mod ego;
+pub mod locale;
 pub mod llm;
 pub mod matcher;
 pub mod platform_sync;

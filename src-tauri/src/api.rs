@@ -969,6 +969,13 @@ pub fn build_state_payload(state: &AppState) -> Value {
     masked_settings.insert("has_llm_key".to_string(), json!(has_llm_key));
     masked_settings.insert("has_amap_key".to_string(), json!(has_amap_key));
 
+    let ui_locale = settings
+        .get("ui_locale")
+        .and_then(|s| crate::locale::normalize_ui_locale_pref(s))
+        .unwrap_or("auto");
+    let system_locale = crate::locale::detect_system_locale();
+    let resolved_locale = crate::locale::resolve_ui_locale(&ui_locale, system_locale);
+
     let all_jobs = state.db.get_jobs_for_state();
     let smart_tags_raw = settings
         .get("custom_smart_tags")
@@ -1141,6 +1148,9 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "risk_modes": company_risk_modes(),
         "exp_modes": experience_mode_options(),
         "smart_tags": smart_tags_json,
+        "ui_locale": ui_locale,
+        "system_locale": system_locale,
+        "resolved_locale": resolved_locale,
         "os_info": { "platform": std::env::consts::OS, "arch": std::env::consts::ARCH },
     })
 }
@@ -1922,6 +1932,14 @@ pub async fn dispatch(
                 patch.insert(
                     "reply_sync_mode".into(),
                     json!(if mode == "full" { "full" } else { "incremental" }),
+                );
+            }
+            if let Some(loc) = patch.get("ui_locale").and_then(|v| v.as_str()) {
+                patch.insert(
+                    "ui_locale".into(),
+                    json!(crate::locale::normalize_ui_locale_pref(loc)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "auto".to_string())),
                 );
             }
             if let Some(auto_ai) = patch.get("auto_ai_enrich_on_scrape").and_then(|v| v.as_str()) {

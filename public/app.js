@@ -1,3 +1,5 @@
+import { t, getUiLocale, applyLocaleFromState, applyUiLocale } from "./i18n.js";
+
 const DEFAULT_ROLES = [];
 
 const state = {
@@ -228,18 +230,28 @@ const PLATFORM_META = {
   email163: { label: "163邮箱 / ATS", short: "163邮箱", cls: "plat-email163" },
 };
 
+function statusLabel(status) {
+  return t(`status.${String(status || "").toLowerCase()}`, STATUS_LABELS[status] || status || "");
+}
+
+function adviceLabel(key) {
+  return t(`advice.${key}`, ADVICE_LABELS[key] || key || "");
+}
+
 function platformShortLabel(platform = "boss") {
-  return PLATFORM_META[platform || "boss"]?.short || platform || "Boss";
+  const key = platform || "boss";
+  return PLATFORM_META[key] ? t(`plat.${key}.short`, PLATFORM_META[key].short) : (platform || "Boss");
 }
 
 function platformFullLabel(platform = "boss") {
-  return PLATFORM_META[platform || "boss"]?.label || platform || "Boss直聘";
+  const key = platform || "boss";
+  return PLATFORM_META[key] ? t(`plat.${key}`, PLATFORM_META[key].label) : (platform || "Boss直聘");
 }
 
 function platformBadgeHtml(platform = "boss") {
   const key = PLATFORM_META[platform] ? platform : "boss";
   const m = PLATFORM_META[key];
-  return `<span class="plat-badge ${m.cls}">${esc(m.short)}</span>`;
+  return `<span class="plat-badge ${m.cls}">${esc(platformShortLabel(key))}</span>`;
 }
 
 const CONTACTED_STATUSES = new Set(["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW"]);
@@ -261,7 +273,7 @@ function esc(val) {
 function fmtTime(iso) {
   if (!iso) return "";
   try {
-    return new Date(iso).toLocaleString("zh-CN", { hour12: false });
+    return new Date(iso).toLocaleString(getUiLocale() === "en" ? "en-US" : "zh-CN", { hour12: false });
   } catch {
     return String(iso).slice(0, 19).replace("T", " ");
   }
@@ -289,7 +301,7 @@ function showToast(message, { type = "info", duration = 3600 } = {}) {
   toast.innerHTML = `
     <span class="app-toast-ico" aria-hidden="true">${FEEDBACK_ICONS[kind] || "i"}</span>
     <span class="app-toast-msg">${esc(text)}</span>
-    <button type="button" class="app-toast-close" aria-label="关闭">×</button>
+    <button type="button" class="app-toast-close" aria-label="${esc(t("common.ariaClose", "关闭"))}">×</button>
   `;
   let timer = null;
   const dismiss = () => {
@@ -315,11 +327,11 @@ let _feedbackDialogQueue = Promise.resolve();
 
 function openFeedbackDialog({
   message,
-  title = "提示",
+  title = t("common.tip", "提示"),
   type = "info",
   confirmMode = false,
-  okText = "确定",
-  cancelText = "取消",
+  okText = t("common.ok", "确定"),
+  cancelText = t("common.cancel", "取消"),
   danger = false,
   copyable = false,
 } = {}) {
@@ -353,7 +365,7 @@ function openFeedbackDialog({
     }
     if (copyBtn) {
       copyBtn.hidden = !copyable;
-      copyBtn.textContent = "复制内容";
+      copyBtn.textContent = t("common.copyContent", "复制内容");
     }
 
     let settled = false;
@@ -376,9 +388,9 @@ function openFeedbackDialog({
     const onCopy = async () => {
       try {
         await navigator.clipboard.writeText(msgText);
-        if (copyBtn) copyBtn.textContent = "已复制";
+        if (copyBtn) copyBtn.textContent = t("common.copied", "已复制");
       } catch {
-        showToast("复制失败，请手动选中文本", { type: "warn" });
+        showToast(t("common.copyFail", "复制失败，请手动选中文本"), { type: "warn" });
       }
     };
 
@@ -401,10 +413,10 @@ function appAlert(message, opts = {}) {
   const isErr = opts.type === "error" || opts.type === "danger";
   return openFeedbackDialog({
     message,
-    title: opts.title || (isErr ? "操作失败" : "提示"),
+    title: opts.title || (isErr ? t("common.failedTitle", "操作失败") : t("common.tip", "提示")),
     type: opts.type || "info",
     confirmMode: false,
-    okText: opts.okText || "知道了",
+    okText: opts.okText || t("common.known", "知道了"),
     danger: Boolean(opts.danger),
     copyable: opts.copyable ?? isErr,
   });
@@ -413,11 +425,11 @@ function appAlert(message, opts = {}) {
 function appConfirm(message, opts = {}) {
   return openFeedbackDialog({
     message,
-    title: opts.title || "请确认操作",
+    title: opts.title || t("common.confirmTitle", "请确认操作"),
     type: opts.danger ? "danger" : (opts.type || "warn"),
     confirmMode: true,
-    okText: opts.okText || "确定",
-    cancelText: opts.cancelText || "取消",
+    okText: opts.okText || t("common.ok", "确定"),
+    cancelText: opts.cancelText || t("common.cancel", "取消"),
     danger: Boolean(opts.danger),
     copyable: false,
   });
@@ -432,7 +444,7 @@ async function api(url, options = {}) {
     const body = options.body !== undefined && options.body !== null ? String(options.body) : "";
     const res = await invoke("api_dispatch", { method, path: url, body });
     const data = res?.data ?? {};
-    if (!res?.ok) throw new Error(data.error || `请求失败 (${res?.status ?? 500})`);
+    if (!res?.ok) throw new Error(data.error || t("common.requestFail", "请求失败 ({status})", { status: res?.status ?? 500 }));
     return data;
   }
   const res = await fetch(url, {
@@ -440,13 +452,13 @@ async function api(url, options = {}) {
     ...options,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `请求失败 (${res.status})`);
+  if (!res.ok) throw new Error(data.error || t("common.requestFail", "请求失败 ({status})", { status: res.status }));
   return data;
 }
 
 function setWorkerBusy(busy, label = "") {
   els.workerPill.classList.toggle("status-busy", busy);
-  els.workerStatusText.textContent = busy ? (label || "Ego 执行中") : "Ego 空闲";
+  els.workerStatusText.textContent = busy ? (label || t("worker.busy", "Ego 执行中")) : t("worker.idle", "Ego 空闲");
   if (els.btnScrape) els.btnScrape.disabled = busy;
   if (els.btnPatrol) els.btnPatrol.disabled = busy;
   if (els.btnPatrolRunDrawer) els.btnPatrolRunDrawer.disabled = busy || state.selectedWatchlist.size === 0;
@@ -458,8 +470,8 @@ function setWorkerBusy(busy, label = "") {
 
 function showVerifyBanner(payload) {
   state.pendingVerifySpaceId = payload.taskSpaceId || null;
-  els.verifyTitle.textContent = `需要人工安全验证（TaskSpace #${payload.taskSpaceId ?? "-"} · 已自动暂停保护账号）`;
-  els.verifyDesc.textContent = payload.message || "请在 Ego 浏览器完成验证后点击右侧恢复。";
+  els.verifyTitle.textContent = t("verify.bannerTitle", `需要人工安全验证（TaskSpace #${payload.taskSpaceId ?? "-"} · 已自动暂停保护账号）`, { id: payload.taskSpaceId ?? "-" });
+  els.verifyDesc.textContent = payload.message || t("verify.bannerDesc", "请在 Ego 浏览器完成验证后点击右侧恢复。");
   els.verifyBanner.hidden = false;
 }
 
@@ -495,14 +507,14 @@ function dataUrlToBlob(dataUrl) {
 async function copyResumeImageToClipboard() {
   const meta = state.data?.resume_image;
   if (!meta?.exists) {
-    throw new Error("当前还没有生成图片简历，请先在「我的简历」右侧上传 PDF 或生成图片简历");
+    throw new Error(t("resume.noImgYet", "当前还没有生成图片简历，请先在「我的简历」右侧上传 PDF 或生成图片简历"));
   }
   const srcUrl = await loadResumeImageSrc(meta);
-  if (!srcUrl) throw new Error("读取图片简历失败");
+  if (!srcUrl) throw new Error(t("resume.imgReadFail", "读取图片简历失败"));
   const blob = srcUrl.startsWith("data:")
     ? dataUrlToBlob(srcUrl)
     : await fetch(srcUrl).then((r) => {
-        if (!r.ok) throw new Error("读取图片简历失败");
+        if (!r.ok) throw new Error(t("resume.imgReadFail", "读取图片简历失败"));
         return r.blob();
       });
   let pngBlob = blob;
@@ -612,7 +624,7 @@ function applyTheme(theme, { persist = false } = {}) {
   const resolved = THEME_ORDER.includes(theme) ? theme : "black-gold";
   const meta = THEME_META[resolved];
   const nextKey = getNextTheme(resolved);
-  const nextLabel = THEME_META[nextKey].label;
+  const nextLabel = t(`theme.${nextKey.replace("-", "_")}`, THEME_META[nextKey].label);
 
   if (persist) {
     try { localStorage.setItem(THEME_STORAGE_KEY, resolved); } catch {}
@@ -627,11 +639,15 @@ function applyTheme(theme, { persist = false } = {}) {
 
   if (els.themeToggleBtn) {
     els.themeToggleBtn.dataset.currentTheme = resolved;
-    els.themeToggleBtn.title = `当前主题：${meta.label}（点击切换至${nextLabel}）`;
-    els.themeToggleBtn.setAttribute("aria-label", `当前主题：${meta.label}，点击切换至${nextLabel}`);
+    const tip = t("theme.currentTip", `当前主题：${meta.label}（点击切换至${nextLabel}）`, {
+      cur: t(`theme.${resolved.replace("-", "_")}`, meta.label),
+      next: nextLabel,
+    });
+    els.themeToggleBtn.title = tip;
+    els.themeToggleBtn.setAttribute("aria-label", tip);
   }
   if (els.themeToggleLabel) {
-    els.themeToggleLabel.textContent = meta.label;
+    els.themeToggleLabel.textContent = t(`theme.${resolved.replace("-", "_")}`, meta.label);
   }
   return resolved;
 }
@@ -651,6 +667,42 @@ window.addEventListener("storage", (e) => {
 });
 
 els.sideScrapeRetention?.addEventListener("click", () => switchView("funnel"));
+
+// Re-render the dynamic UI when the resolved UI locale changes.
+window.addEventListener("offerrouter:locale", () => {
+  if (!state.data) return;
+  applyTheme(document.documentElement.getAttribute("data-theme") || resolveTheme(readStoredTheme()), { persist: false });
+  syncSearchScopeBtn();
+  syncQuickSliceUi();
+  renderAll();
+  const sel = document.getElementById("ui-locale-select");
+  if (sel && state.data.ui_locale) sel.value = state.data.ui_locale;
+  // Re-render open environment dialogs so preflight cards switch language too.
+  const obSummary = document.getElementById("ob-preflight-summary");
+  if (els.onboardingModal?.open && obSummary) {
+    runPreflightCheck({ targetEl: obSummary }).then(() => populateOnboardingControls()).catch(() => {});
+  } else if (els.preflightModal?.open && els.preflightCards) {
+    runPreflightCheck({ targetEl: els.preflightCards }).catch(() => {});
+  }
+});
+
+// Language switcher: persist via the settings API, then re-render immediately.
+document.getElementById("ui-locale-select")?.addEventListener("change", async (e) => {
+  const val = e.target.value;
+  const name = e.target.selectedOptions?.[0]?.textContent || val;
+  try {
+    const res = await api("/api/settings", {
+      method: "POST",
+      body: JSON.stringify({ ui_locale: val }),
+    });
+    if (res?.state) state.data = res.state;
+    applyLocaleFromState(state.data);
+    renderAll();
+    els.liveLogLatest.textContent = t("settings.langSaved", `界面语言已更新：${name}`, { name });
+  } catch (err) {
+    appAlert(err.message, { type: "error" });
+  }
+});
 
 els.btnTogglePatrolCfg?.addEventListener("click", () => {
   const open = els.patrolDrawer.hidden;
@@ -687,10 +739,14 @@ els.patrolAutoAi?.addEventListener("change", async () => {
     if (els.settingsForm?.auto_ai_enrich_on_scrape) {
       els.settingsForm.auto_ai_enrich_on_scrape.value = mode;
     }
-    const labelMap = { false: "关闭（按需手动）", selective: "仅精选高分自动", true: "全量自动分析" };
-    els.liveLogLatest.textContent = `已更新新岗 AI 分析策略：${labelMap[mode] || mode}`;
+    const labelMap = {
+      false: t("patrol.autoAi.off", "关闭（按需手动）"),
+      selective: t("patrol.autoAi.selective", "仅精选高分自动"),
+      true: t("patrol.autoAi.on", "全量自动分析"),
+    };
+    els.liveLogLatest.textContent = t("patrol.autoAiUpdated", `已更新新岗 AI 分析策略：${labelMap[mode] || mode}`, { mode: labelMap[mode] || mode });
   } catch (err) {
-    appAlert(`保存新岗 AI 策略失败：${err.message}`, { title: "保存失败", type: "error" });
+    appAlert(t("patrol.autoAiSaveFail", `保存新岗 AI 策略失败：${err.message}`, { msg: err.message }), { title: t("common.saveFailedTitle", "保存失败"), type: "error" });
   }
 });
 
@@ -714,15 +770,15 @@ bindFilterSegButtons();
 function syncSearchScopeBtn() {
   if (!els.btnSearchScope) return;
   const isFull = state.searchScope === "all";
-  els.btnSearchScope.textContent = isFull ? "含JD全文" : "标题/公司";
+  els.btnSearchScope.textContent = isFull ? t("search.scopeTitleAll", "含JD全文") : t("search.scopeTitle", "标题/公司");
   els.btnSearchScope.classList.toggle("is-full", isFull);
   els.btnSearchScope.title = isFull
-    ? "当前匹配标题、公司、JD 全文与巡检来源词，点击切回精准「标题/公司」"
-    : "当前仅精准匹配岗位标题与公司名（短英文词启用词边界防误命中），点击切换含 JD 全文搜索";
+    ? t("search.scopeTipAll", "当前匹配标题、公司、JD 全文与巡检来源词，点击切回精准「标题/公司」")
+    : t("search.scopeTipTitle", "当前仅精准匹配岗位标题与公司名（短英文词启用词边界防误命中），点击切换含 JD 全文搜索");
   if (els.jobSearchInput) {
     els.jobSearchInput.placeholder = isFull
-      ? "搜标题 / 公司 / JD 全文（按 / 聚焦）"
-      : "搜岗位标题 / 公司名（按 / 聚焦）";
+      ? t("search.placeholderAll", "搜标题 / 公司 / JD 全文（按 / 聚焦）")
+      : t("search.placeholderTitle", "搜岗位标题 / 公司名（按 / 聚焦）");
   }
 }
 syncSearchScopeBtn();
@@ -836,7 +892,8 @@ async function refreshState() {
   state.jobDetailCache.clear();
   if (data.version) els.versionTag.textContent = `v${data.version}`;
   syncWatchlistFromSettings(data.settings);
-  setWorkerBusy(Boolean(data.activeLock || data.patrolRunning), data.activeLock?.label || (data.patrolRunning ? "每日巡检中..." : ""));
+  setWorkerBusy(Boolean(data.activeLock || data.patrolRunning), data.activeLock?.label || (data.patrolRunning ? t("worker.patrolRunning", "每日巡检中...") : ""));
+  applyLocaleFromState(data);
   if (!state.selectedJobId && data.jobs?.length > 0) {
     const firstVisible = getFilteredSortedJobs()[0];
     const firstPass = firstVisible || data.jobs.find((j) => (j.filter_status || "PASS") === "PASS") || data.jobs[0];
@@ -865,7 +922,7 @@ function profileDisplayName(profileId) {
   const tr = (state.data?.tracks || []).find((t) => t.profile_id === profileId);
   if (tr?.profile_name) return tr.profile_name;
   const ep = (state.egoProfiles || []).find((p) => p.id === profileId);
-  return ep?.name || profileId || "主力账号";
+  return ep?.name || profileId || t("common.mainAccount", "主力账号");
 }
 
 function getBatchSelectableJobs() {
@@ -882,7 +939,7 @@ function updateBatchBarUi() {
   if (!els.batchDeliverBar || !els.btnToggleBatch) return;
   els.batchDeliverBar.hidden = !state.batchMode;
   els.btnToggleBatch.classList.toggle("active", state.batchMode);
-  els.btnToggleBatch.textContent = state.batchMode ? "退出多选" : "多选批量投递";
+  els.btnToggleBatch.textContent = state.batchMode ? t("batch.exit", "退出多选") : t("filters.batch", "多选批量投递");
   // 未配置 AI 模型时批量不套用系统模板：隐藏话术类型，改为一条手写内容。
   const llmReady = Boolean(state.data?.llmConfigured);
   if (els.batchStyleWrap) els.batchStyleWrap.hidden = !llmReady;
@@ -896,8 +953,8 @@ function updateBatchBarUi() {
   if (els.btnBatchDeliver) {
     els.btnBatchDeliver.disabled = state.batchRunning || count === 0;
     els.btnBatchDeliver.textContent = state.batchRunning
-      ? "批量投递中..."
-      : `批量打招呼 (${count})`;
+      ? t("batch.deliverRunning", "批量投递中...")
+      : t("batch.deliver", `批量打招呼 (${count})`, { n: count });
   }
   if (els.btnBatchFavorite) {
     els.btnBatchFavorite.disabled = state.batchRunning || count === 0;
@@ -906,12 +963,12 @@ function updateBatchBarUi() {
 
   if (els.batchProfileSelect && state.data) {
     const tracks = state.data.tracks || [];
-    const pool = tracks.length ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name })) : [{ id: getPrimaryProfileId(), name: "主力账号" }];
+    const pool = tracks.length ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name })) : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }];
     const prev = els.batchProfileSelect.value;
     const selectedId = pool.some((p) => p.id === prev) ? prev : pool[0].id;
     els.batchProfileSelect.innerHTML = pool.map((p) => {
       const tr = tracks.find((t) => t.profile_id === p.id);
-      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit || 180}${tr.breaker_active ? " 暂停" : ""})` : "";
+      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit || 180}${tr.breaker_active ? t("common.paused", " 暂停") : ""})` : "";
       return `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
     }).join("");
   }
@@ -942,13 +999,13 @@ function renderCityFilterOptions() {
   }
   const orderedCities = [...cityCounts.entries()].sort((a, b) => b[1] - a[1]);
   const prevCity = state.cityFilter || "all";
-  els.jobCityFilter.innerHTML = `<option value="all">全部城市 (${tabJobs.length})</option>`
+  els.jobCityFilter.innerHTML = `<option value="all">${t("filters.allCities", `全部城市 (${tabJobs.length})`, { n: tabJobs.length })}</option>`
     + orderedCities.map(([c, cnt]) => `<option value="${esc(c)}" ${prevCity === c ? "selected" : ""}>${esc(c)} (${cnt})</option>`).join("");
 }
 
 function renderCitySelectControl() {
   if (!els.scrapeCity || !state.data) return;
-  const opts = state.data.city_options || [{ code: "100010000", name: "全国" }];
+  const opts = state.data.city_options || [{ code: "100010000", name: t("common.national", "全国") }];
   const curVal = els.scrapeCity.dataset.initialized === "1"
     ? els.scrapeCity.value
     : (state.data.settings?.search_city || "100010000");
@@ -993,22 +1050,24 @@ function getUserCustomTags() {
 function updatePatrolSummaryPill() {
   const cityOpt = els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim()
     || (state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name
-    || "全国";
+    || t("common.national", "全国");
   const selectedCount = state.selectedWatchlist.size;
   const totalCount = state.watchlist.length;
   const maxPer = Math.max(1, Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10));
   if (els.patrolSummaryPill) {
     els.patrolSummaryPill.textContent = selectedCount > 0
-      ? `${cityOpt} · ${selectedCount}词 · 每词${maxPer}条`
-      : (totalCount > 0 ? `${cityOpt} · 未勾选巡检词` : `${cityOpt} · 未设巡检词`);
+      ? t("patrol.summaryWords", `${cityOpt} · ${selectedCount}词 · 每词${maxPer}条`, { city: cityOpt, n: selectedCount, m: maxPer })
+      : (totalCount > 0
+        ? t("patrol.summaryNoneSelected", `${cityOpt} · 未勾选巡检词`, { city: cityOpt })
+        : t("patrol.summaryNoWords", `${cityOpt} · 未设巡检词`, { city: cityOpt }));
   }
   if (els.patrolKwCount) {
-    els.patrolKwCount.textContent = `已选 ${selectedCount} / ${totalCount}`;
+    els.patrolKwCount.textContent = t("patrol.kwSelected", `已选 ${selectedCount} / ${totalCount}`, { a: selectedCount, b: totalCount });
   }
   if (els.patrolPlanHint) {
     els.patrolPlanHint.textContent = selectedCount > 0
-      ? `本次将巡检「${cityOpt}」的 ${selectedCount} 个关键词，每词最多 ${maxPer} 条（上限约 ${selectedCount * maxPer} 条）`
-      : "请至少勾选 1 个巡检关键词后开始巡检";
+      ? t("patrol.planReady", `本次将巡检「${cityOpt}」的 ${selectedCount} 个关键词，每词最多 ${maxPer} 条（上限约 ${selectedCount * maxPer} 条）`, { city: cityOpt, n: selectedCount, max: maxPer, total: selectedCount * maxPer })
+      : t("patrol.planEmpty", "请至少勾选 1 个巡检关键词后开始巡检");
   }
   if (els.btnPatrolRunDrawer) {
     els.btnPatrolRunDrawer.disabled = selectedCount === 0 || Boolean(els.btnPatrol?.disabled);
@@ -1081,7 +1140,7 @@ function renderSidebarSummary() {
     }
   }
   if (els.scrapeQuery && !els.scrapeQuery.value.trim() && state.watchlist.length > 0) {
-    els.scrapeQuery.placeholder = `输入岗位词快采（默认：${state.watchlist[0]}）`;
+    els.scrapeQuery.placeholder = t("patrol.quickPlaceholder", `输入岗位词快采（默认：${state.watchlist[0]}）`, { kw: state.watchlist[0] });
   }
   renderCityFilterOptions();
   updateFilterIndicator();
@@ -1092,8 +1151,8 @@ function renderSidebarSummary() {
   if (t1 && els.sideALabel && els.sideAQuota) {
     const limit = Number(t1.daily_limit) || 180;
     const used = Number(t1.today_delivered) || 0;
-    els.sideALabel.textContent = "今日打招呼";
-    els.sideAQuota.textContent = `${used} / ${limit}${t1.breaker_active ? " 暂停" : ""}`;
+    els.sideALabel.textContent = t("sidebar.todayGreet", "今日打招呼");
+    els.sideAQuota.textContent = t("common.quota", `${used} / ${limit}${t1.breaker_active ? t("common.paused", " 暂停") : ""}`, { used, limit, paused: t1.breaker_active ? t("common.paused", " 暂停") : "" });
     const fill = document.getElementById("side-quota-fill");
     if (fill) fill.style.width = `${Math.min(100, Math.round((used / limit) * 100))}%`;
   }
@@ -1102,18 +1161,18 @@ function renderSidebarSummary() {
   const today = new Date().toLocaleDateString("sv-SE");
   if (st && st.today_ran) {
     const quotaText = st.today_quota_filled
-      ? `今日已抓满 (${st.today_patrol_scanned}/${st.planned_quota})`
-      : `今日已抓 ${st.today_patrol_scanned}/${st.planned_quota}`;
-    els.sidePatrolStatus.textContent = `巡检：${quotaText}`;
+      ? t("sidebar.quotaFilled", `今日已抓满 (${st.today_patrol_scanned}/${st.planned_quota})`, { a: st.today_patrol_scanned, b: st.planned_quota })
+      : t("sidebar.quotaProgress", `今日已抓 ${st.today_patrol_scanned}/${st.planned_quota}`, { a: st.today_patrol_scanned, b: st.planned_quota });
+    els.sidePatrolStatus.textContent = t("sidebar.patrolLine", `巡检：${quotaText}`, { s: quotaText });
   } else if (settings?.last_daily_check_date === today) {
-    els.sidePatrolStatus.textContent = "今日巡检：已完成";
+    els.sidePatrolStatus.textContent = t("sidebar.patrolDone", "今日巡检：已完成");
   } else {
     els.sidePatrolStatus.textContent = settings?.daily_check_enabled === "true"
-      ? `自动巡检：${settings.daily_check_time || "09:30"}`
-      : "巡检：手动触发";
+      ? t("sidebar.autoPatrol", `自动巡检：${settings.daily_check_time || "09:30"}`, { t: settings.daily_check_time || "09:30" })
+      : t("sidebar.patrolManual", "巡检：手动触发");
   }
   if (els.sideScrapeRetention && st) {
-    els.sideScrapeRetention.textContent = `今日新 ${st.today_new_count} 留 ${st.today_new_kept} · 累计留 ${st.total_kept} →`;
+    els.sideScrapeRetention.textContent = t("sidebar.retention", `今日新 ${st.today_new_count} 留 ${st.today_new_kept} · 累计留 ${st.total_kept} →`, { a: st.today_new_count, b: st.today_new_kept, c: st.total_kept });
   }
 }
 
@@ -1127,12 +1186,12 @@ function renderWatchlistChips() {
           <span class="watch-chip ${active ? "active" : ""}" data-toggle-kw="${esc(kw)}" role="checkbox" aria-checked="${active}" tabindex="0">
             <span class="chip-check" aria-hidden="true">${active ? "✓" : ""}</span>
             <span>${esc(kw)}</span>
-            <button type="button" class="chip-del" data-remove-kw="${esc(kw)}" aria-label="移除关键词">×</button>
+            <button type="button" class="chip-del" data-remove-kw="${esc(kw)}" aria-label="${esc(t("patrol.removeKwAria", "移除关键词"))}">×</button>
           </span>
         `;
       })
       .join("")
-    : `<span class="muted">暂无巡检关键词，请在右上角输入并添加</span>`;
+    : `<span class="muted">${t("watchlist.chipsEmpty", "暂无巡检关键词，请在右上角输入并添加")}</span>`;
 
   els.watchlistChips.querySelectorAll("[data-toggle-kw]").forEach((el) => {
     const toggleKw = () => {
@@ -1173,10 +1232,10 @@ function renderProfileSelectors() {
   const tracks = state.data?.tracks || [];
   const list = tracks.length
     ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
-    : [{ id: getPrimaryProfileId(), name: "主力账号" }];
+    : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }];
   const options = list.map((p, idx) => {
     const v = `single:${p.id}`;
-    return `<option value="${esc(v)}" ${idx === 0 ? "selected" : ""}>主力账号 · ${esc(profileDisplayName(p.id))}</option>`;
+    return `<option value="${esc(v)}" ${idx === 0 ? "selected" : ""}>${t("common.mainAccountOption", `主力账号 · ${esc(profileDisplayName(p.id))}`, { name: esc(profileDisplayName(p.id)) })}</option>`;
   });
   els.scrapeMode.innerHTML = options.join("");
 }
@@ -1201,16 +1260,16 @@ function getUserQuickGreetings() {
 function commuteText(job) {
   const c = job?.commute;
   if (!c || c.status !== "DONE" || c.effective_min == null) return "";
-  if (c.effective_min >= 900 || c.tier_label === "异地/超远") return "异地";
-  const mode = c.mode === "bike" ? "骑行" : c.mode === "drive" ? "驾车" : "公交地铁";
-  return `${mode} ${c.effective_min} 分`;
+  if (c.effective_min >= 900 || c.tier_label === "异地/超远") return t("commute.far", "异地");
+  const mode = c.mode === "bike" ? t("commute.bike", "骑行") : c.mode === "drive" ? t("commute.drive", "驾车") : t("commute.transit", "公交地铁");
+  return t("commute.summary", `${mode} ${c.effective_min} 分`, { mode, min: c.effective_min });
 }
 
 function deliveryBadgeHtml(job) {
   const imgDel = job.tailored_resume?.image_delivery;
-  if (imgDel === "SENT") return "已发文字+图片";
-  if (CONTACTED_STATUSES.has(job.status)) return STATUS_LABELS[job.status] || "已沟通";
-  return STATUS_LABELS[job.status] || job.status || "";
+  if (imgDel === "SENT") return t("job.deliverySentImg", "已发文字+图片");
+  if (CONTACTED_STATUSES.has(job.status)) return statusLabel(job.status) || t("job.deliveryContacted", "已沟通");
+  return statusLabel(job.status);
 }
 
 function deliveryStatusClass(job) {
@@ -1244,10 +1303,10 @@ function rowRiskBadgeHtml(job) {
     || /(?:^|[^a-z0-9])od(?:[^a-z0-9]|$)/i.test(cleanedTitle)
     || /华为\s*od/i.test(cleanedText);
   if (isOutsourceVendor || isOutsourceText) {
-    return `<span class="job-row-risk is-outsource" title="识别到外包/驻场特征，建议重点核查用工形式与企业背调">外包预警</span>`;
+    return `<span class="job-row-risk is-outsource" title="${esc(t("job.outsourceTitle", "识别到外包/驻场特征，建议重点核查用工形式与企业背调"))}">${t("job.outsource", "外包预警")}</span>`;
   }
   if (String(job.zone || "").toUpperCase() === "RED") {
-    return `<span class="job-row-risk is-red" title="企业风险等级偏高，建议先查看右侧企业背调">高风险提示</span>`;
+    return `<span class="job-row-risk is-red" title="${esc(t("job.highRiskTitle", "企业风险等级偏高，建议先查看右侧企业背调"))}">${t("job.highRisk", "高风险提示")}</span>`;
   }
   return "";
 }
@@ -1412,8 +1471,8 @@ function updateLiveListCounts(matchedCount) {
   const activeBaseCount = getJobsInActiveTab().length;
   if (els.listResultCount) {
     els.listResultCount.textContent = narrowing
-      ? `命中 ${matchedCount} / ${activeBaseCount} 岗`
-      : `共 ${activeBaseCount} 岗`;
+      ? t("list.hit", `命中 ${matchedCount} / ${activeBaseCount} 岗`, { m: matchedCount, n: activeBaseCount })
+      : t("list.count", `共 ${activeBaseCount} 岗`, { n: activeBaseCount });
     els.listResultCount.classList.toggle("is-filtered", narrowing);
   }
   if (els.btnResetListFilters) {
@@ -1434,12 +1493,12 @@ async function toggleJobFavorite(jobId) {
     const inspBtn = document.getElementById("insp-fav-btn");
     if (inspBtn) {
       inspBtn.className = `btn ${nextFav ? "btn-fav-active" : "btn-secondary"} btn-xs`;
-      inspBtn.textContent = nextFav ? "已收藏" : "收藏";
+      inspBtn.textContent = nextFav ? t("action.favBtnActive", "已收藏") : t("action.favBtnIdle", "收藏");
     }
   }
   els.liveLogLatest.textContent = nextFav
-    ? `已收藏「${job.company_name} · ${job.job_title}」，可在「已收藏」分类中查看`
-    : `已取消收藏「${job.company_name} · ${job.job_title}」`;
+    ? t("action.favDone", `已收藏「${job.company_name} · ${job.job_title}」，可在「已收藏」分类中查看`, { company: job.company_name, job: job.job_title })
+    : t("action.unfavDone", `已取消收藏「${job.company_name} · ${job.job_title}」`, { company: job.company_name, job: job.job_title });
   try {
     await api(`/api/jobs/${jobId}`, {
       method: "PATCH",
@@ -1450,7 +1509,7 @@ async function toggleJobFavorite(jobId) {
     if (cached) cached.is_favorite = !nextFav;
     renderSidebarSummary();
     renderJobList();
-    appAlert(`收藏操作失败：${err.message}`, { title: "收藏操作失败", type: "error" });
+    appAlert(t("action.favFail", `收藏操作失败：${err.message}`, { msg: err.message }), { title: t("action.favFailTitle", "收藏操作失败"), type: "error" });
   }
 }
 
@@ -1484,24 +1543,24 @@ function buildJobRowHtml(j, hasHome) {
           ${j.platform && j.platform !== "boss" ? platformBadgeHtml(j.platform) : ""}
           <span class="job-row-title">${titleHtml}</span>
         </div>
-        <span class="job-row-salary">${esc(j.salary_range || "面议")}</span>
+        <span class="job-row-salary">${esc(j.salary_range || t("job.salaryNA", "面议"))}</span>
       </div>
       <div class="job-row-sub"><span class="job-row-company-meta">${companyMetaParts}</span>${welfare ? `<span class="job-row-welfare">${welfare}</span>` : ""}</div>
       <div class="job-row-meta">
         ${isFiltered
-          ? `<span class="job-row-tag">${esc(j.filter_reason || "已过滤")}</span>`
-          : `<span class="zone-tag advice-${esc(adv)} ${isAi ? "is-ai-score" : "is-rule-score"}" title="${isAi ? "AI 深度评估得分" : "规则初筛得分（点击右侧「AI 深度分析」获取模型精评）"}">${isAi ? `AI ${esc(scoreVal)} 分` : `初筛 ${esc(scoreVal)}`}</span>`}
+          ? `<span class="job-row-tag">${esc(j.filter_reason || t("job.filteredTag", "已过滤"))}</span>`
+          : `<span class="zone-tag advice-${esc(adv)} ${isAi ? "is-ai-score" : "is-rule-score"}" title="${esc(isAi ? t("job.scoreAiTitle", "AI 深度评估得分") : t("job.scoreRuleTitle", "规则初筛得分（点击右侧「AI 深度分析」获取模型精评）"))}">${isAi ? t("job.aiScore", `AI ${esc(scoreVal)} 分`, { score: esc(scoreVal) }) : t("job.ruleScore", `初筛 ${esc(scoreVal)}`, { score: esc(scoreVal) })}</span>`}
         ${delivery ? `<span class="job-row-delivery ${deliveryCls}">${esc(delivery)}</span>` : ""}
         ${riskBadge}
         ${commute ? `<span class="job-row-commute">${esc(commute)}</span>` : ""}
-        <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? "取消收藏" : "收藏该岗位"}" aria-label="${isFav ? "取消收藏" : "收藏该岗位"}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
+        <button type="button" class="fav-star-btn ${isFav ? "is-fav" : ""}" data-toggle-fav="${j.id}" title="${isFav ? esc(t("job.unfavTitle", "取消收藏")) : esc(t("job.favTitle", "收藏该岗位"))}" aria-label="${isFav ? esc(t("job.unfavTitle", "取消收藏")) : esc(t("job.favTitle", "收藏该岗位"))}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.8l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 17.1l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
       </div>
     </div>
   `;
   if (!state.batchMode) return rowBtn;
   return `
     <div class="job-row-wrap">
-      <label class="batch-job-chk-wrap" title="勾选加入批量投递">
+      <label class="batch-job-chk-wrap" title="${esc(t("batch.chkTitle", "勾选加入批量投递"))}">
         <input type="checkbox" class="batch-job-chk" data-batch-chk="${j.id}" ${checked ? "checked" : ""}>
       </label>
       ${rowBtn}
@@ -1542,13 +1601,13 @@ function renderPaginationBar(totalItems, totalPages, startIdx, endIdx) {
   }
   els.jobPagination.hidden = false;
   els.jobPagination.innerHTML = `
-    <span class="page-meta" title="快捷键：↑↓ / J K 逐条速览，←→ 翻页，S 收藏，X 移入杂岗，/ 搜索">
-      第 <strong>${state.currentPage}</strong> / ${totalPages} 页 · ${startIdx + 1}-${endIdx} / ${totalItems}
+    <span class="page-meta" title="${esc(t("page.tooltip", "快捷键：↑↓ / J K 逐条速览，←→ 翻页，S 收藏，X 移入杂岗，/ 搜索"))}">
+      ${t("page.meta", `第 <strong>${state.currentPage}</strong> / ${totalPages} 页 · ${startIdx + 1}-${endIdx} / ${totalItems}`, { p: state.currentPage, t: totalPages, s: startIdx + 1, e: endIdx, n: totalItems })}
     </span>
     <div class="page-controls">
-      <button type="button" class="btn btn-ghost btn-xs" data-page-nav="prev" ${state.currentPage <= 1 ? "disabled" : ""}>上一页</button>
-      <input type="number" class="page-jump-input" min="1" max="${totalPages}" value="${state.currentPage}" aria-label="跳转到页码" title="输入页码后回车跳转">
-      <button type="button" class="btn btn-ghost btn-xs" data-page-nav="next" ${state.currentPage >= totalPages ? "disabled" : ""}>下一页</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-page-nav="prev" ${state.currentPage <= 1 ? "disabled" : ""}>${t("page.prev", "上一页")}</button>
+      <input type="number" class="page-jump-input" min="1" max="${totalPages}" value="${state.currentPage}" aria-label="${esc(t("page.jumpAria", "跳转到页码"))}" title="${esc(t("page.jumpTitle", "输入页码后回车跳转"))}">
+      <button type="button" class="btn btn-ghost btn-xs" data-page-nav="next" ${state.currentPage >= totalPages ? "disabled" : ""}>${t("page.next", "下一页")}</button>
     </div>
   `;
 }
@@ -1590,8 +1649,8 @@ async function moveJobFilterStatus(jobId, nextStatus) {
   renderJobList(true);
   renderInspector(false);
   els.liveLogLatest.textContent = nextStatus === "FILTERED"
-    ? `已将「${job.company_name} · ${job.job_title}」移入杂岗`
-    : `已将「${job.company_name} · ${job.job_title}」恢复至待看`;
+    ? t("action.moveToMisc", `已将「${job.company_name} · ${job.job_title}」移入杂岗`, { company: job.company_name, job: job.job_title })
+    : t("action.restorePending", `已将「${job.company_name} · ${job.job_title}」恢复至待看`, { company: job.company_name, job: job.job_title });
   try {
     await api(`/api/jobs/${jobId}/override-filter`, {
       method: "POST",
@@ -1602,7 +1661,7 @@ async function moveJobFilterStatus(jobId, nextStatus) {
     renderSidebarSummary();
     renderJobList(false);
     renderInspector(false);
-    appAlert(`操作失败：${err.message}`, { title: "操作失败", type: "error" });
+    appAlert(t("action.moveFail", `操作失败：${err.message}`, { msg: err.message }), { title: t("action.moveFailTitle", "操作失败"), type: "error" });
   }
 }
 
@@ -1711,8 +1770,10 @@ function renderJobList(autoSelectFirstIfMissing = false) {
   if (jobs.length === 0) {
     renderPaginationBar(0, 0, 0, 0);
     const hint = state.searchText && state.searchScope === "title"
-      ? `未在「标题/公司」中找到“${esc(state.searchText)}”，可点搜索框右侧切换为「含JD全文」。`
-      : (state.activeFilter === "FAVORITES" ? "暂无收藏岗位，点击任意岗位右侧的星标即可加入收藏。" : "当前筛选条件下暂无匹配岗位。");
+      ? t("list.emptySearch", `未在「标题/公司」中找到“${esc(state.searchText)}”，可点搜索框右侧切换为「含JD全文」。`, { q: esc(state.searchText) })
+      : (state.activeFilter === "FAVORITES"
+        ? t("list.emptyFavorites", "暂无收藏岗位，点击任意岗位右侧的星标即可加入收藏。")
+        : t("list.emptyDefault", "当前筛选条件下暂无匹配岗位。"));
     els.jobListPane.innerHTML = `<div class="empty-state">${hint}</div>`;
     return;
   }
@@ -1785,7 +1846,7 @@ function highlightSkillsInRawText(rawText, skills) {
 
 function formatStructuredJdHtml(rawJd, skills) {
   const normalized = String(rawJd || "").replace(/\r\n/g, "\n").trim();
-  if (!normalized) return { html: `<p class="muted" style="margin:0;">暂无详细 JD 文本</p>`, itemCount: 0, isLong: false };
+  if (!normalized) return { html: `<p class="muted" style="margin:0;">${t("jd.noText", "暂无详细 JD 文本")}</p>`, itemCount: 0, isLong: false };
   const sectionPattern = /(岗位职责|工作职责|工作内容|职位描述|任职要求|任职资格|岗位要求|职位要求|加分项|优先条件|团队介绍|福利待遇|薪资福利)/;
   const preprocessed = normalized
     .replace(new RegExp(`([^\\n])\\s*(【?${sectionPattern.source}】?[:：])`, "g"), "$1\n$2")
@@ -1856,7 +1917,7 @@ function renderAiReceiptBannerHtml(receipt, scope = "") {
   if (!receipt) return "";
   const metaParts = [
     receipt.model || "",
-    receipt.elapsedMs ? `耗时 ${formatElapsedSec(receipt.elapsedMs)}` : "",
+    receipt.elapsedMs ? t("ai.elapsed", `耗时 ${formatElapsedSec(receipt.elapsedMs)}`, { t: formatElapsedSec(receipt.elapsedMs) }) : "",
     receipt.updatedAt ? fmtShortClock(receipt.updatedAt) : "",
   ].filter(Boolean).join(" · ");
   return `
@@ -1867,7 +1928,7 @@ function renderAiReceiptBannerHtml(receipt, scope = "") {
           <strong>${esc(receipt.title)}</strong>
           ${metaParts ? `<span class="ai-receipt-meta">${esc(metaParts)}</span>` : ""}
         </span>
-        <button type="button" class="btn-icon-close" data-dismiss-receipt="${esc(scope)}" aria-label="收起回执" title="收起">×</button>
+        <button type="button" class="btn-icon-close" data-dismiss-receipt="${esc(scope)}" aria-label="${esc(t("ai.receipt.collapse", "收起回执"))}" title="${esc(t("ai.receipt.collapse", "收起"))}">×</button>
       </div>
       ${(receipt.items || []).length ? `
       <div class="ai-receipt-chips">
@@ -1890,18 +1951,18 @@ function renderAiTraceDetailsHtml(matchObj, intel) {
   const webSearched = Boolean(matchObj?.ai_web_searched);
   const srcCount = Number(matchObj?.ai_web_sources_count ?? (intel?.company_report?.sources?.length || 0));
   const hasRubric = rubric && (rubric.core_responsibility != null || rubric.skill_match != null || rubric.business_seniority != null);
-  const summaryMeta = [model, elapsed ? `耗时 ${elapsed}` : "", updated ? `${updated} 更新` : ""].filter(Boolean).join(" · ");
+  const summaryMeta = [model, elapsed ? t("ai.elapsed", `耗时 ${elapsed}`, { t: elapsed }) : "", updated ? t("ai.updatedAt", `${updated} 更新`, { t: updated }) : ""].filter(Boolean).join(" · ");
 
   const bars = hasRubric ? [
-    { label: "核心职责契合", val: Number(rubric.core_responsibility || 0), max: Number(rubric.core_responsibility_max || 40) },
-    { label: "技能实战匹配", val: Number(rubric.skill_match || 0), max: Number(rubric.skill_match_max || 35) },
-    { label: "业务与资历", val: Number(rubric.business_seniority || 0), max: Number(rubric.business_seniority_max || 25) },
+    { label: t("ai.rubric.core", "核心职责契合"), val: Number(rubric.core_responsibility || 0), max: Number(rubric.core_responsibility_max || 40) },
+    { label: t("ai.rubric.skills", "技能实战匹配"), val: Number(rubric.skill_match || 0), max: Number(rubric.skill_match_max || 35) },
+    { label: t("ai.rubric.business", "业务与资历"), val: Number(rubric.business_seniority || 0), max: Number(rubric.business_seniority_max || 25) },
   ] : [];
 
   return `
     <details class="ai-trace-details">
       <summary>
-        <span>查看 AI 评分依据与执行详情</span>
+        <span>${t("ai.traceSummary", "查看 AI 评分依据与执行详情")}</span>
         ${summaryMeta ? `<span class="ai-trace-summary-meta">${esc(summaryMeta)}</span>` : ""}
       </summary>
       <div class="ai-trace-body">
@@ -1918,10 +1979,10 @@ function renderAiTraceDetailsHtml(matchObj, intel) {
             }).join("")}
           </div>` : ""}
         <div class="ai-trace-facts">
-          ${model ? `<span>模型：<strong>${esc(model)}</strong></span>` : ""}
-          ${elapsed ? `<span>耗时：<strong>${esc(elapsed)}</strong></span>` : ""}
-          <span>联网背调：<strong>${webSearched ? `已联网检索（${srcCount} 条来源）` : (srcCount > 0 ? `复用缓存来源（${srcCount} 条）` : "仅基于岗位与简历分析")}</strong></span>
-          ${guard && guard.passed != null ? `<span>招呼语事实防编造校验：<strong>${guard.passed ? "通过" : "已拦截不实描述"}</strong></span>` : ""}
+          ${model ? `<span>${t("ai.model", `模型：<strong>${esc(model)}</strong>`, { model: esc(model) })}</span>` : ""}
+          ${elapsed ? `<span>${t("ai.elapsedLine", `耗时：<strong>${esc(elapsed)}</strong>`, { t: esc(elapsed) })}</span>` : ""}
+          <span>${t("ai.websearched", `联网背调：<strong>${webSearched ? `已联网检索（${srcCount} 条来源）` : (srcCount > 0 ? `复用缓存来源（${srcCount} 条）` : "仅基于岗位与简历分析")}</strong>`, { detail: webSearched ? t("ai.websearched.yes", `已联网检索（${srcCount} 条来源）`, { n: srcCount }) : (srcCount > 0 ? t("ai.websearched.cache", `复用缓存来源（${srcCount} 条）`, { n: srcCount }) : t("ai.websearched.none", "仅基于岗位与简历分析")) })}</span>
+          ${guard && guard.passed != null ? `<span>${t("ai.factGuard", `招呼语事实防编造校验：<strong>${guard.passed ? "通过" : "已拦截不实描述"}</strong>`, { result: guard.passed ? t("ai.factGuard.pass", "通过") : t("ai.factGuard.fail", "已拦截不实描述") })}</span>` : ""}
         </div>
       </div>
     </details>
@@ -2025,23 +2086,23 @@ function markJobSectionsUpdated(jobId, sectionKeys) {
 // ---------- 岗位详情：企业背调（结构化卡片） ----------
 
 const INTEL_LINKS = [
-  { name: "爱企查", url: (q) => `https://aiqicha.baidu.com/s?q=${encodeURIComponent(q)}` },
-  { name: "天眼查", url: (q) => `https://www.tianyancha.com/search?key=${encodeURIComponent(q)}` },
-  { name: "企查查", url: (q) => `https://www.qcc.com/web/search?key=${encodeURIComponent(q)}` },
-  { name: "脉脉", url: (q) => `https://maimai.cn/web/search_center?type=company&query=${encodeURIComponent(q)}` },
-  { name: "知乎", url: (q) => `https://www.zhihu.com/search?q=${encodeURIComponent(`${q} 公司 怎么样`)}` },
+  { name: t("intel.links.aiqicha", "爱企查"), url: (q) => `https://aiqicha.baidu.com/s?q=${encodeURIComponent(q)}` },
+  { name: t("intel.links.tianyancha", "天眼查"), url: (q) => `https://www.tianyancha.com/search?key=${encodeURIComponent(q)}` },
+  { name: t("intel.links.qcc", "企查查"), url: (q) => `https://www.qcc.com/web/search?key=${encodeURIComponent(q)}` },
+  { name: t("intel.links.maimai", "脉脉"), url: (q) => `https://maimai.cn/web/search_center?type=company&query=${encodeURIComponent(q)}` },
+  { name: t("intel.links.zhihu", "知乎"), url: (q) => `https://www.zhihu.com/search?q=${encodeURIComponent(`${q} 公司 怎么样`)}` },
 ];
 
 function intelValueHtml(text) {
   const v = String(text || "").trim();
-  if (!v) return `<span class="intel-value is-unknown">未知</span>`;
+  if (!v) return `<span class="intel-value is-unknown">${t("intel.unknown", "未知")}</span>`;
   const unknown = /^未知/.test(v) || /需配置 AI 模型/.test(v);
   return `<span class="intel-value${unknown ? " is-unknown" : ""}">${esc(v)}</span>`;
 }
 
 function intelTagsHtml(items, cls = "") {
   const list = (Array.isArray(items) ? items : []).map((t) => String(t || "").trim()).filter(Boolean);
-  if (!list.length) return `<span class="intel-value is-unknown">暂无</span>`;
+  if (!list.length) return `<span class="intel-value is-unknown">${t("intel.none", "暂无")}</span>`;
   return `<span class="intel-tags">${list.map((t) => `<span class="intel-tag ${cls}">${esc(t)}</span>`).join("")}</span>`;
 }
 
@@ -2052,11 +2113,11 @@ function intelSourceLinksHtml(sources, snippets) {
     const safe = String(url || "").trim();
     if (!safe.startsWith("https://") || seen.has(safe)) return;
     seen.add(safe);
-    out.push(`<a href="${esc(safe)}" data-open-https="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(String(title || "").trim() || "公开来源")}</a>`);
+    out.push(`<a href="${esc(safe)}" data-open-https="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(String(title || "").trim() || t("intel.publicSource", "公开来源"))}</a>`);
   };
   for (const s of Array.isArray(sources) ? sources : []) push(s?.title, s?.url);
   for (const s of Array.isArray(snippets) ? snippets : []) push(s?.title, s?.url);
-  return out.length ? out.join("") : `<span class="muted">暂无公开来源</span>`;
+  return out.length ? out.join("") : `<span class="muted">${t("intel.noSources", "暂无公开来源")}</span>`;
 }
 
 function isPlaceholderText(s) {
@@ -2098,7 +2159,7 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
   // Raw facts (before AI): strictly from Boss native metadata + public credit/reputation scraping
   const rawTeamParts = [
     job.scale,
-    credit.insured_count != null ? `工商参保 ${credit.insured_count} 人` : "",
+    credit.insured_count != null ? t("intel.raw.insuredLine", `工商参保 ${credit.insured_count} 人`, { n: credit.insured_count }) : "",
   ].map((x) => String(x || "").trim()).filter(Boolean);
   const rawNegTags = (Array.isArray(reputation.negative_tags) ? reputation.negative_tags : [])
     .map((v) => String(v || "").trim()).filter(Boolean);
@@ -2118,7 +2179,7 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
     .map((v) => String(v || "").trim()).filter(Boolean);
   const aiIntelMeta = [
     report.ai_model || "",
-    formatElapsedSec(report.ai_elapsed_ms) ? `耗时 ${formatElapsedSec(report.ai_elapsed_ms)}` : "",
+    formatElapsedSec(report.ai_elapsed_ms) ? t("ai.elapsed", `耗时 ${formatElapsedSec(report.ai_elapsed_ms)}`, { t: formatElapsedSec(report.ai_elapsed_ms) }) : "",
     fmtShortClock(report.updated_at),
   ].filter(Boolean).join(" · ");
 
@@ -2128,43 +2189,43 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
       <div class="intel-head">
         <div>
           <div class="intel-title-row">
-            <h3 class="intel-head-title">原始工商与 Boss 资料</h3>
-            <span class="source-pill is-rule">原始事实 · 0 Token</span>
+            <h3 class="intel-head-title">${t("intel.raw.title", "原始工商与 Boss 资料")}</h3>
+            <span class="source-pill is-rule">${t("intel.raw.pill", "原始事实 · 0 Token")}</span>
           </div>
           <p class="intel-head-meta">
-            <span>${esc(registered || job.company_name || "工商全称未知")}</span>
-            ${credit.established_year ? `<span>成立于 ${esc(credit.established_year)} 年</span>` : ""}
-            ${credit.paid_capital ? `<span>实缴 ${esc(credit.paid_capital)}</span>` : ""}
-            ${credit.insured_count != null ? `<span>参保 ${esc(credit.insured_count)} 人</span>` : ""}
+            <span>${esc(registered || job.company_name || t("intel.raw.unknown", "工商全称未知"))}</span>
+            ${credit.established_year ? `<span>${t("intel.raw.founded", `成立于 ${esc(credit.established_year)} 年`, { year: esc(credit.established_year) })}</span>` : ""}
+            ${credit.paid_capital ? `<span>${t("intel.raw.paidCapital", `实缴 ${esc(credit.paid_capital)}`, { cap: esc(credit.paid_capital) })}</span>` : ""}
+            ${credit.insured_count != null ? `<span>${t("intel.raw.insured", `参保 ${esc(credit.insured_count)} 人`, { n: esc(credit.insured_count) })}</span>` : ""}
           </p>
         </div>
-        <button type="button" class="btn btn-secondary btn-xs" id="insp-fetch-raw-intel" ${isIntelRunning ? "disabled" : ""} title="只联网刷新公开工商与网页口碑片段，不调用大模型、不消耗 Token">仅联网抓原始资料</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="insp-fetch-raw-intel" ${isIntelRunning ? "disabled" : ""} title="${esc(t("intel.raw.fetchTitle", "只联网刷新公开工商与网页口碑片段，不调用大模型、不消耗 Token"))}">${t("intel.raw.fetchBtn", "仅联网抓原始资料")}</button>
       </div>
 
       <div class="intel-grid">
         <div class="intel-item">
-          <span class="intel-label">行业与融资（Boss 原始）</span>
+          <span class="intel-label">${t("intel.label.industry", "行业与融资（Boss 原始）")}</span>
           ${intelValueHtml([job.industry, job.financing].filter(Boolean).join(" · "))}
         </div>
         <div class="intel-item">
-          <span class="intel-label">规模与工商参保</span>
+          <span class="intel-label">${t("intel.label.team", "规模与工商参保")}</span>
           ${intelValueHtml(rawTeamParts.join(" · "))}
         </div>
         <div class="intel-item">
-          <span class="intel-label">Boss 福利与作息线索</span>
+          <span class="intel-label">${t("intel.label.welfare", "Boss 福利与作息线索")}</span>
           ${(welfareTags.length || job.work_time_hint) ? `
             ${job.work_time_hint ? intelValueHtml(job.work_time_hint) : ""}
             ${welfareTags.length ? `<span class="intel-tags">${welfareTags.map((t) => `<span class="intel-tag">${esc(t)}</span>`).join("")}</span>` : ""}
-          ` : `<span class="intel-value is-unknown">Boss 页面暂未披露福利标签</span>`}
+          ` : `<span class="intel-value is-unknown">${t("intel.welfareNone", "Boss 页面暂未披露福利标签")}</span>`}
         </div>
         <div class="intel-item">
-          <span class="intel-label">原始抓取口碑信号</span>
+          <span class="intel-label">${t("intel.label.signals", "原始抓取口碑信号")}</span>
           ${(rawPosTags.length || rawNegTags.length) ? `
             <div class="intel-tags">
               ${rawPosTags.map((t) => `<span class="intel-tag intel-tag-good">${esc(t)}</span>`).join("")}
               ${rawNegTags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}
             </div>
-          ` : `<span class="intel-value is-unknown">${cleanSnippets.length ? `已抓取 ${cleanSnippets.length} 条公开网页片段` : "尚未联网抓取口碑片段"}</span>`}
+          ` : `<span class="intel-value is-unknown">${cleanSnippets.length ? t("intel.signalsFetched", `已抓取 ${cleanSnippets.length} 条公开网页片段`, { n: cleanSnippets.length }) : t("intel.signalsNotFetched", "尚未联网抓取口碑片段")}</span>`}
         </div>
       </div>
 
@@ -2172,12 +2233,12 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
 
       ${intro ? `
         <details class="intel-block">
-          <summary>查看 Boss 公司简介原文</summary>
+          <summary>${t("intel.viewIntro", "查看 Boss 公司简介原文")}</summary>
           <p class="intel-summary">${esc(intro)}</p>
         </details>` : ""}
 
       <div class="intel-block intel-links-block">
-        <span class="intel-label">第三方权威直查 & 原始抓取来源</span>
+        <span class="intel-label">${t("intel.thirdParty", "第三方权威直查 & 原始抓取来源")}</span>
         <div class="intel-links-pills">
           ${INTEL_LINKS.map((l) => {
             const url = l.url(lookup);
@@ -2196,17 +2257,17 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
       <div class="intel-head">
         <div>
           <div class="intel-title-row">
-            <h3 class="intel-head-title">AI 背调提炼报告</h3>
+            <h3 class="intel-head-title">${t("intel.ai.title", "AI 背调提炼报告")}</h3>
             ${isAiReport
-              ? `<span class="source-pill is-ai">AI 已提炼</span>`
-              : `<span class="source-pill is-rule">尚未 AI 提炼</span>`}
+              ? `<span class="source-pill is-ai">${t("intel.ai.pillDone", "AI 已提炼")}</span>`
+              : `<span class="source-pill is-rule">${t("intel.ai.pillPending", "尚未 AI 提炼")}</span>`}
             ${aiIntelMeta ? `<span class="eval-meta-text">${esc(aiIntelMeta)}</span>` : ""}
           </div>
-          <p class="intel-head-meta">仅基于上方原始资料与联网片段独立提炼，绝不改动岗位评分、追问或打招呼语。</p>
+          <p class="intel-head-meta">${t("intel.ai.metaNote", "仅基于上方原始资料与联网片段独立提炼，绝不改动岗位评分、追问或打招呼语。")}</p>
         </div>
         ${llmConfigured
-          ? `<button type="button" class="btn btn-primary btn-xs" id="insp-refresh-intel" ${isIntelRunning ? "disabled" : ""}>${isIntelRunning ? "联网提炼中..." : (isAiReport ? "重新联网背调并 AI 提炼" : "联网背调并 AI 提炼")}</button>`
-          : `<button type="button" class="btn btn-ghost btn-xs" id="insp-intel-goto-ai">配置模型解锁 AI 提炼</button>`}
+          ? `<button type="button" class="btn btn-primary btn-xs" id="insp-refresh-intel" ${isIntelRunning ? "disabled" : ""}>${isIntelRunning ? t("intel.ai.runningBtn", "联网提炼中...") : (isAiReport ? t("intel.ai.rerunBtn", "重新联网背调并 AI 提炼") : t("intel.ai.runBtn", "联网背调并 AI 提炼"))}</button>`
+          : `<button type="button" class="btn btn-ghost btn-xs" id="insp-intel-goto-ai">${t("intel.ai.setupBtn", "配置模型解锁 AI 提炼")}</button>`}
       </div>
 
       <div class="ai-inline-slot" data-ai-slot="intel" ${(!intelTask && !intelReceipt) ? "hidden" : ""}>${intelTask ? renderAiRunBannerHtml(intelTask) : (intelReceipt ? renderAiReceiptBannerHtml(intelReceipt, "intel") : "")}</div>
@@ -2214,40 +2275,40 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
       ${isAiReport ? `
         ${aiRedFlags.length ? `
           <div class="intel-risk-banner">
-            <span class="intel-risk-title">AI 避雷提示</span>
+            <span class="intel-risk-title">${t("intel.ai.redFlags", "AI 避雷提示")}</span>
             <div class="intel-tags">${aiRedFlags.map((t) => `<span class="intel-tag intel-tag-bad">${esc(t)}</span>`).join("")}</div>
           </div>` : ""}
 
         <div class="intel-grid">
           <div class="intel-item intel-item-wide">
-            <span class="intel-label">主营业务与核心产品（AI 提炼）</span>
+            <span class="intel-label">${t("intel.ai.label.business", "主营业务与核心产品（AI 提炼）")}</span>
             ${intelValueHtml(aiBusiness)}
           </div>
           <div class="intel-item">
-            <span class="intel-label">盈利 / 融资研判</span>
+            <span class="intel-label">${t("intel.ai.label.profit", "盈利 / 融资研判")}</span>
             ${intelValueHtml(aiProfit)}
           </div>
           <div class="intel-item">
-            <span class="intel-label">团队与参保研判</span>
+            <span class="intel-label">${t("intel.ai.label.team", "团队与参保研判")}</span>
             ${intelValueHtml(aiTeam)}
           </div>
           <div class="intel-item">
-            <span class="intel-label">双休与福利研判</span>
+            <span class="intel-label">${t("intel.ai.label.welfare", "双休与福利研判")}</span>
             ${intelValueHtml(aiWelfareCombined)}
           </div>
           <div class="intel-item">
-            <span class="intel-label">口碑亮点</span>
-            ${aiHighlights.length ? intelTagsHtml(aiHighlights, "intel-tag-good") : `<span class="intel-value is-unknown">暂无明确正面亮点</span>`}
+            <span class="intel-label">${t("intel.ai.label.highlights", "口碑亮点")}</span>
+            ${aiHighlights.length ? intelTagsHtml(aiHighlights, "intel-tag-good") : `<span class="intel-value is-unknown">${t("intel.ai.highlightsNone", "暂无明确正面亮点")}</span>`}
           </div>
         </div>
 
         ${cleanSources.length ? `
           <div class="intel-block intel-links-block">
-            <span class="intel-label">AI 引用核验来源（${cleanSources.length} 条）</span>
+            <span class="intel-label">${t("intel.ai.sources", `AI 引用核验来源（${cleanSources.length} 条）`, { n: cleanSources.length })}</span>
             <div class="intel-sources-list">${intelSourceLinksHtml(cleanSources, [])}</div>
           </div>` : ""}
       ` : `
-        <p class="muted" style="margin:0;">点击右上角「联网背调并 AI 提炼」，只为当前企业抓取公开信息并用 AI 总结主营、双休福利与避雷提示，不会重新跑岗位评分或覆盖打招呼语。</p>
+        <p class="muted" style="margin:0;">${t("intel.ai.emptyCta", "点击右上角「联网背调并 AI 提炼」，只为当前企业抓取公开信息并用 AI 总结主营、双休福利与避雷提示，不会重新跑岗位评分或覆盖打招呼语。")}</p>
       `}
     </section>
   `;
@@ -2255,7 +2316,7 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
 
 async function renderInspector(fetchFresh = false) {
   if (!state.selectedJobId) {
-    els.jobInspectorPane.innerHTML = `<div class="empty-state">在左侧选择一个岗位，即可查看匹配摘要、打招呼与企业背调。</div>`;
+    els.jobInspectorPane.innerHTML = `<div class="empty-state">${t("inspector.emptySelect", "在左侧选择一个岗位，即可查看匹配摘要、打招呼与企业背调。")}</div>`;
     return;
   }
 
@@ -2266,7 +2327,7 @@ async function renderInspector(fetchFresh = false) {
       state.selectedJobId = visibleJobs[0].id;
       job = visibleJobs[0];
     } else {
-      els.jobInspectorPane.innerHTML = `<div class="empty-state">当前分类下暂无岗位。</div>`;
+      els.jobInspectorPane.innerHTML = `<div class="empty-state">${t("inspector.emptyTab", "当前分类下暂无岗位。")}</div>`;
       return;
     }
   }
@@ -2290,7 +2351,7 @@ async function renderInspector(fetchFresh = false) {
   const llmConfigured = Boolean(state.data?.llmConfigured);
   const profilePool = tracks.length
     ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
-    : [{ id: getPrimaryProfileId(), name: "主力账号" }];
+    : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }];
   const preferredProfile = pickBestProfileForJob(job, tracks, profilePool);
 
   const matchObj = job.match || {};
@@ -2298,7 +2359,7 @@ async function renderInspector(fetchFresh = false) {
   const aiScore = matchObj.ai_score ?? job.match_score ?? 0;
   const ruleScore = matchObj.rule_score != null ? Number(matchObj.rule_score) : (!aiEnriched ? Number(job.match_score ?? 0) : null);
   const scoreDelta = aiEnriched && ruleScore != null ? (Number(aiScore) - ruleScore) : null;
-  const aiVerdict = matchObj.ai_verdict || job.ai_verdict || matchObj.advice_label || ADVICE_LABELS[job.apply_advice || matchObj.apply_advice] || "匹配良好";
+  const aiVerdict = matchObj.ai_verdict || job.ai_verdict || matchObj.advice_label || adviceLabel(job.apply_advice || matchObj.apply_advice) || t("advice.REVISE_FIRST", "匹配良好");
   const aiReason = matchObj.ai_match_reason || job.ai_match_reason || matchObj.advice_summary || "";
   const ruleHits = (Array.isArray(matchObj.matched_keywords) ? matchObj.matched_keywords : []).filter(Boolean);
   const aiHits = (Array.isArray(matchObj.matched_points) && matchObj.matched_points.length ? matchObj.matched_points : (Array.isArray(matchObj.ai_hits) ? matchObj.ai_hits : [])) || [];
@@ -2306,8 +2367,8 @@ async function renderInspector(fetchFresh = false) {
   const concerns = (Array.isArray(matchObj.gap_points) && matchObj.gap_points.length ? matchObj.gap_points : (Array.isArray(matchObj.ai_concerns) ? matchObj.ai_concerns : matchObj.missing_must_haves)) || [];
   const eligibility = matchObj.eligibility || {};
   const gateText = eligibility.eligible === false
-    ? `硬门槛未过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`
-    : `硬门槛通过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`;
+    ? t("insp.gateFail", `硬门槛未过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`, { badge: eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : "" })
+    : t("insp.gatePass", `硬门槛通过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`, { badge: eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : "" });
   const probeQuestions = (Array.isArray(matchObj.ai_probe_questions) ? matchObj.ai_probe_questions : [])
     .map((q) => String(q || "").trim()).filter(Boolean);
   const quickGreetings = getUserQuickGreetings();
@@ -2340,8 +2401,8 @@ async function renderInspector(fetchFresh = false) {
   // 未配置 AI 模型时绝不展示系统模板：输入框保持空白手写区。
   const greetingText = llmConfigured ? (job.custom_greeting || "") : "";
   const greetingPlaceholder = llmConfigured
-    ? "点击「AI 生成」按 JD 生成专属招呼语，也可直接手写"
-    : "输入打招呼内容，或点击上方你的个人常用语；配置 AI 模型后可按 JD 自动生成";
+    ? t("greet.placeholderAi", "点击「AI 生成」按 JD 生成专属招呼语，也可直接手写")
+    : t("greet.placeholderManual", "输入打招呼内容，或点击上方你的个人常用语；配置 AI 模型后可按 JD 自动生成");
   const aiModelLabel = matchObj.ai_model || (aiEnriched ? (settings.llm_model || "") : "");
   const aiTimeLabel = fmtShortClock(matchObj.ai_updated_at);
   const aiElapsedLabel = formatElapsedSec(matchObj.ai_elapsed_ms);
@@ -2362,8 +2423,8 @@ async function renderInspector(fetchFresh = false) {
   const greetingSourceTag = !greetingText
     ? ""
     : (greetAiGenerated
-      ? `<span class="source-pill is-ai" id="insp-greeting-source" title="${esc(greetAiMeta || "AI 定制招呼语")}">AI 定制${greetAiMeta ? ` · ${esc(fmtShortClock(matchObj.ai_greeting_updated_at) || "")}` : ""}</span>`
-      : `<span class="source-pill is-rule" id="insp-greeting-source">规则草稿</span>`);
+      ? `<span class="source-pill is-ai" id="insp-greeting-source" title="${esc(greetAiMeta || t("greet.sourceAiTitle", "AI 定制招呼语"))}">${t("greet.sourceAi", "AI 定制")}${greetAiMeta ? ` · ${esc(fmtShortClock(matchObj.ai_greeting_updated_at) || "")}` : ""}</span>`
+      : `<span class="source-pill is-rule" id="insp-greeting-source">${t("greet.sourceRule", "规则草稿")}</span>`);
   const allSkillHighlightWords = [...aiHits, ...ruleHits];
   const jdParsed = formatStructuredJdHtml(job.jd_text, allSkillHighlightWords);
   const isJdExpanded = state.expandedJdIds.has(job.id);
@@ -2373,27 +2434,27 @@ async function renderInspector(fetchFresh = false) {
       <div>
         <h2 class="inspector-title">${esc(job.job_title)} · ${esc(job.company_name)}</h2>
         <p class="inspector-sub">
-          <span class="salary">${esc(job.salary_range || "薪资面议")}</span> · ${esc(job.experience_req || "经验不限")} · ${esc(job.education_req || "学历不限")} · ${esc(job.scale || "规模未知")} · ${esc(job.recruiter_title || "HR")}（${esc(job.recruiter_active || "近期活跃")}）
+          <span class="salary">${esc(job.salary_range || t("insp.salaryNA", "薪资面议"))}</span> · ${esc(job.experience_req || t("insp.expAny", "经验不限"))} · ${esc(job.education_req || t("insp.eduAny", "学历不限"))} · ${esc(job.scale || t("insp.scaleUnknown", "规模未知"))} · ${esc(job.recruiter_title || t("insp.hrTitle", "HR"))}（${esc(job.recruiter_active || t("insp.hrActive", "近期活跃"))}）
         </p>
       </div>
       <div class="inspector-controls">
-        <button type="button" class="btn ${job.is_favorite ? "btn-fav-active" : "btn-secondary"} btn-xs" id="insp-fav-btn">${job.is_favorite ? "已收藏" : "收藏"}</button>
-        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-chrome" title="用本机 Google Chrome 打开岗位原页">打开原页</button>
-        <button type="button" class="btn btn-ghost btn-xs" id="insp-open-page" title="用已登录的 Ego 浏览器打开岗位原页">Ego 打开</button>
-        ${job.filter_status === "FILTERED" ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-restore-btn">放回</button>` : `<button type="button" class="btn btn-ghost btn-xs" id="insp-filter-out-btn">移入杂岗</button>`}
-        <button type="button" class="btn btn-ghost btn-xs" id="insp-ban-btn">拉黑公司</button>
-        ${alreadyContacted ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-open-followup">连续沟通</button>` : ""}
+        <button type="button" class="btn ${job.is_favorite ? "btn-fav-active" : "btn-secondary"} btn-xs" id="insp-fav-btn">${job.is_favorite ? t("action.favBtnActive", "已收藏") : t("action.favBtnIdle", "收藏")}</button>
+        <button type="button" class="btn btn-secondary btn-xs" id="insp-open-chrome" title="${esc(t("insp.openPageTitle", "用本机 Google Chrome 打开岗位原页"))}">${t("insp.openPage", "打开原页")}</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="insp-open-page" title="${esc(t("insp.egoOpenTitle", "用已登录的 Ego 浏览器打开岗位原页"))}">${t("insp.egoOpen", "Ego 打开")}</button>
+        ${job.filter_status === "FILTERED" ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-restore-btn">${t("insp.restore", "放回")}</button>` : `<button type="button" class="btn btn-ghost btn-xs" id="insp-filter-out-btn">${t("insp.filterOut", "移入杂岗")}</button>`}
+        <button type="button" class="btn btn-ghost btn-xs" id="insp-ban-btn">${t("insp.ban", "拉黑公司")}</button>
+        ${alreadyContacted ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-open-followup">${t("insp.followup", "连续沟通")}</button>` : ""}
       </div>
     </div>
 
-    ${job.filter_status === "FILTERED" ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>已过滤原因：</strong>${esc(job.filter_reason || "非目标岗位")}</span></div>` : ""}
-    ${job.blacklisted ? `<div class="conflict-alert">黑名单公司拦截：${esc(job.blacklisted.company_name)}（${esc(job.blacklisted.reason)}）</div>` : ""}
-    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>防重复提示：</strong>${CONTACTED_STATUSES.has(job.status) ? "该岗位已处于「" + esc(STATUS_LABELS[job.status] || job.status) + "」" : "该公司此前已用 " + esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)) + " 沟通过（" + esc((sameAccountHistory?.created_at || "").slice(0, 10)) + "）"}；再次点击会先拦截确认。</span></div>` : ""}
-    ${crossPlatformHistory.length > 0 ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>跨平台防重复提示：</strong>该公司此前已在 <strong>${esc(crossPlatNames.join("、"))}</strong> 投递过；点击打招呼将先弹窗拦截确认。</span></div>` : ""}
+    ${job.filter_status === "FILTERED" ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>${t("insp.filterReason", "已过滤原因：")}</strong>${esc(job.filter_reason || t("insp.filterReasonDefault", "非目标岗位"))}</span></div>` : ""}
+    ${job.blacklisted ? `<div class="conflict-alert">${t("insp.blacklistBlock", `黑名单公司拦截：${esc(job.blacklisted.company_name)}（${esc(job.blacklisted.reason)}）`, { company: esc(job.blacklisted.company_name), reason: esc(job.blacklisted.reason) })}</div>` : ""}
+    ${alreadyContacted ? `<div class="alert-strip alert-info" style="border-radius:8px;"><span><strong>${t("insp.dedupeLabel", "防重复提示：")}</strong>${CONTACTED_STATUSES.has(job.status) ? t("insp.dedupeStatus", `该岗位已处于「${esc(statusLabel(job.status))}」`, { status: esc(statusLabel(job.status)) }) : t("insp.dedupeAccount", `该公司此前已用 ${esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile))} 沟通过（${esc((sameAccountHistory?.created_at || "").slice(0, 10))}）`, { account: esc(profileDisplayName(sameAccountHistory?.profile_id || preferredProfile)), date: esc((sameAccountHistory?.created_at || "").slice(0, 10)) })}${t("insp.dedupeSuffix", "；再次点击会先拦截确认。")}</span></div>` : ""}
+    ${crossPlatformHistory.length > 0 ? `<div class="alert-strip alert-warn" style="border-radius:8px;"><span><strong>${t("insp.crossPlatLabel", "跨平台防重复提示：")}</strong>${t("insp.crossPlatBody", `该公司此前已在 <strong>${esc(crossPlatNames.join("、"))}</strong> 投递过；点击打招呼将先弹窗拦截确认。`, { platforms: esc(crossPlatNames.join("、")) })}</span></div>` : ""}
 
-    <div class="inspector-tabs" role="tablist" aria-label="岗位详情切换">
-      <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">岗位与打招呼<span id="itab-match-run-dot" class="tab-run-dot" ${(!isAnalysisRunning && !isGreetingRunning) ? "hidden" : ""} title="后台正在执行 AI 分析或生成招呼语"></span></button>
-      <button type="button" role="tab" id="itab-intel" aria-selected="${state.inspectorTab === "intel"}">企业背调${isIntelAiReady ? `<span class="tab-ai-dot" title="已由 AI 提炼企业背调">AI</span>` : ""}<span id="itab-intel-run-dot" class="tab-run-dot" ${!isIntelRunning ? "hidden" : ""} title="后台正在执行企业背调"></span></button>
+    <div class="inspector-tabs" role="tablist" aria-label="${esc(t("insp.tabs.aria", "岗位详情切换"))}">
+      <button type="button" role="tab" id="itab-match" aria-selected="${state.inspectorTab === "match"}">${t("insp.tabs.job", "岗位与打招呼")}<span id="itab-match-run-dot" class="tab-run-dot" ${(!isAnalysisRunning && !isGreetingRunning) ? "hidden" : ""} title="${esc(t("insp.tabMatchDot", "后台正在执行 AI 分析或生成招呼语"))}"></span></button>
+      <button type="button" role="tab" id="itab-intel" aria-selected="${state.inspectorTab === "intel"}">${t("insp.tabs.intel", "企业背调")}${isIntelAiReady ? `<span class="tab-ai-dot" title="${esc(t("insp.tabAiDot", "已由 AI 提炼企业背调"))}">AI</span>` : ""}<span id="itab-intel-run-dot" class="tab-run-dot" ${!isIntelRunning ? "hidden" : ""} title="${esc(t("insp.tabIntelDot", "后台正在执行企业背调"))}"></span></button>
     </div>
 
     <div role="tabpanel" aria-labelledby="itab-match" ${state.inspectorTab === "match" ? "" : "hidden"}>
@@ -2402,34 +2463,34 @@ async function renderInspector(fetchFresh = false) {
         <section id="insp-eval-card" class="surface-box insp-eval-card">
           <div class="insp-eval-head">
             <div class="insp-eval-title-wrap">
-              ${ruleScore != null ? `<span class="eval-score-num is-rule">${esc(ruleScore)}<small>分</small></span>` : ""}
+              ${ruleScore != null ? `<span class="eval-score-num is-rule">${esc(ruleScore)}<small>${t("insp.scorePoint", "分")}</small></span>` : ""}
               <strong class="eval-verdict">${esc(gateText)}</strong>
-              <span class="source-pill is-rule">规则初筛（原始）</span>
+              <span class="source-pill is-rule">${t("insp.pill.rule", "规则初筛（原始）")}</span>
             </div>
             <div class="match-summary-side">
               ${llmConfigured
-                ? `<button type="button" class="btn ${aiEnriched ? "btn-secondary" : "btn-primary"} btn-xs" id="insp-ai-analyze" ${isAnalysisRunning ? "disabled" : ""} title="只做 AI 深度评分与 3 条针对性追问，支持与企业背调/打招呼并发执行">${isAnalysisRunning ? "分析中..." : (aiEnriched ? "AI 重新分析" : "AI 深度分析")}</button>`
-                : `<button type="button" class="btn btn-ghost btn-xs" id="insp-goto-ai-settings">配置模型解锁 AI 分析</button>`}
+                ? `<button type="button" class="btn ${aiEnriched ? "btn-secondary" : "btn-primary"} btn-xs" id="insp-ai-analyze" ${isAnalysisRunning ? "disabled" : ""} title="${esc(t("insp.analyzeTitle", "只做 AI 深度评分与 3 条针对性追问，支持与企业背调/打招呼并发执行"))}">${isAnalysisRunning ? t("insp.analyzing", "分析中...") : (aiEnriched ? t("insp.reanalyze", "AI 重新分析") : t("insp.analyze", "AI 深度分析"))}</button>`
+                : `<button type="button" class="btn btn-ghost btn-xs" id="insp-goto-ai-settings">${t("insp.gotoAi", "配置模型解锁 AI 分析")}</button>`}
             </div>
           </div>
 
           ${ruleHits.length ? `
             <div class="eval-chip-row">
-              <span class="eval-chip-label">初筛命中</span>
+              <span class="eval-chip-label">${t("insp.ruleHits", "初筛命中")}</span>
               <div class="eval-chips">${ruleHits.map((h) => `<span class="eval-chip is-hit">${esc(h)}</span>`).join("")}</div>
             </div>` : ""}
 
           ${hasHome ? `
             <div class="eval-commute-row">
               <div class="eval-commute-info">
-                <span class="eval-commute-tag">通勤</span>
-                <span class="eval-commute-addr">${esc(job.work_address || job.area_district || "暂未获取详细街道")}</span>
-                <span class="eval-commute-val ${commute.status === "DONE" ? "is-ready" : ""}">${esc(commute.status === "DONE" ? commute.summary : (commute.summary || "尚未测算"))}</span>
+                <span class="eval-commute-tag">${t("insp.commuteTag", "通勤")}</span>
+                <span class="eval-commute-addr">${esc(job.work_address || job.area_district || t("insp.commuteNoAddr", "暂未获取详细街道"))}</span>
+                <span class="eval-commute-val ${commute.status === "DONE" ? "is-ready" : ""}">${esc(commute.status === "DONE" ? commute.summary : (commute.summary || t("insp.commuteNotCalced", "尚未测算")))}</span>
               </div>
               <div class="commute-actions">
-                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.amapUrl)}" data-open-https="${esc(mapLinks.amapUrl)}" target="_blank" rel="noopener noreferrer" title="用高德地图查看实时路线">高德路线 ↗</a>` : ""}
-                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.baiduUrl)}" data-open-https="${esc(mapLinks.baiduUrl)}" target="_blank" rel="noopener noreferrer" title="用百度地图查看实时路线">百度路线 ↗</a>` : ""}
-                <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" title="${hasAmapKey ? "通过高德官方 API 0.3 秒测算通勤耗时" : "需在偏好设置填写免费高德 Web 服务 Key 才可自动测算"}">测算通勤</button>
+                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.amapUrl)}" data-open-https="${esc(mapLinks.amapUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(t("insp.amapRouteTitle", "用高德地图查看实时路线"))}">${t("insp.amapRoute", "高德路线 ↗")}</a>` : ""}
+                ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.baiduUrl)}" data-open-https="${esc(mapLinks.baiduUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(t("insp.baiduRouteTitle", "用百度地图查看实时路线"))}">${t("insp.baiduRoute", "百度路线 ↗")}</a>` : ""}
+                <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" title="${hasAmapKey ? esc(t("insp.calcCommuteTitleAmap", "通过高德官方 API 0.3 秒测算通勤耗时")) : esc(t("insp.calcCommuteTitleNoKey", "需在偏好设置填写免费高德 Web 服务 Key 才可自动测算"))}">${t("insp.calcCommute", "测算通勤")}</button>
               </div>
             </div>
             <div id="insp-commute-hint" class="commute-inline-hint" hidden></div>` : ""}
@@ -2441,13 +2502,13 @@ async function renderInspector(fetchFresh = false) {
           ${aiEnriched ? `
             <div class="insp-eval-head">
               <div class="insp-eval-title-wrap">
-                <span class="eval-score-num is-ai">${esc(aiScore)}<small>分</small></span>
+                <span class="eval-score-num is-ai">${esc(aiScore)}<small>${t("insp.scorePoint", "分")}</small></span>
                 <strong class="eval-verdict">${esc(aiVerdict)}</strong>
-                <span class="source-pill is-ai">AI 深度分析</span>
-                ${scoreDelta != null ? `<span class="delta-pill ${scoreDelta >= 0 ? "is-up" : "is-down"}">较初筛 ${scoreDelta >= 0 ? `+${scoreDelta}` : scoreDelta}</span>` : ""}
+                <span class="source-pill is-ai">${t("insp.aiPill", "AI 深度分析")}</span>
+                ${scoreDelta != null ? `<span class="delta-pill ${scoreDelta >= 0 ? "is-up" : "is-down"}">${scoreDelta >= 0 ? t("insp.deltaUp", `较初筛 +${scoreDelta}`, { d: scoreDelta }) : t("insp.deltaDown", `较初筛 ${scoreDelta}`, { d: scoreDelta })}</span>` : ""}
                 ${(aiModelLabel || aiTimeLabel) ? `<span class="eval-meta-text">${esc([aiModelLabel, aiElapsedLabel, aiTimeLabel].filter(Boolean).join(" · "))}</span>` : ""}
               </div>
-              ${llmConfigured ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-ai-reanalyze" ${isAnalysisRunning ? "disabled" : ""}>${isAnalysisRunning ? "分析中..." : "重新分析"}</button>` : ""}
+              ${llmConfigured ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-ai-reanalyze" ${isAnalysisRunning ? "disabled" : ""}>${isAnalysisRunning ? t("insp.analyzing", "分析中...") : t("insp.reanalyzeOnly", "重新分析")}</button>` : ""}
             </div>
 
             ${aiReason ? `<p class="eval-ai-reason">${esc(aiReason)}</p>` : ""}
@@ -2456,12 +2517,12 @@ async function renderInspector(fetchFresh = false) {
               <div class="eval-chips-block">
                 ${aiHits.length ? `
                   <div class="eval-chip-row">
-                    <span class="eval-chip-label is-ai">AI 命中</span>
+                    <span class="eval-chip-label is-ai">${t("insp.aiHits", "AI 命中")}</span>
                     <div class="eval-chips">${aiHits.map((h) => `<span class="eval-chip is-ai-hit">${esc(h)}</span>`).join("")}</div>
                   </div>` : ""}
                 ${concerns.length ? `
                   <div class="eval-chip-row">
-                    <span class="eval-chip-label is-warn">AI 关注</span>
+                    <span class="eval-chip-label is-warn">${t("insp.aiWatch", "AI 关注")}</span>
                     <div class="eval-chips">${concerns.map((c) => `<span class="eval-chip is-warn">${esc(c)}</span>`).join("")}</div>
                   </div>` : ""}
               </div>` : ""}
@@ -2469,14 +2530,14 @@ async function renderInspector(fetchFresh = false) {
             ${probeQuestions.length ? `
               <div class="ai-probes-sub" id="insp-probe-card">
                 <div class="section-head">
-                  <span class="eval-chip-label is-ai">AI 针对性追问（${probeQuestions.length} 条）</span>
-                  <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">复制全部</button>
+                  <span class="eval-chip-label is-ai">${t("insp.probes", `AI 针对性追问（${probeQuestions.length} 条）`, { n: probeQuestions.length })}</span>
+                  <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">${t("insp.copyAll", "复制全部")}</button>
                 </div>
                 <ol class="probe-list-cards" id="insp-probe-text">${probeQuestions.map((q, idx) => `
                   <li class="probe-card-item">
                     <span class="probe-idx">${idx + 1}</span>
                     <span class="probe-text">${esc(q)}</span>
-                    <button type="button" class="btn btn-ghost btn-xs probe-copy-one" data-copy-probe-idx="${idx}">复制</button>
+                    <button type="button" class="btn btn-ghost btn-xs probe-copy-one" data-copy-probe-idx="${idx}">${t("insp.copy", "复制")}</button>
                   </li>`).join("")}</ol>
               </div>` : ""}
 
@@ -2484,10 +2545,10 @@ async function renderInspector(fetchFresh = false) {
           ` : `
             <div class="insp-ai-empty-row">
               <div class="insp-ai-empty-copy">
-                <span class="source-pill is-ai">AI 深度分析</span>
-                <span class="muted">尚未生成 · 独立产出 AI 客观评分、匹配关注点与 3 条针对性追问（支持与背调/招呼语并发执行）</span>
+                <span class="source-pill is-ai">${t("insp.aiPill", "AI 深度分析")}</span>
+                <span class="muted">${t("insp.aiEmptyHint", "尚未生成 · 独立产出 AI 客观评分、匹配关注点与 3 条针对性追问（支持与背调/招呼语并发执行）")}</span>
               </div>
-              ${llmConfigured ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-probe-gen-btn" ${isAnalysisRunning ? "disabled" : ""}>${isAnalysisRunning ? "分析中..." : "立即分析"}</button>` : ""}
+              ${llmConfigured ? `<button type="button" class="btn btn-secondary btn-xs" id="insp-probe-gen-btn" ${isAnalysisRunning ? "disabled" : ""}>${isAnalysisRunning ? t("insp.analyzing", "分析中...") : t("insp.probeGen", "立即分析")}</button>` : ""}
             </div>
           `}
         </section>
@@ -2496,15 +2557,15 @@ async function renderInspector(fetchFresh = false) {
         <section id="insp-greet-card" class="greet-action-card ${updatedSet.has("greeting") ? "ai-just-updated" : ""}">
           <div class="greet-card-head">
             <span class="greet-card-title">
-              <span>打招呼</span>
-              <span class="muted" style="font-weight:500;">(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)</span>
+              <span>${t("greet.title", "打招呼")}</span>
+              <span class="muted" style="font-weight:500;">${t("greet.len", `(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)`, { n: greetingText.length })}</span>
               ${greetingSourceTag}
             </span>
             ${llmConfigured ? `
             <div class="greet-card-actions">
-              ${hasPrevGreeting ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-undo-greeting" title="恢复 AI 生成前的上一版招呼语">撤回上一版</button>` : ""}
-              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isGreetingRunning ? "disabled" : ""} title="只用 AI 重写 120 字内招呼语，支持与其他 AI 任务并发执行">${isGreetingRunning ? "生成中..." : (greetingText ? "AI 换一版" : "AI 生成")}</button>
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">复制</button>
+              ${hasPrevGreeting ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-undo-greeting" title="${esc(t("greet.undoTitle", "恢复 AI 生成前的上一版招呼语"))}">${t("greet.undo", "撤回上一版")}</button>` : ""}
+              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isGreetingRunning ? "disabled" : ""} title="${esc(t("greet.regenTitle", "只用 AI 重写 120 字内招呼语，支持与其他 AI 任务并发执行"))}">${isGreetingRunning ? t("greet.regenBusy", "生成中...") : (greetingText ? t("greet.regenAgain", "AI 换一版") : t("greet.regenNew", "AI 生成"))}</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">${t("insp.copy", "复制")}</button>
             </div>` : ""}
           </div>
 
@@ -2512,14 +2573,14 @@ async function renderInspector(fetchFresh = false) {
 
           ${!llmConfigured ? (quickGreetings.length
             ? `<div class="quick-greetings">${quickGreetings.map((t, i) => `<button type="button" class="btn btn-secondary btn-xs" data-quick-greeting="${i}">${esc(t)}</button>`).join("")}</div>`
-            : `<div class="inline-note"><span>去设置保存个人常用语 / 配置 AI 模型</span><button type="button" class="btn-text" id="insp-goto-greeting-settings">前往设置</button></div>`) : ""}
+            : `<div class="inline-note"><span>${t("greet.quickNote", "去设置保存个人常用语 / 配置 AI 模型")}</span><button type="button" class="btn-text" id="insp-goto-greeting-settings">${t("greet.gotoSettings", "前往设置")}</button></div>`) : ""}
 
           <textarea id="insp-greeting" class="greet-textarea" rows="3" maxlength="120" placeholder="${esc(greetingPlaceholder)}">${esc(greetingText)}</textarea>
 
           <div class="greet-footer">
             <div class="greet-options">
               <label class="inline-ctrl">
-                <span>账号</span>
+                <span>${t("greet.account", "账号")}</span>
                 <select id="insp-profile-select" class="input-compact">
                   ${profilePool.map((p) => {
                     const tr = tracks.find((t) => t.profile_id === p.id);
@@ -2531,39 +2592,39 @@ async function renderInspector(fetchFresh = false) {
 
               <label class="check-label" for="insp-send-img-chk">
                 <input type="checkbox" id="insp-send-img-chk" ${defaultSendImg ? "checked" : ""} ${resumeImg.exists ? "" : "disabled"}>
-                <span>附图片简历</span>
+                <span>${t("greet.sendImg", "附图片简历")}</span>
               </label>
               ${resumeImg.exists
-                ? `<button type="button" class="btn-text" id="insp-preview-img-btn">预览</button>`
-                : `<button type="button" class="btn-text" id="insp-goto-resume-upload">上传简历图</button>`}
+                ? `<button type="button" class="btn-text" id="insp-preview-img-btn">${t("insp.preview", "预览")}</button>`
+                : `<button type="button" class="btn-text" id="insp-goto-resume-upload">${t("greet.uploadResume", "上传简历图")}</button>`}
 
-              <label class="check-label" for="insp-auto-send-chk" title="取消勾选则只填好内容停在聊天页，由你亲自发送">
+              <label class="check-label" for="insp-auto-send-chk" title="${esc(t("greet.autoSendTitle", "取消勾选则只填好内容停在聊天页，由你亲自发送"))}">
                 <input type="checkbox" id="insp-auto-send-chk" ${defaultAutoSend ? "checked" : ""}>
-                <span>自动发送</span>
+                <span>${t("greet.autoSend", "自动发送")}</span>
               </label>
             </div>
 
             <div class="greet-cta-group">
               ${(alreadyContacted && imgDeliveryState !== "SENT" && resumeImg.exists)
-                ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-send-img-only" ${job.blacklisted ? "disabled" : ""}>补发图片简历</button>`
+                ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-send-img-only" ${job.blacklisted ? "disabled" : ""}>${t("greet.sendImgOnly", "补发图片简历")}</button>`
                 : ""}
-              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>一键打招呼</button>
+              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>${t("greet.deliver", "一键打招呼")}</button>
             </div>
           </div>
 
-          ${imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。</p>` : ""}
+          ${imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">${t("greet.imgPending", "上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。")}</p>` : ""}
         </section>
 
         <!-- 卡片 4：结构化岗位 JD 与备注 -->
         <section id="insp-jd-card" class="surface-box insp-jd-card">
           <div class="section-head">
             <div class="jd-head-left">
-              <h3>岗位 JD</h3>
-              ${allSkillHighlightWords.length ? `<span class="muted jd-hl-hint">已高亮命中词</span>` : ""}
+              <h3>${t("jd.title", "岗位 JD")}</h3>
+              ${allSkillHighlightWords.length ? `<span class="muted jd-hl-hint">${t("jd.hlHint", "已高亮命中词")}</span>` : ""}
             </div>
             <div class="jd-head-right">
               <span class="muted">${esc(job.matched_query || "")}${job.updated_at ? ` · ${esc(fmtTime(job.updated_at))}` : ""}</span>
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-jd">复制 JD</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-jd">${t("jd.copy", "复制 JD")}</button>
             </div>
           </div>
           <div id="insp-jd-body" class="jd-structured ${jdParsed.isLong && !isJdExpanded ? "is-collapsed" : ""}">
@@ -2571,11 +2632,11 @@ async function renderInspector(fetchFresh = false) {
           </div>
           ${jdParsed.isLong ? `
             <div class="jd-expand-row">
-              <button type="button" class="btn btn-ghost btn-xs" id="insp-toggle-jd">${isJdExpanded ? "收起 JD ▴" : `展开完整 JD（共 ${jdParsed.itemCount} 条）▾`}</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="insp-toggle-jd">${isJdExpanded ? t("jd.collapse", "收起 JD ▴") : t("jd.expand", `展开完整 JD（共 ${jdParsed.itemCount} 条）▾`, { n: jdParsed.itemCount })}</button>
             </div>` : ""}
           <div class="jd-notes-row">
-            <input type="text" id="insp-notes" placeholder="随手记一句跟进备注..." value="${esc(job.notes || "")}">
-            <button type="button" class="btn btn-secondary btn-xs" id="insp-save-notes" style="flex:none;">保存备注</button>
+            <input type="text" id="insp-notes" placeholder="${esc(t("jd.notesPlaceholder", "随手记一句跟进备注..."))}" value="${esc(job.notes || "")}">
+            <button type="button" class="btn btn-secondary btn-xs" id="insp-save-notes" style="flex:none;">${t("jd.saveNotes", "保存备注")}</button>
           </div>
         </section>
       </div>
@@ -2615,15 +2676,15 @@ async function renderInspector(fetchFresh = false) {
 
   const updateDeliverBtnText = () => {
     if (alreadyContacted) {
-      mainDeliverBtn.textContent = "再次打招呼";
+      mainDeliverBtn.textContent = t("greet.deliverAgain", "再次打招呼");
       return;
     }
     if (!autoSendChk.checked) {
-      mainDeliverBtn.textContent = "跳转聊天页（预填内容）";
+      mainDeliverBtn.textContent = t("greet.deliverPrefill", "跳转聊天页（预填内容）");
     } else if (sendImgChk.checked && resumeImg.exists) {
-      mainDeliverBtn.textContent = "一键打招呼（附图片简历）";
+      mainDeliverBtn.textContent = t("greet.deliverImg", "一键打招呼（附图片简历）");
     } else {
-      mainDeliverBtn.textContent = "一键打招呼";
+      mainDeliverBtn.textContent = t("greet.deliver", "一键打招呼");
     }
   };
   sendImgChk.addEventListener("change", updateDeliverBtnText);
@@ -2635,7 +2696,7 @@ async function renderInspector(fetchFresh = false) {
     const srcPill = document.getElementById("insp-greeting-source");
     if (srcPill) {
       srcPill.className = "source-pill is-manual";
-      srcPill.textContent = "手动编辑";
+      srcPill.textContent = t("greet.sourceManual", "手动编辑");
     }
   });
 
@@ -2676,11 +2737,11 @@ async function renderInspector(fetchFresh = false) {
     if (expanded) {
       state.expandedJdIds.delete(job.id);
       bodyEl.classList.add("is-collapsed");
-      btnEl.textContent = `展开完整 JD（共 ${jdParsed.itemCount} 条）▾`;
+      btnEl.textContent = t("jd.expand", `展开完整 JD（共 ${jdParsed.itemCount} 条）▾`, { n: jdParsed.itemCount });
     } else {
       state.expandedJdIds.add(job.id);
       bodyEl.classList.remove("is-collapsed");
-      btnEl.textContent = "收起 JD ▴";
+      btnEl.textContent = t("jd.collapse", "收起 JD ▴");
     }
   });
   document.getElementById("insp-copy-jd")?.addEventListener("click", async () => {
@@ -2688,10 +2749,10 @@ async function renderInspector(fetchFresh = false) {
       await navigator.clipboard.writeText(job.jd_text || "");
       const btn = document.getElementById("insp-copy-jd");
       if (btn) {
-        btn.textContent = "已复制";
-        setTimeout(() => { btn.textContent = "复制 JD"; }, 1200);
+        btn.textContent = t("common.copied", "已复制");
+        setTimeout(() => { btn.textContent = t("jd.copy", "复制 JD"); }, 1200);
       }
-      els.liveLogLatest.textContent = "已复制岗位 JD 到剪贴板";
+      els.liveLogLatest.textContent = t("action.copyJd", "已复制岗位 JD 到剪贴板");
     } catch {}
   });
 
@@ -2712,28 +2773,28 @@ async function renderInspector(fetchFresh = false) {
       const probeGenBtn = document.getElementById("insp-probe-gen-btn");
       if (analyzeBtn) {
         analyzeBtn.disabled = busy;
-        analyzeBtn.textContent = busy ? "分析中..." : (aiEnriched ? "AI 重新分析" : "AI 深度分析");
+        analyzeBtn.textContent = busy ? t("insp.analyzing", "分析中...") : (aiEnriched ? t("insp.reanalyze", "AI 重新分析") : t("insp.analyze", "AI 深度分析"));
       }
       if (reanalyzeBtn) {
         reanalyzeBtn.disabled = busy;
-        reanalyzeBtn.textContent = busy ? "分析中..." : "重新分析";
+        reanalyzeBtn.textContent = busy ? t("insp.analyzing", "分析中...") : t("insp.reanalyzeOnly", "重新分析");
       }
       if (probeGenBtn) {
         probeGenBtn.disabled = busy;
-        probeGenBtn.textContent = busy ? "分析中..." : "立即分析";
+        probeGenBtn.textContent = busy ? t("insp.analyzing", "分析中...") : t("insp.probeGen", "立即分析");
       }
     } else if (scope === "greeting") {
       const regenBtn = document.getElementById("insp-regen-greeting");
       if (regenBtn) {
         regenBtn.disabled = busy;
-        regenBtn.textContent = busy ? "生成中..." : (greetingEl?.value ? "AI 换一版" : "AI 生成");
+        regenBtn.textContent = busy ? t("greet.regenBusy", "生成中...") : (greetingEl?.value ? t("greet.regenAgain", "AI 换一版") : t("greet.regenNew", "AI 生成"));
       }
     } else if (scope === "intel") {
       const intelBtn = document.getElementById("insp-refresh-intel");
       const rawIntelBtn = document.getElementById("insp-fetch-raw-intel");
       if (intelBtn) {
         intelBtn.disabled = busy;
-        intelBtn.textContent = busy ? "联网提炼中..." : (isIntelAiReady ? "重新联网背调并 AI 提炼" : "联网背调并 AI 提炼");
+        intelBtn.textContent = busy ? t("intel.ai.runningBtn", "联网提炼中...") : (isIntelAiReady ? t("intel.ai.rerunBtn", "重新联网背调并 AI 提炼") : t("intel.ai.runBtn", "联网背调并 AI 提炼"));
       }
       if (rawIntelBtn) rawIntelBtn.disabled = busy;
     }
@@ -2745,19 +2806,19 @@ async function renderInspector(fetchFresh = false) {
     if (state.aiTaskByJob.has(key)) return; // Already running this exact scope on this job
     const cfgByScope = {
       analysis: {
-        title: "AI 岗位深度分析进行中（仅评分与追问）",
-        steps: ["读取简历与岗位 JD", "大模型评估匹配度与生成 3 条追问"],
+        title: t("aiTask.analysis.title", "AI 岗位深度分析进行中（仅评分与追问）"),
+        steps: [t("aiTask.analysis.step1", "读取简历与岗位 JD"), t("aiTask.analysis.step2", "大模型评估匹配度与生成 3 条追问")],
         stepDelays: [400],
       },
       intel: {
-        title: "企业背调联网检索与 AI 提炼进行中（仅企业背调）",
-        steps: ["联网抓取工商与公开口碑", "过滤噪声来源", "大模型提炼企业背调报告"],
+        title: t("aiTask.intel.title", "企业背调联网检索与 AI 提炼进行中（仅企业背调）"),
+        steps: [t("aiTask.intel.step1", "联网抓取工商与公开口碑"), t("aiTask.intel.step2", "过滤噪声来源"), t("aiTask.intel.step3", "大模型提炼企业背调报告")],
         stepDelays: [2400, 5200],
-        workerLabel: label || "正在联网检索企业工商与口碑...",
+        workerLabel: label || t("aiTask.intel.workerLabel", "正在联网检索企业工商与口碑..."),
       },
       greeting: {
-        title: "AI 定制打招呼语生成中（仅招呼语）",
-        steps: ["读取简历核心经历与 JD", "大模型生成 120 字内招呼语"],
+        title: t("aiTask.greeting.title", "AI 定制打招呼语生成中（仅招呼语）"),
+        steps: [t("aiTask.greeting.step1", "读取简历核心经历与 JD"), t("aiTask.greeting.step2", "大模型生成 120 字内招呼语")],
         stepDelays: [300],
       },
     };
@@ -2838,13 +2899,13 @@ async function renderInspector(fetchFresh = false) {
           const srcCnt = Array.isArray(rep.sources) ? rep.sources.length : 0;
           const flagCnt = Array.isArray(rep.red_flags) ? rep.red_flags.length : 0;
           state.aiReceiptByJob.set(key, {
-            title: "企业背调 AI 提炼已完成（未改动岗位评分与招呼语）",
+            title: t("aiReceipt.intel.title", "企业背调 AI 提炼已完成（未改动岗位评分与招呼语）"),
             model: rep.ai_model || settings.llm_model || "",
             elapsedMs: rep.ai_elapsed_ms || (Date.now() - startedAt),
             updatedAt: rep.updated_at || new Date().toISOString(),
             items: [
-              ...(flagCnt > 0 ? [{ label: `识别 ${flagCnt} 条避雷提示`, target: "intel", tone: "warn" }] : []),
-              ...(srcCnt > 0 ? [{ label: `核验 ${srcCnt} 条公开来源`, target: "intel", tone: "ok" }] : []),
+              ...(flagCnt > 0 ? [{ label: t("aiReceipt.intel.flags", `识别 ${flagCnt} 条避雷提示`, { n: flagCnt }), target: "intel", tone: "warn" }] : []),
+              ...(srcCnt > 0 ? [{ label: t("aiReceipt.intel.sources", `核验 ${srcCnt} 条公开来源`, { n: srcCnt }), target: "intel", tone: "ok" }] : []),
             ],
           });
           markJobSectionsUpdated(taskJobId, ["intel"]);
@@ -2855,14 +2916,14 @@ async function renderInspector(fetchFresh = false) {
           }
           const guardFailed = m.ai_greeting_fact_guard && m.ai_greeting_fact_guard.passed === false;
           state.aiReceiptByJob.set(key, {
-            title: "专属打招呼语已生成（未改动评分与背调）",
+            title: t("aiReceipt.greeting.title", "专属打招呼语已生成（未改动评分与背调）"),
             model: m.ai_greeting_model || settings.llm_model || "",
             elapsedMs: m.ai_greeting_elapsed_ms || (Date.now() - startedAt),
             updatedAt: m.ai_greeting_updated_at || new Date().toISOString(),
             items: [
               nextGreeting && !guardFailed
-                ? { label: `已生成 ${nextGreeting.length} 字（可点右上角「撤回上一版」）`, target: "greeting", tone: "ok" }
-                : { label: "触发事实防编造保护，已保留原草稿", target: "greeting", tone: "warn" },
+                ? { label: t("aiReceipt.greeting.done", `已生成 ${nextGreeting.length} 字（可点右上角「撤回上一版」）`, { n: nextGreeting.length }), target: "greeting", tone: "ok" }
+                : { label: t("aiReceipt.greeting.guard", "触发事实防编造保护，已保留原草稿"), target: "greeting", tone: "warn" },
             ],
           });
           markJobSectionsUpdated(taskJobId, ["greeting"]);
@@ -2870,15 +2931,15 @@ async function renderInspector(fetchFresh = false) {
           const scoreOut = m.ai_score ?? next.match_score ?? 0;
           const verdictOut = m.ai_verdict || "";
           const probesOut = Array.isArray(m.ai_probe_questions) ? m.ai_probe_questions.length : 0;
-          const deltaTxt = m.rule_score != null ? `（较初筛 ${scoreOut - Number(m.rule_score) >= 0 ? "+" : ""}${scoreOut - Number(m.rule_score)}）` : "";
+          const deltaTxt = m.rule_score != null ? t("aiReceipt.analysis.delta", `（较初筛 ${scoreOut - Number(m.rule_score) >= 0 ? "+" : ""}${scoreOut - Number(m.rule_score)}）`, { d: scoreOut - Number(m.rule_score) }) : "";
           state.aiReceiptByJob.set(key, {
-            title: "AI 岗位深度分析已完成（未改动招呼语与背调）",
+            title: t("aiReceipt.analysis.title", "AI 岗位深度分析已完成（未改动招呼语与背调）"),
             model: m.ai_model || settings.llm_model || "",
             elapsedMs: m.ai_elapsed_ms || (Date.now() - startedAt),
             updatedAt: m.ai_updated_at || new Date().toISOString(),
             items: [
-              { label: `AI 评分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}${deltaTxt}`, target: "analysis", tone: "ok" },
-              ...(probesOut > 0 ? [{ label: `生成 ${probesOut} 条针对性追问`, target: "probe", tone: "ok" }] : []),
+              { label: t("aiReceipt.analysis.score", `AI 评分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}${deltaTxt}`, { n: scoreOut, verdict: verdictOut ? ` · ${verdictOut}` : "", delta: deltaTxt }), target: "analysis", tone: "ok" },
+              ...(probesOut > 0 ? [{ label: t("aiReceipt.analysis.probes", `生成 ${probesOut} 条针对性追问`, { n: probesOut }), target: "probe", tone: "ok" }] : []),
             ],
           });
           markJobSectionsUpdated(taskJobId, ["analysis"]);
@@ -2890,8 +2951,8 @@ async function renderInspector(fetchFresh = false) {
         await renderInspector(false);
       }
       els.liveLogLatest.textContent = scope === "intel"
-        ? "企业背调 AI 提炼已完成"
-        : (scope === "greeting" ? "专属打招呼语已更新" : "AI 岗位深度分析已完成");
+        ? t("ai.liveLog.intelDone", "企业背调 AI 提炼已完成")
+        : (scope === "greeting" ? t("ai.liveLog.greetingDone", "专属打招呼语已更新") : t("ai.liveLog.analysisDone", "AI 岗位深度分析已完成"));
     } catch (err) {
       stopAiJobTask(taskJobId, scope);
       updateLiveAiBannerDom(taskJobId, scope);
@@ -2926,13 +2987,13 @@ async function renderInspector(fetchFresh = false) {
       });
     } catch {}
     await renderInspector(false);
-    els.liveLogLatest.textContent = "已撤回并恢复上一版打招呼语";
+    els.liveLogLatest.textContent = t("action.greetingRestored", "已撤回并恢复上一版打招呼语");
   });
 
   document.getElementById("insp-copy-greeting")?.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(greetingEl.value);
-      els.liveLogLatest.textContent = "已复制打招呼内容到剪贴板";
+      els.liveLogLatest.textContent = t("action.copyGreeting", "已复制打招呼内容到剪贴板");
     } catch {}
   });
 
@@ -2950,7 +3011,7 @@ async function renderInspector(fetchFresh = false) {
     const txt = [...document.querySelectorAll("#insp-probe-text .probe-text")].map((el, i) => `${i + 1}. ${el.textContent.trim()}`).join("\n");
     try {
       await navigator.clipboard.writeText(txt);
-      els.liveLogLatest.textContent = "已复制全部针对性追问到剪贴板";
+      els.liveLogLatest.textContent = t("action.copyProbeAll", "已复制全部针对性追问到剪贴板");
     } catch {}
   });
 
@@ -2960,9 +3021,9 @@ async function renderInspector(fetchFresh = false) {
       if (!q) return;
       try {
         await navigator.clipboard.writeText(q);
-        btn.textContent = "已复制";
-        setTimeout(() => { btn.textContent = "复制"; }, 1200);
-        els.liveLogLatest.textContent = "已复制该条追问到剪贴板";
+        btn.textContent = t("common.copied", "已复制");
+        setTimeout(() => { btn.textContent = t("insp.copy", "复制"); }, 1200);
+        els.liveLogLatest.textContent = t("action.copyProbeOne", "已复制该条追问到剪贴板");
       } catch {}
     });
   });
@@ -2981,7 +3042,7 @@ async function renderInspector(fetchFresh = false) {
       method: "PATCH",
       body: JSON.stringify({ notes, custom_greeting: greeting }),
     });
-    els.liveLogLatest.textContent = "已保存岗位备注";
+    els.liveLogLatest.textContent = t("action.notesSaved", "已保存岗位备注");
   });
 
   document.getElementById("insp-open-followup")?.addEventListener("click", () => {
@@ -2995,7 +3056,7 @@ async function renderInspector(fetchFresh = false) {
   document.getElementById("insp-open-chrome")?.addEventListener("click", async () => {
     try {
       const res = await api(`/api/jobs/${job.id}/open-chrome`, { method: "POST", body: "{}" });
-      els.liveLogLatest.textContent = `已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`;
+      els.liveLogLatest.textContent = t("action.chromeOpened", `已用 ${res.browser || "Google Chrome"} 打开「${job.company_name} · ${job.job_title}」`, { browser: res.browser || "Google Chrome", company: job.company_name, job: job.job_title });
     } catch (err) {
       appAlert(err.message, { type: "error" });
     }
@@ -3003,10 +3064,10 @@ async function renderInspector(fetchFresh = false) {
 
   document.getElementById("insp-open-page").addEventListener("click", async () => {
     const profileId = document.getElementById("insp-profile-select").value;
-    setWorkerBusy(true, `正在用 ${profileId} 打开岗位原网页...`);
+    setWorkerBusy(true, t("action.egoOpening", `正在用 ${profileId} 打开岗位原网页...`, { id: profileId }));
     try {
       await api(`/api/jobs/${job.id}/open`, { method: "POST", body: JSON.stringify({ profileId }) });
-      els.liveLogLatest.textContent = `已在 Ego (${profileId}) 打开岗位详情页`;
+      els.liveLogLatest.textContent = t("action.egoOpened", `已在 Ego (${profileId}) 打开岗位详情页`, { id: profileId });
     } catch (err) {
       appAlert(err.message, { type: "error" });
     } finally {
@@ -3015,8 +3076,8 @@ async function renderInspector(fetchFresh = false) {
   });
 
   document.getElementById("insp-ban-btn").addEventListener("click", async () => {
-    if (!(await appConfirm(`确定将「${job.company_name}」加入黑名单屏蔽吗？`, { title: "加入企业黑名单", okText: "确认拉黑", danger: true }))) return;
-    await api("/api/blacklist", { method: "POST", body: JSON.stringify({ company_name: job.company_name, reason: "工作台拉黑" }) });
+    if (!(await appConfirm(t("blacklist.confirm", `确定将「${job.company_name}」加入黑名单屏蔽吗？`, { company: job.company_name }), { title: t("blacklist.confirmTitle", "加入企业黑名单"), okText: t("blacklist.confirmOk", "确认拉黑"), danger: true }))) return;
+    await api("/api/blacklist", { method: "POST", body: JSON.stringify({ company_name: job.company_name, reason: t("blacklist.reason", "工作台拉黑") }) });
     await refreshState();
   });
 
@@ -3030,14 +3091,14 @@ async function renderInspector(fetchFresh = false) {
 
   document.getElementById("insp-fetch-raw-intel")?.addEventListener("click", async () => {
     const btn = document.getElementById("insp-fetch-raw-intel");
-    if (btn) { btn.disabled = true; btn.textContent = "抓取中..."; }
-    setWorkerBusy(true, "正在联网抓取原始工商、参保与口碑片段（0 Token）...");
+    if (btn) { btn.disabled = true; btn.textContent = t("action.rawIntelBusy", "抓取中..."); }
+    setWorkerBusy(true, t("action.rawIntelFetching", "正在联网抓取原始工商、参保与口碑片段（0 Token）..."));
     try {
       const res = await api(`/api/jobs/${job.id}/intel`, { method: "POST" });
       if (res?.job?.id) state.jobDetailCache.set(job.id, res.job);
       if (res?.state) state.data = res.state;
       await renderInspector(false);
-      els.liveLogLatest.textContent = "已刷新原始工商与网页口碑资料（未消耗 AI Token）";
+      els.liveLogLatest.textContent = t("action.rawIntelDone", "已刷新原始工商与网页口碑资料（未消耗 AI Token）");
     } catch (err) {
       appAlert(err.message, { type: "error" });
     } finally {
@@ -3052,25 +3113,25 @@ async function renderInspector(fetchFresh = false) {
   document.getElementById("insp-calc-commute")?.addEventListener("click", async () => {
     const btn = document.getElementById("insp-calc-commute");
     const hintEl = document.getElementById("insp-commute-hint");
-    if (btn) { btn.disabled = true; btn.textContent = "测算中..."; }
-    setWorkerBusy(true, "正在通过高德官方 API 测算通勤耗时...");
+    if (btn) { btn.disabled = true; btn.textContent = t("insp.calcCommuteBusy", "测算中..."); }
+    setWorkerBusy(true, t("action.amapCalcBusy", "正在通过高德官方 API 测算通勤耗时..."));
     try {
       const res = await api(`/api/jobs/${job.id}/commute`, { method: "POST" });
       if (res?.job?.id) state.jobDetailCache.set(job.id, res.job);
       if (res?.state) state.data = res.state;
       renderJobList();
       await renderInspector(false);
-      els.liveLogLatest.textContent = res?.job?.commute?.summary || "已完成通勤测算";
+      els.liveLogLatest.textContent = res?.job?.commute?.summary || t("insp.calcDone", "已完成通勤测算");
     } catch (err) {
-      const msg = String(err?.message || "测算通勤失败");
+      const msg = String(err?.message || t("action.calcCommuteFail", "测算通勤失败"));
       if (hintEl && (msg.includes("高德") || msg.includes("验证码"))) {
         hintEl.hidden = false;
-        hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">前往填免费高德 Key →</button>`;
+        hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">${t("action.gotoAmapKey", "前往填免费高德 Key →")}</button>`;
         document.getElementById("insp-goto-amap-settings")?.addEventListener("click", () => switchView("settings"));
       } else {
         showToast(msg, { type: "info" });
       }
-      if (btn) { btn.disabled = false; btn.textContent = "测算通勤"; }
+      if (btn) { btn.disabled = false; btn.textContent = t("insp.calcCommute", "测算通勤"); }
     } finally {
       setWorkerBusy(false);
     }
@@ -3080,14 +3141,14 @@ async function renderInspector(fetchFresh = false) {
     const profileId = document.getElementById("insp-profile-select").value;
     const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
     const crossRepeat = !onlySendImage && !sameRepeat && crossPlatformHistory.length > 0;
-    if (sameRepeat && !(await appConfirm(`当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`, { title: "防重复提醒", okText: "仍要发送" }))) {
+    if (sameRepeat && !(await appConfirm(t("deliver.repeatConfirm", `当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`, { account: profileDisplayName(profileId), company: job.company_name }), { title: t("deliver.repeatTitle", "防重复提醒"), okText: t("deliver.repeatOk", "仍要发送") }))) {
       return;
     }
-    if (crossRepeat && !(await appConfirm(`该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`, { title: "跨平台防重复提醒", okText: "继续投递" }))) {
+    if (crossRepeat && !(await appConfirm(t("deliver.crossConfirm", `该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`, { company: job.company_name, platforms: crossPlatNames.join("、") }), { title: t("deliver.crossTitle", "跨平台防重复提醒"), okText: t("deliver.crossOk", "继续投递") }))) {
       return;
     }
     if (!onlySendImage && !greetingEl.value.trim()) {
-      showToast("请先输入打招呼内容", { type: "warn" });
+      showToast(t("deliver.noGreetingToast", "请先输入打招呼内容"), { type: "warn" });
       greetingEl.focus();
       return;
     }
@@ -3095,7 +3156,7 @@ async function renderInspector(fetchFresh = false) {
     const sendImageResume = onlySendImage ? true : (sendImgChk.checked && resumeImg.exists);
 
     mainDeliverBtn.disabled = true;
-    setWorkerBusy(true, onlySendImage ? `正在用 ${profileId} 补发高清图片简历...` : `正在用 ${profileId} 自动打招呼...`);
+    setWorkerBusy(true, onlySendImage ? t("action.sendImgBusy", `正在用 ${profileId} 补发高清图片简历...`, { id: profileId }) : t("action.deliverBusy", `正在用 ${profileId} 自动打招呼...`, { id: profileId }));
     try {
       const res = await api(`/api/jobs/${job.id}/deliver`, {
         method: "POST",
@@ -3111,7 +3172,7 @@ async function renderInspector(fetchFresh = false) {
       if (res.status === "VERIFICATION_REQUIRED") {
         showVerifyBanner(res);
       } else {
-        els.liveLogLatest.textContent = res.delivery?.message || "已完成打招呼操作";
+        els.liveLogLatest.textContent = res.delivery?.message || t("action.deliverDone", "已完成打招呼操作");
         if (res.delivery?.status === "SENT_TEXT_PENDING_IMAGE" && resumeImg.exists) {
           await copyResumeImageToClipboard().catch(() => {});
         }
@@ -3138,8 +3199,8 @@ function renderResumes() {
   const primaryKey = settings?.primary_resume_track || "A";
   const r = resumes.find((x) => x.track_key === primaryKey) || resumes[0] || {
     track_key: "A",
-    candidate_name: "候选人",
-    years_label: "1年经验",
+    candidate_name: t("resume.candidate", "候选人"),
+    years_label: t("resume.year1", "1年经验"),
     summary: "",
     skills: [],
     experiences: [],
@@ -3148,23 +3209,23 @@ function renderResumes() {
   };
   const profilesList = tracks.length
     ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
-    : (state.egoProfiles.length ? state.egoProfiles : [{ id: getPrimaryProfileId(), name: "主力账号" }]);
+    : (state.egoProfiles.length ? state.egoProfiles : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }]);
 
   const avatarChar = (r.candidate_name || "简").trim().slice(0, 1);
-  const degreeTxt = r.education?.[0]?.degree || "本科";
+  const degreeTxt = r.education?.[0]?.degree || t("resume.degreeDefault", "本科");
   const kbTxt = resumeImg.exists ? `${Math.max(1, Math.round((resumeImg.bytes || 0) / 1024))} KB` : "";
 
   els.resumesContainer.innerHTML = `
     <!-- Left: Boss-style Online Resume Sheet -->
     <div class="boss-resume-sheet">
       <div class="boss-sheet-topbar">
-        <span class="boss-sheet-topbar-title">我的在线简历 · 最近同步 ${esc(r.synced_at ? fmtTime(r.synced_at) : "本地保存")}</span>
+        <span class="boss-sheet-topbar-title">${t("resume.sheetTitle", `我的在线简历 · 最近同步 ${esc(r.synced_at ? fmtTime(r.synced_at) : "本地保存")}`, { time: esc(r.synced_at ? fmtTime(r.synced_at) : t("resume.syncedLocal", "本地保存")) })}</span>
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-          <select id="boss-sync-profile-sel" class="input-compact" aria-label="选择Boss账号读取">
-            ${profilesList.map((p) => `<option value="${esc(p.id)}">从 ${esc(p.name)} (${esc(p.id)}) 拉取</option>`).join("")}
+          <select id="boss-sync-profile-sel" class="input-compact" aria-label="${esc(t("resume.syncAria", "选择Boss账号读取"))}">
+            ${profilesList.map((p) => `<option value="${esc(p.id)}">${t("resume.pullFrom", `从 ${esc(p.name)} (${esc(p.id)}) 拉取`, { name: esc(p.name), id: esc(p.id) })}</option>`).join("")}
           </select>
-          <button type="button" class="btn btn-secondary btn-xs" id="btn-boss-sync-now">从 Boss 同步最新</button>
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-rescore-from-resume">重算全部岗位匹配分</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btn-boss-sync-now">${t("resume.syncNow", "从 Boss 同步最新")}</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-rescore-from-resume">${t("resume.rescoreAll", "重算全部岗位匹配分")}</button>
         </div>
       </div>
 
@@ -3173,15 +3234,15 @@ function renderResumes() {
         <section class="boss-hero">
           <div class="boss-hero-main">
             <div class="boss-hero-name-row">
-              <h2 class="boss-hero-name">${esc(r.candidate_name || "未填写姓名")}</h2>
-              <button type="button" class="boss-link-btn" data-edit-sec="base">编辑</button>
+              <h2 class="boss-hero-name">${esc(r.candidate_name || t("resume.nameEmpty", "未填写姓名"))}</h2>
+              <button type="button" class="boss-link-btn" data-edit-sec="base">${t("resume.edit", "编辑")}</button>
             </div>
             <div class="boss-hero-meta">
-              <span>${esc(r.years_label || "1年经验")}</span>
+              <span>${esc(r.years_label || t("resume.year1", "1年经验"))}</span>
               <span>·</span>
               <span>${esc(degreeTxt)}</span>
               <span>·</span>
-              <span>在职 · 考虑机会 · 最快一周到岗</span>
+              <span>${t("resume.jobStatus", "在职 · 考虑机会 · 最快一周到岗")}</span>
             </div>
           </div>
           <div class="boss-avatar" aria-hidden="true">${esc(avatarChar)}</div>
@@ -3190,30 +3251,30 @@ function renderResumes() {
         <!-- 2. Summary / Advantage -->
         <section class="boss-sec">
           <div class="boss-sec-head">
-            <h3 class="boss-sec-title">个人优势</h3>
-            <button type="button" class="boss-link-btn" data-edit-sec="summary">编辑</button>
+            <h3 class="boss-sec-title">${t("resume.advantage", "个人优势")}</h3>
+            <button type="button" class="boss-link-btn" data-edit-sec="summary">${t("resume.edit", "编辑")}</button>
           </div>
-          <div class="boss-summary-text">${esc(r.summary || "点击右上角「编辑」补充个人核心优势，或直接从 Boss 同步。")}</div>
+          <div class="boss-summary-text">${esc(r.summary || t("resume.advantageEmpty", "点击右上角「编辑」补充个人核心优势，或直接从 Boss 同步。"))}</div>
         </section>
 
         <!-- 3. Skills -->
         <section class="boss-sec">
           <div class="boss-sec-head">
-            <h3 class="boss-sec-title">核心技能标签</h3>
-            <button type="button" class="boss-link-btn" data-edit-sec="skills">编辑</button>
+            <h3 class="boss-sec-title">${t("resume.skills", "核心技能标签")}</h3>
+            <button type="button" class="boss-link-btn" data-edit-sec="skills">${t("resume.edit", "编辑")}</button>
           </div>
           <div class="boss-skill-pills">
             ${(r.skills || []).length
               ? r.skills.map((s) => `<span class="boss-skill-pill">${esc(s)}</span>`).join("")
-              : `<span class="muted">暂无技能标签</span>`}
+              : `<span class="muted">${t("resume.skillsEmpty", "暂无技能标签")}</span>`}
           </div>
         </section>
 
         <!-- 4. Work Experience -->
         <section class="boss-sec">
           <div class="boss-sec-head">
-            <h3 class="boss-sec-title">工作经历</h3>
-            <button type="button" class="boss-link-btn" data-edit-sec="work-add">+ 添加工作经历</button>
+            <h3 class="boss-sec-title">${t("resume.work", "工作经历")}</h3>
+            <button type="button" class="boss-link-btn" data-edit-sec="work-add">${t("resume.workAdd", "+ 添加工作经历")}</button>
           </div>
           <div class="boss-entry-list">
             ${(r.experiences || []).length
@@ -3221,27 +3282,27 @@ function renderResumes() {
                 <div class="boss-entry">
                   <div class="boss-entry-top">
                     <div>
-                      <span class="boss-entry-title">${esc(e.company || "未命名公司")}</span>
+                      <span class="boss-entry-title">${esc(e.company || t("resume.companyEmpty", "未命名公司"))}</span>
                       <span class="boss-entry-role">${esc(e.role || "")}</span>
                     </div>
                     <div class="boss-entry-right">
                       <span>${esc(e.period || "")}</span>
-                      <button type="button" class="boss-link-btn" data-edit-sec="work" data-idx="${idx}">编辑</button>
-                      <button type="button" class="boss-link-btn danger" data-del-sec="work" data-idx="${idx}">删除</button>
+                      <button type="button" class="boss-link-btn" data-edit-sec="work" data-idx="${idx}">${t("resume.edit", "编辑")}</button>
+                      <button type="button" class="boss-link-btn danger" data-del-sec="work" data-idx="${idx}">${t("resume.delete", "删除")}</button>
                     </div>
                   </div>
                   <div class="boss-entry-desc">${esc(e.content || "")}</div>
                 </div>
               `).join("")
-              : `<div class="muted">暂无工作经历</div>`}
+              : `<div class="muted">${t("resume.workEmpty", "暂无工作经历")}</div>`}
           </div>
         </section>
 
         <!-- 5. Project Experience -->
         <section class="boss-sec">
           <div class="boss-sec-head">
-            <h3 class="boss-sec-title">项目经历</h3>
-            <button type="button" class="boss-link-btn" data-edit-sec="proj-add">+ 添加项目经历</button>
+            <h3 class="boss-sec-title">${t("resume.projects", "项目经历")}</h3>
+            <button type="button" class="boss-link-btn" data-edit-sec="proj-add">${t("resume.projAdd", "+ 添加项目经历")}</button>
           </div>
           <div class="boss-entry-list">
             ${(r.projects || []).length
@@ -3249,27 +3310,27 @@ function renderResumes() {
                 <div class="boss-entry">
                   <div class="boss-entry-top">
                     <div>
-                      <span class="boss-entry-title">${esc(p.name || "未命名项目")}</span>
+                      <span class="boss-entry-title">${esc(p.name || t("resume.projectEmpty", "未命名项目"))}</span>
                       <span class="boss-entry-role">${esc(p.role || "")}</span>
                     </div>
                     <div class="boss-entry-right">
                       <span>${esc(p.period || "")}</span>
-                      <button type="button" class="boss-link-btn" data-edit-sec="proj" data-idx="${idx}">编辑</button>
-                      <button type="button" class="boss-link-btn danger" data-del-sec="proj" data-idx="${idx}">删除</button>
+                      <button type="button" class="boss-link-btn" data-edit-sec="proj" data-idx="${idx}">${t("resume.edit", "编辑")}</button>
+                      <button type="button" class="boss-link-btn danger" data-del-sec="proj" data-idx="${idx}">${t("resume.delete", "删除")}</button>
                     </div>
                   </div>
                   <div class="boss-entry-desc">${esc(p.content || "")}</div>
                 </div>
               `).join("")
-              : `<div class="muted">暂无项目经历</div>`}
+              : `<div class="muted">${t("resume.projEmpty", "暂无项目经历")}</div>`}
           </div>
         </section>
 
         <!-- 6. Education -->
         <section class="boss-sec">
           <div class="boss-sec-head">
-            <h3 class="boss-sec-title">教育经历</h3>
-            <button type="button" class="boss-link-btn" data-edit-sec="edu-add">+ 添加教育经历</button>
+            <h3 class="boss-sec-title">${t("resume.edu", "教育经历")}</h3>
+            <button type="button" class="boss-link-btn" data-edit-sec="edu-add">${t("resume.eduAdd", "+ 添加教育经历")}</button>
           </div>
           <div class="boss-entry-list">
             ${(r.education || []).length
@@ -3277,19 +3338,19 @@ function renderResumes() {
                 <div class="boss-entry">
                   <div class="boss-entry-top">
                     <div>
-                      <span class="boss-entry-title">${esc(ed.school || "学校名称")}</span>
+                      <span class="boss-entry-title">${esc(ed.school || t("resume.schoolEmpty", "学校名称"))}</span>
                       <span class="boss-entry-role">${esc([ed.major, ed.degree].filter(Boolean).join(" · "))}</span>
                     </div>
                     <div class="boss-entry-right">
                       <span>${esc(ed.period || "")}</span>
-                      <button type="button" class="boss-link-btn" data-edit-sec="edu" data-idx="${idx}">编辑</button>
-                      <button type="button" class="boss-link-btn danger" data-del-sec="edu" data-idx="${idx}">删除</button>
+                      <button type="button" class="boss-link-btn" data-edit-sec="edu" data-idx="${idx}">${t("resume.edit", "编辑")}</button>
+                      <button type="button" class="boss-link-btn danger" data-del-sec="edu" data-idx="${idx}">${t("resume.delete", "删除")}</button>
                     </div>
                   </div>
                   ${ed.content ? `<div class="boss-entry-desc">${esc(ed.content)}</div>` : ""}
                 </div>
               `).join("")
-              : `<div class="muted">暂无教育经历</div>`}
+              : `<div class="muted">${t("resume.eduEmpty", "暂无教育经历")}</div>`}
           </div>
         </section>
       </div>
@@ -3299,32 +3360,32 @@ function renderResumes() {
     <aside class="boss-resume-sider">
       <div class="boss-sider-card">
         <h3>
-          <span>图片简历（打招呼专用）</span>
-          ${resumeImg.exists ? `<span class="zone-tag zone-GREEN">已就绪</span>` : `<span class="zone-tag zone-YELLOW">待上传</span>`}
+          <span>${t("resume.imgTitle", "图片简历（打招呼专用）")}</span>
+          ${resumeImg.exists ? `<span class="zone-tag zone-GREEN">${t("resume.imgReady", "已就绪")}</span>` : `<span class="zone-tag zone-YELLOW">${t("resume.imgPending", "待上传")}</span>`}
         </h3>
-        <p class="muted">上传 PDF 简历或图片后，系统自动生成高清长图简历；点击打招呼时可一键发给 HR。</p>
+        <p class="muted">${t("resume.imgDesc", "上传 PDF 简历或图片后，系统自动生成高清长图简历；点击打招呼时可一键发给 HR。")}</p>
 
         ${resumeImg.exists
           ? `
-            <div class="boss-img-preview-box" id="sider-img-zoom" title="点击放大查看高清图片简历">
+            <div class="boss-img-preview-box" id="sider-img-zoom" title="${esc(t("resume.imgZoomTitle", "点击放大查看高清图片简历"))}">
               <img id="sider-img-thumb" src="" alt="当前图片简历预览">
-              <span class="boss-img-preview-hint">点击放大 (${esc(kbTxt)})</span>
+              <span class="boss-img-preview-hint">${t("resume.imgZoomHint", `点击放大 (${esc(kbTxt)})`, { kb: esc(kbTxt) })}</span>
             </div>
           `
-          : `<div class="empty-state" style="padding:24px 12px;border:1px dashed var(--border-line);border-radius:8px;">尚未配置图片简历</div>`}
+          : `<div class="empty-state" style="padding:24px 12px;border:1px dashed var(--border-line);border-radius:8px;">${t("resume.imgEmpty", "尚未配置图片简历")}</div>`}
 
         <input type="file" id="resume-asset-file-input" accept=".pdf,.png,.jpg,.jpeg,.webp" hidden>
         <div class="stack-sm">
-          <button type="button" class="btn btn-boss btn-sm" id="btn-upload-resume-asset">上传 PDF / 图片简历</button>
-          ${resumeImg.exists ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-resume-img">复制图片到剪贴板</button>` : ""}
-          <button type="button" class="btn btn-ghost btn-xs" id="btn-render-from-online">由左侧在线简历生成长图</button>
+          <button type="button" class="btn btn-boss btn-sm" id="btn-upload-resume-asset">${t("resume.uploadBtn", "上传 PDF / 图片简历")}</button>
+          ${resumeImg.exists ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-copy-resume-img">${t("resume.copyImg", "复制图片到剪贴板")}</button>` : ""}
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-render-from-online">${t("resume.renderOnline", "由左侧在线简历生成长图")}</button>
         </div>
       </div>
 
       <div class="boss-sider-card">
-        <h3>为什么用图片简历？</h3>
+        <h3>${t("resume.whyImg", "为什么用图片简历？")}</h3>
         <p class="muted" style="line-height:1.65;">
-          Boss 直聘默认需对方点同意才能发 PDF 附件；而聊天窗口的「发送图片」在对方主动打招呼或回复后可直接发出高清大图，HR 手机端点开即看、无需下载，回复率更高。
+          ${t("resume.whyImgDesc", "Boss 直聘默认需对方点同意才能发 PDF 附件；而聊天窗口的「发送图片」在对方主动打招呼或回复后可直接发出高清大图，HR 手机端点开即看、无需下载，回复率更高。")}
         </p>
       </div>
     </aside>
@@ -3333,7 +3394,7 @@ function renderResumes() {
   // Sync from Boss
   document.getElementById("btn-boss-sync-now").addEventListener("click", async () => {
     const profileId = document.getElementById("boss-sync-profile-sel").value;
-    setWorkerBusy(true, `正在从 ${profileId} 同步线上简历...`);
+    setWorkerBusy(true, t("resume.syncing", `正在从 ${profileId} 同步线上简历...`, { id: profileId }));
     try {
       const res = await api(`/api/resumes/${r.track_key}/sync`, {
         method: "POST",
@@ -3342,7 +3403,7 @@ function renderResumes() {
       if (res.status === "VERIFICATION_REQUIRED") {
         showVerifyBanner(res);
       } else if (res.resume) {
-        els.liveLogLatest.textContent = `已从 ${profileId} 同步最新在线简历`;
+        els.liveLogLatest.textContent = t("resume.syncDone", `已从 ${profileId} 同步最新在线简历`, { id: profileId });
       }
       await refreshState();
     } catch (err) {
@@ -3376,12 +3437,12 @@ function renderResumes() {
   fileInp.addEventListener("change", async () => {
     const file = fileInp.files?.[0];
     if (!file) return;
-    setWorkerBusy(true, `正在处理「${file.name}」并生成高清图片简历...`);
+    setWorkerBusy(true, t("resume.uploadProcessing", `正在处理「${file.name}」并生成高清图片简历...`, { name: file.name }));
     try {
       const dataBase64 = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("读取本地文件失败"));
+        reader.onerror = () => reject(new Error(t("resume.fileError", "读取本地文件失败")));
         reader.readAsDataURL(file);
       });
       await api("/api/resume-assets/upload", {
@@ -3389,9 +3450,9 @@ function renderResumes() {
         body: JSON.stringify({ filename: file.name, dataBase64 }),
       });
       await refreshState();
-      els.liveLogLatest.textContent = `已更新高清图片简历（${file.name}）`;
+      els.liveLogLatest.textContent = t("resume.uploadDone", `已更新高清图片简历（${file.name}）`, { name: file.name });
     } catch (err) {
-      appAlert(`上传生成失败：${err.message}`, { title: "上传生成失败", type: "error" });
+      appAlert(t("resume.uploadFail", `上传生成失败：${err.message}`, { msg: err.message }), { title: t("resume.uploadFailTitle", "上传生成失败"), type: "error" });
     } finally {
       fileInp.value = "";
       setWorkerBusy(false);
@@ -3401,18 +3462,18 @@ function renderResumes() {
   document.getElementById("btn-copy-resume-img")?.addEventListener("click", async () => {
     try {
       await copyResumeImageToClipboard();
-      els.liveLogLatest.textContent = "已复制高清图片简历到剪贴板";
+      els.liveLogLatest.textContent = t("resume.copyImgDone", "已复制高清图片简历到剪贴板");
     } catch (err) {
       appAlert(err.message, { type: "error" });
     }
   });
 
   document.getElementById("btn-render-from-online").addEventListener("click", async () => {
-    setWorkerBusy(true, "正在渲染高清长图简历...");
+    setWorkerBusy(true, t("resume.rendering", "正在渲染高清长图简历..."));
     try {
       await api("/api/resume-assets/generate-from-online", { method: "POST", body: JSON.stringify({}) });
       await refreshState();
-      els.liveLogLatest.textContent = "已生成高清图片简历";
+      els.liveLogLatest.textContent = t("resume.renderDone", "已生成高清图片简历");
     } catch (err) {
       appAlert(err.message, { type: "error" });
     } finally {
@@ -3431,7 +3492,7 @@ function renderResumes() {
     btn.addEventListener("click", async () => {
       const sec = btn.dataset.delSec;
       const idx = Number(btn.dataset.idx);
-      if (!(await appConfirm("确定删除这一条记录吗？", { title: "删除简历记录", okText: "确认删除", danger: true }))) return;
+      if (!(await appConfirm(t("resume.delConfirm", "确定删除这一条记录吗？"), { title: t("resume.delConfirmTitle", "删除简历记录"), okText: t("resume.delOk", "确认删除"), danger: true }))) return;
       const next = structuredCloneResume(r);
       if (sec === "work") next.experiences.splice(idx, 1);
       if (sec === "proj") next.projects.splice(idx, 1);
@@ -3444,7 +3505,7 @@ function renderResumes() {
 function structuredCloneResume(r) {
   return {
     candidate_name: r.candidate_name || "",
-    years_label: r.years_label || "1年经验",
+    years_label: r.years_label || t("resume.year1", "1年经验"),
     summary: r.summary || "",
     skills: [...(r.skills || [])],
     experiences: (r.experiences || []).map((x) => ({ ...x })),
@@ -3458,63 +3519,63 @@ async function persistUnifiedResume(payload) {
   await api("/api/resumes/A", { method: "POST", body: JSON.stringify(payload) });
   await api("/api/resumes/B", { method: "POST", body: JSON.stringify(payload) }).catch(() => {});
   await refreshState();
-  els.liveLogLatest.textContent = "已保存简历更新";
+  els.liveLogLatest.textContent = t("resume.saved", "已保存简历更新");
 }
 
 function openResumeSectionModal(r, type, idx = null) {
   state.editingResumeCtx = { r: structuredCloneResume(r), type, idx };
-  let title = "编辑简历";
+  let title = t("resumeModal.editTitle", "编辑简历");
   let fieldsHtml = "";
 
   if (type === "base") {
-    title = "编辑基本信息";
+    title = t("resumeModal.editBase", "编辑基本信息");
     fieldsHtml = `
-      <label class="field"><span>姓名</span><input type="text" name="candidate_name" value="${esc(r.candidate_name || "")}" required autofocus></label>
-      <label class="field"><span>工作经验标签（如：1年经验 / 25届应届生）</span><input type="text" name="years_label" value="${esc(r.years_label || "")}" required></label>
+      <label class="field"><span>${t("resumeModal.name", "姓名")}</span><input type="text" name="candidate_name" value="${esc(r.candidate_name || "")}" required autofocus></label>
+      <label class="field"><span>${t("resumeModal.yearsLabel", "工作经验标签（如：1年经验 / 25届应届生）")}</span><input type="text" name="years_label" value="${esc(r.years_label || "")}" required></label>
     `;
   } else if (type === "summary") {
-    title = "编辑个人优势";
+    title = t("resumeModal.editAdvantage", "编辑个人优势");
     fieldsHtml = `
-      <label class="field"><span>个人优势（建议分点换行填写）</span><textarea name="summary" rows="7" required autofocus>${esc(r.summary || "")}</textarea></label>
+      <label class="field"><span>${t("resumeModal.advantageLabel", "个人优势（建议分点换行填写）")}</span><textarea name="summary" rows="7" required autofocus>${esc(r.summary || "")}</textarea></label>
     `;
   } else if (type === "skills") {
-    title = "编辑核心技能标签";
+    title = t("resumeModal.editSkills", "编辑核心技能标签");
     fieldsHtml = `
-      <label class="field"><span>技能标签（用逗号或顿号分隔）</span><input type="text" name="skills" value="${esc((r.skills || []).join("、"))}" placeholder="Python、Pytest、HTTPX、RAG、Docker" autofocus></label>
+      <label class="field"><span>${t("resumeModal.skillsLabel", "技能标签（用逗号或顿号分隔）")}</span><input type="text" name="skills" value="${esc((r.skills || []).join("、"))}" placeholder="Python、Pytest、HTTPX、RAG、Docker" autofocus></label>
     `;
   } else if (type === "work" || type === "work-add") {
-    const item = idx != null ? (r.experiences?.[idx] || {}) : { company: "", role: "", period: "2025.06-至今", content: "" };
-    title = type === "work-add" ? "添加工作经历" : "编辑工作经历";
+    const item = idx != null ? (r.experiences?.[idx] || {}) : { company: "", role: "", period: t("resumeModal.periodNow", "2025.06-至今"), content: "" };
+    title = type === "work-add" ? t("resumeModal.addWork", "添加工作经历") : t("resumeModal.editWork", "编辑工作经历");
     fieldsHtml = `
       <div class="form-grid">
-        <label class="field"><span>公司名称</span><input type="text" name="company" value="${esc(item.company || "")}" placeholder="示例科技有限公司" required autofocus></label>
-        <label class="field"><span>职位名称</span><input type="text" name="role" value="${esc(item.role || "")}" placeholder="AI应用测试工程师" required></label>
+        <label class="field"><span>${t("resumeModal.company", "公司名称")}</span><input type="text" name="company" value="${esc(item.company || "")}" placeholder="${esc(t("resumeModal.companyPlaceholder", "示例科技有限公司"))}" required autofocus></label>
+        <label class="field"><span>${t("resumeModal.role", "职位名称")}</span><input type="text" name="role" value="${esc(item.role || "")}" placeholder="${esc(t("resumeModal.rolePlaceholder", "AI应用测试工程师"))}" required></label>
       </div>
-      <label class="field"><span>在职时间</span><input type="text" name="period" value="${esc(item.period || "")}" placeholder="2025.06-至今" required></label>
-      <label class="field"><span>工作内容与成果</span><textarea name="content" rows="6" required>${esc(item.content || "")}</textarea></label>
+      <label class="field"><span>${t("resumeModal.period", "在职时间")}</span><input type="text" name="period" value="${esc(item.period || "")}" placeholder="${esc(t("resumeModal.periodPlaceholder", "2025.06-至今"))}" required></label>
+      <label class="field"><span>${t("resumeModal.workContent", "工作内容与成果")}</span><textarea name="content" rows="6" required>${esc(item.content || "")}</textarea></label>
     `;
   } else if (type === "proj" || type === "proj-add") {
-    const item = idx != null ? (r.projects?.[idx] || {}) : { name: "", role: "", period: "2025.06-至今", content: "" };
-    title = type === "proj-add" ? "添加项目经历" : "编辑项目经历";
+    const item = idx != null ? (r.projects?.[idx] || {}) : { name: "", role: "", period: t("resumeModal.periodNow", "2025.06-至今"), content: "" };
+    title = type === "proj-add" ? t("resumeModal.addProj", "添加项目经历") : t("resumeModal.editProj", "编辑项目经历");
     fieldsHtml = `
       <div class="form-grid">
-        <label class="field"><span>项目名称</span><input type="text" name="name" value="${esc(item.name || "")}" required autofocus></label>
-        <label class="field"><span>担任角色</span><input type="text" name="role" value="${esc(item.role || "")}" placeholder="核心QA负责人" required></label>
+        <label class="field"><span>${t("resumeModal.projName", "项目名称")}</span><input type="text" name="name" value="${esc(item.name || "")}" required autofocus></label>
+        <label class="field"><span>${t("resumeModal.projRole", "担任角色")}</span><input type="text" name="role" value="${esc(item.role || "")}" placeholder="${esc(t("resumeModal.projRolePlaceholder", "核心QA负责人"))}" required></label>
       </div>
-      <label class="field"><span>项目时间</span><input type="text" name="period" value="${esc(item.period || "")}" placeholder="2025.06-至今" required></label>
-      <label class="field"><span>项目描述与职责成果</span><textarea name="content" rows="7" required>${esc(item.content || "")}</textarea></label>
+      <label class="field"><span>${t("resumeModal.projPeriod", "项目时间")}</span><input type="text" name="period" value="${esc(item.period || "")}" placeholder="${esc(t("resumeModal.periodPlaceholder", "2025.06-至今"))}" required></label>
+      <label class="field"><span>${t("resumeModal.projContent", "项目描述与职责成果")}</span><textarea name="content" rows="7" required>${esc(item.content || "")}</textarea></label>
     `;
   } else if (type === "edu" || type === "edu-add") {
-    const item = idx != null ? (r.education?.[idx] || {}) : { school: "", major: "", degree: "本科", period: "2021-2025", content: "" };
-    title = type === "edu-add" ? "添加教育经历" : "编辑教育经历";
+    const item = idx != null ? (r.education?.[idx] || {}) : { school: "", major: "", degree: t("resumeModal.degreeDefault", "本科"), period: t("resumeModal.eduPeriodNow", "2021-2025"), content: "" };
+    title = type === "edu-add" ? t("resumeModal.addEdu", "添加教育经历") : t("resumeModal.editEdu", "编辑教育经历");
     fieldsHtml = `
       <div class="form-grid">
-        <label class="field"><span>学校名称</span><input type="text" name="school" value="${esc(item.school || "")}" required autofocus></label>
-        <label class="field"><span>专业</span><input type="text" name="major" value="${esc(item.major || "")}" required></label>
-        <label class="field"><span>学历</span><input type="text" name="degree" value="${esc(item.degree || "本科")}" required></label>
-        <label class="field"><span>时间段</span><input type="text" name="period" value="${esc(item.period || "2021-2025")}" required></label>
+        <label class="field"><span>${t("resumeModal.school", "学校名称")}</span><input type="text" name="school" value="${esc(item.school || "")}" required autofocus></label>
+        <label class="field"><span>${t("resumeModal.major", "专业")}</span><input type="text" name="major" value="${esc(item.major || "")}" required></label>
+        <label class="field"><span>${t("resumeModal.degree", "学历")}</span><input type="text" name="degree" value="${esc(item.degree || t("resumeModal.degreeDefault", "本科"))}" required></label>
+        <label class="field"><span>${t("resumeModal.eduPeriod", "时间段")}</span><input type="text" name="period" value="${esc(item.period || t("resumeModal.eduPeriodNow", "2021-2025"))}" required></label>
       </div>
-      <label class="field"><span>在校经历 / 主修课程与荣誉（选填）</span><textarea name="content" rows="4">${esc(item.content || "")}</textarea></label>
+      <label class="field"><span>${t("resumeModal.eduContent", "在校经历 / 主修课程与荣誉（选填）")}</span><textarea name="content" rows="4">${esc(item.content || "")}</textarea></label>
     `;
   }
 
@@ -3631,7 +3692,7 @@ if (els.keywordStatsTableBody && els.keywordStatsTableBody.dataset.bound !== "1"
     switchView("jobs");
     renderJobList(true);
     renderInspector(false);
-    els.liveLogLatest.textContent = `已按巡检关键词「${kw}」筛选岗位（含来源词与全文）`;
+    els.liveLogLatest.textContent = t("patrol.jumpFiltered", `已按巡检关键词「${kw}」筛选岗位（含来源词与全文）`, { kw });
   });
 }
 
@@ -3642,9 +3703,9 @@ function renderFunnel() {
   const ivRate = f.delivered > 0 ? Math.round((f.interviews / f.delivered) * 100) : 0;
   if (els.funnelCards) {
     els.funnelCards.innerHTML = `
-      <span class="meta-pill">精选保留 ${esc(f.eligible_jobs ?? f.total_jobs)} / ${esc(f.total_jobs)}</span>
-      <span class="meta-pill">高匹配 ${esc(f.direct_apply ?? 0)}</span>
-      <span class="meta-pill">已投 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%) · 面试 ${esc(f.interviews ?? 0)} (${ivRate}%)</span>
+      <span class="meta-pill">${t("funnel.kpi.kept", `精选保留 ${esc(f.eligible_jobs ?? f.total_jobs)} / ${esc(f.total_jobs)}`, { a: esc(f.eligible_jobs ?? f.total_jobs), b: esc(f.total_jobs) })}</span>
+      <span class="meta-pill">${t("funnel.kpi.highMatch", `高匹配 ${esc(f.direct_apply ?? 0)}`, { n: esc(f.direct_apply ?? 0) })}</span>
+      <span class="meta-pill">${t("funnel.kpi.delivered", `已投 ${esc(f.delivered ?? 0)} · 回复 ${esc(f.replied ?? 0)} (${replyRate}%) · 面试 ${esc(f.interviews ?? 0)} (${ivRate}%)`, { n: esc(f.delivered ?? 0), r: esc(f.replied ?? 0), p: replyRate, i: esc(f.interviews ?? 0), q: ivRate })}</span>
     `;
   }
 
@@ -3655,10 +3716,10 @@ function renderFunnel() {
         <div class="funnel-card plat-funnel-card">
           <div class="plat-funnel-head">
             ${platformBadgeHtml(p.platform)}
-            <span class="muted plat-funnel-rate">回复率 ${esc(p.reply_rate ?? 0)}%</span>
+            <span class="muted plat-funnel-rate">${t("funnel.plat.replyRate", `回复率 ${esc(p.reply_rate ?? 0)}%`, { n: esc(p.reply_rate ?? 0) })}</span>
           </div>
-          <div class="plat-funnel-metric">已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}</div>
-          <div class="muted plat-funnel-sub">回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}</div>
+          <div class="plat-funnel-metric">${t("funnel.plat.delivered", `已投 ${esc(p.delivered ?? 0)}${p.drafts ? ` · 草稿 ${esc(p.drafts)}` : ""}`, { n: esc(p.delivered ?? 0), m: p.drafts ? esc(p.drafts) : "" })}</div>
+          <div class="muted plat-funnel-sub">${t("funnel.plat.sub", `回复 ${esc(p.replied ?? 0)} · 面试 ${esc(p.interviews ?? 0)}${p.unread ? ` · 未读 ${esc(p.unread)}` : ""}`, { r: esc(p.replied ?? 0), i: esc(p.interviews ?? 0), u: p.unread ? esc(p.unread) : "" })}</div>
         </div>
       `)
       .join("");
@@ -3693,13 +3754,13 @@ function renderTelemetryDayList() {
   const allItemHtml = `
     <button type="button" class="day-item ${activeDate === "ALL" ? "active" : ""}" role="option" aria-selected="${activeDate === "ALL"}" data-pick-day="ALL">
       <div class="day-item-top">
-        <strong>全部日期汇总</strong>
-        <span class="day-kw-badge">${allKwsCount} 词</span>
+        <strong>${t("funnel.days.allLabel", "全部日期汇总")}</strong>
+        <span class="day-kw-badge">${t("funnel.days.kwBadge", `${allKwsCount} 词`, { n: allKwsCount })}</span>
       </div>
       <div class="day-item-stats">
-        <span>抓 ${esc(st.total_jobs)}</span>
-        <span class="num-kept">留 ${esc(st.total_kept)}</span>
-        <span class="muted">留存 ${totalRate}%</span>
+        <span>${t("funnel.days.scraped", `抓 ${esc(st.total_jobs)}`, { n: esc(st.total_jobs) })}</span>
+        <span class="num-kept">${t("funnel.days.kept", `留 ${esc(st.total_kept)}`, { n: esc(st.total_kept) })}</span>
+        <span class="muted">${t("funnel.days.retention", `留存 ${totalRate}%`, { p: totalRate })}</span>
       </div>
     </button>
   `;
@@ -3716,12 +3777,12 @@ function renderTelemetryDayList() {
       <button type="button" class="day-item ${selected ? "active" : ""}" role="option" aria-selected="${selected}" data-pick-day="${esc(d.run_date)}">
         <div class="day-item-top">
           <strong>${esc(d.run_date)}</strong>
-          <span class="day-kw-badge">${kwCount} 词</span>
+          <span class="day-kw-badge">${t("funnel.days.kwBadge", `${kwCount} 词`, { n: kwCount })}</span>
         </div>
         <div class="day-item-stats">
-          <span>新抓 ${esc(d.new_count)}</span>
-          <span class="num-kept">留 ${esc(d.kept_count)}</span>
-          <span class="num-filt">滤 ${esc(d.filtered_count)}</span>
+          <span>${t("funnel.days.newScraped", `新抓 ${esc(d.new_count)}`, { n: esc(d.new_count) })}</span>
+          <span class="num-kept">${t("funnel.days.kept", `留 ${esc(d.kept_count)}`, { n: esc(d.kept_count) })}</span>
+          <span class="num-filt">${t("funnel.days.filtered", `滤 ${esc(d.filtered_count)}`, { n: esc(d.filtered_count) })}</span>
           <span class="muted">${rate}%</span>
         </div>
         ${preview.length ? `
@@ -3733,7 +3794,7 @@ function renderTelemetryDayList() {
     `;
   }).join("");
 
-  els.telemetryDayList.innerHTML = allItemHtml + (dayItemsHtml || `<div class="empty-state" style="padding:20px;">暂无按日抓取记录。</div>`);
+  els.telemetryDayList.innerHTML = allItemHtml + (dayItemsHtml || `<div class="empty-state" style="padding:20px;">${t("telemetry.daysEmpty", "暂无按日抓取记录。")}</div>`);
 }
 
 function renderTelemetryDetailPane() {
@@ -3750,16 +3811,16 @@ function renderTelemetryDetailPane() {
 
   if (els.telemetryDetailTitle) {
     els.telemetryDetailTitle.textContent = dayObj
-      ? `${dayObj.run_date} · 当日搜索关键词（共 ${kws.length} 词）`
-      : `全部日期汇总 · 岗位关键词产出（共 ${kws.length} 词）`;
+      ? t("funnel.drill.detailTitleDay", `${dayObj.run_date} · 当日搜索关键词（共 ${kws.length} 词）`, { date: dayObj.run_date, n: kws.length })
+      : t("funnel.drill.detailTitleAll", `全部日期汇总 · 岗位关键词产出（共 ${kws.length} 词）`, { n: kws.length });
   }
   if (els.telemetryDetailSub) {
     if (dayObj) {
       const rate = dayObj.new_count > 0 ? Math.round((dayObj.kept_count / dayObj.new_count) * 100) : 0;
-      els.telemetryDetailSub.textContent = `当日新抓 ${dayObj.new_count} · 精选 ${dayObj.kept_count} · 留存 ${rate}%`;
+      els.telemetryDetailSub.textContent = t("funnel.drill.detailSubDay", `当日新抓 ${dayObj.new_count} · 精选 ${dayObj.kept_count} · 留存 ${rate}%`, { n: dayObj.new_count, m: dayObj.kept_count, p: rate });
     } else {
       const rate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
-      els.telemetryDetailSub.textContent = `累计 ${st.total_jobs} · 精选 ${st.total_kept} · 留存 ${rate}%`;
+      els.telemetryDetailSub.textContent = t("funnel.drill.detailSubAll", `累计 ${st.total_jobs} · 精选 ${st.total_kept} · 留存 ${rate}%`, { n: st.total_jobs, m: st.total_kept, p: rate });
     }
   }
 
@@ -3770,11 +3831,11 @@ function renderTelemetryDetailPane() {
       : runs.slice(0, 4);
     if (matchedRuns.length) {
       els.telemetryDayRuns.hidden = false;
-      els.telemetryDayRuns.innerHTML = `<span class="runs-strip-label">${dayObj ? "当日批次" : "最近批次"}</span>` + matchedRuns.map((r) => {
-        const modeText = r.mode === "SINGLE" ? "单词快采" : "每日巡检";
+      els.telemetryDayRuns.innerHTML = `<span class="runs-strip-label">${dayObj ? t("funnel.runs.dayLabel", "当日批次") : t("funnel.runs.recentLabel", "最近批次")}</span>` + matchedRuns.map((r) => {
+        const modeText = r.mode === "SINGLE" ? t("funnel.runs.modeSingle", "单词快采") : t("funnel.runs.modeDaily", "每日巡检");
         const timeShort = r.finished_at ? fmtTime(r.finished_at).slice(dayObj ? 11 : 5, 16) : r.run_date;
         const quotaTxt = r.planned_quota ? `${r.scanned_count}/${r.planned_quota}` : `${r.scanned_count}`;
-        return `<span class="run-pill"><strong>${esc(timeShort)}</strong> ${esc(modeText)} · 扫 ${esc(quotaTxt)} / 留 ${esc(r.kept_count)}</span>`;
+        return `<span class="run-pill"><strong>${esc(timeShort)}</strong> ${esc(modeText)} · ${t("funnel.runs.scan", `扫 ${esc(quotaTxt)} / 留 ${esc(r.kept_count)}`, { q: esc(quotaTxt), n: esc(r.kept_count) })}</span>`;
       }).join("");
     } else {
       els.telemetryDayRuns.hidden = true;
@@ -3812,12 +3873,12 @@ function renderTelemetryDetailPane() {
               </div>
             </td>
             <td style="text-align:right;">
-              ${canJump ? `<button type="button" class="kw-jump-btn" data-jump-kw="${esc(k.keyword)}">看岗 →</button>` : `<span class="muted">-</span>`}
+              ${canJump ? `<button type="button" class="kw-jump-btn" data-jump-kw="${esc(k.keyword)}">${t("funnel.viewJobs", "看岗 →")}</button>` : `<span class="muted">-</span>`}
             </td>
           </tr>
         `;
       }).join("")
-    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">该筛选下暂无关键词记录。</td></tr>`;
+    : `<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">${t("telemetry.kwEmpty", "该筛选下暂无关键词记录。")}</td></tr>`;
 }
 
 function renderScrapeTelemetry() {
@@ -3826,33 +3887,33 @@ function renderScrapeTelemetry() {
   if (!st || !els.patrolKpiStrip) return;
 
   const quotaBadge = st.today_quota_filled
-    ? `<span class="zone-tag zone-GREEN">已满</span>`
+    ? `<span class="zone-tag zone-GREEN">${t("telemetry.kpi.quotaDone", "已满")}</span>`
     : st.today_ran
-      ? `<span class="zone-tag zone-YELLOW">进行中</span>`
-      : `<span class="meta-pill">待巡检</span>`;
+      ? `<span class="zone-tag zone-YELLOW">${t("telemetry.kpi.running", "进行中")}</span>`
+      : `<span class="meta-pill">${t("telemetry.kpi.pending", "待巡检")}</span>`;
   const replyRate = f.delivered > 0 ? Math.round((f.replied / f.delivered) * 100) : 0;
   const keepRate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
 
   els.patrolKpiStrip.innerHTML = `
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>今日巡检进度</strong>${quotaBadge}</div>
+      <div class="kpi-head"><strong>${t("telemetry.kpi.patrolProgress", "今日巡检进度")}</strong>${quotaBadge}</div>
       <div class="kpi-num">${esc(st.today_patrol_scanned)} / ${esc(st.planned_quota)}</div>
-      <div class="kpi-sub">${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词</div>
+      <div class="kpi-sub">${t("telemetry.kpi.patrolSub", `${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词`, { n: esc(st.keyword_count), m: esc(st.max_per_keyword) })}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>今日新发现</strong></div>
-      <div class="kpi-num">抓 ${esc(st.today_new_count)} · 留 ${esc(st.today_new_kept)}</div>
-      <div class="kpi-sub">自动过滤 ${esc(st.today_new_filtered)} 条</div>
+      <div class="kpi-head"><strong>${t("telemetry.kpi.newToday", "今日新发现")}</strong></div>
+      <div class="kpi-num">${t("telemetry.kpi.newTodayNum", `抓 ${esc(st.today_new_count)} · 留 ${esc(st.today_new_kept)}`, { n: esc(st.today_new_count), m: esc(st.today_new_kept) })}</div>
+      <div class="kpi-sub">${t("telemetry.kpi.newTodaySub", `自动过滤 ${esc(st.today_new_filtered)} 条`, { n: esc(st.today_new_filtered) })}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>历史精选去重池</strong></div>
+      <div class="kpi-head"><strong>${t("telemetry.kpi.dedupePool", "历史精选去重池")}</strong></div>
       <div class="kpi-num">${esc(st.total_kept)} / ${esc(st.total_jobs)}</div>
-      <div class="kpi-sub">留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条</div>
+      <div class="kpi-sub">${t("telemetry.kpi.dedupePoolSub", `留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条`, { p: keepRate, n: esc(st.salary_ideal_count) })}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>全平台投递转化</strong></div>
-      <div class="kpi-num">已投 ${esc(f.delivered ?? 0)} · 回 ${esc(f.replied ?? 0)}</div>
-      <div class="kpi-sub">回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}</div>
+      <div class="kpi-head"><strong>${t("telemetry.kpi.conversion", "全平台投递转化")}</strong></div>
+      <div class="kpi-num">${t("telemetry.kpi.conversionNum", `已投 ${esc(f.delivered ?? 0)} · 回 ${esc(f.replied ?? 0)}`, { n: esc(f.delivered ?? 0), m: esc(f.replied ?? 0) })}</div>
+      <div class="kpi-sub">${t("telemetry.kpi.conversionSub", `回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}`, { p: replyRate, n: esc(f.interviews ?? 0) })}</div>
     </div>
   `;
 
@@ -3864,11 +3925,11 @@ function renderBlacklist() {
   const items = state.data?.blacklist || [];
   if (els.cntBlacklist) els.cntBlacklist.textContent = String(items.length);
   if (items.length === 0) {
-    els.blacklistItems.innerHTML = `<span class="muted">暂无黑名单公司。</span>`;
+    els.blacklistItems.innerHTML = `<span class="muted">${t("blacklist.empty", "暂无黑名单公司。")}</span>`;
     return;
   }
   els.blacklistItems.innerHTML = items
-    .map((b) => `<span class="blacklist-pill"><span>${esc(b.company_name)}</span><button type="button" data-del-blacklist="${b.id}" aria-label="移除">×</button></span>`)
+    .map((b) => `<span class="blacklist-pill"><span>${esc(b.company_name)}</span><button type="button" data-del-blacklist="${b.id}" aria-label="${esc(t("funnel.blacklist.remove", "移除"))}">×</button></span>`)
     .join("");
   els.blacklistItems.querySelectorAll("[data-del-blacklist]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -3886,26 +3947,26 @@ function renderSettings() {
 
   els.tracksConfigList.innerHTML = tracks
     .map(
-      (t) => `
+      (trk) => `
       <div class="log-item">
         <div class="form-grid">
           <div class="field">
-            <span>Boss 主力账号备注名 ${t.breaker_active ? '<strong style="color:var(--red-fg)">(今日防封暂停)</strong>' : ""}</span>
-            <input type="text" value="${esc(t.profile_name)}" data-track-name="${esc(t.track_key)}">
+            <span>${t("settings.track.name", "Boss 主力账号备注名")} ${trk.breaker_active ? `<strong style="color:var(--red-fg)">${t("settings.track.paused", "(今日防封暂停)")}</strong>` : ""}</span>
+            <input type="text" value="${esc(trk.profile_name)}" data-track-name="${esc(trk.track_key)}">
           </div>
           <label class="field">
-            <span>绑定 Ego 浏览器配置</span>
-            <select data-track-profile="${esc(t.track_key)}">
-              ${profilesList.map((p) => `<option value="${esc(p.id)}" data-name="${esc(p.name)}" ${p.id === t.profile_id ? "selected" : ""}>${esc(p.name)} (${esc(p.id)})</option>`).join("")}
+            <span>${t("settings.track.profile", "绑定 Ego 浏览器配置")}</span>
+            <select data-track-profile="${esc(trk.track_key)}">
+              ${profilesList.map((p) => `<option value="${esc(p.id)}" data-name="${esc(p.name)}" ${p.id === trk.profile_id ? "selected" : ""}>${esc(p.name)} (${esc(p.id)})</option>`).join("")}
             </select>
           </label>
           <label class="field">
-            <span>每日打招呼安全上限（最高 180）</span>
-            <input type="number" min="1" max="180" value="${esc(t.daily_limit || 180)}" data-track-limit="${esc(t.track_key)}">
+            <span>${t("settings.track.limit", "每日打招呼安全上限（最高 180）")}</span>
+            <input type="number" min="1" max="180" value="${esc(trk.daily_limit || 180)}" data-track-limit="${esc(trk.track_key)}">
           </label>
           <div class="right-row">
-            <button type="button" class="btn btn-secondary btn-xs" data-save-track="${esc(t.track_key)}">保存账号配置</button>
-            ${t.breaker_active ? `<button type="button" class="btn btn-ghost btn-xs" data-clear-breaker="${esc(t.track_key)}">恢复使用</button>` : ""}
+            <button type="button" class="btn btn-secondary btn-xs" data-save-track="${esc(trk.track_key)}">${t("settings.track.save", "保存账号配置")}</button>
+            ${trk.breaker_active ? `<button type="button" class="btn btn-ghost btn-xs" data-clear-breaker="${esc(trk.track_key)}">${t("settings.track.resume", "恢复使用")}</button>` : ""}
           </div>
         </div>
       </div>
@@ -3929,7 +3990,7 @@ function renderSettings() {
         }),
       });
       await refreshState();
-      els.liveLogLatest.textContent = "已更新 Boss 账号绑定";
+      els.liveLogLatest.textContent = t("settings.aiSavedLog", "已更新 Boss 账号绑定");
     });
   });
 
@@ -3963,7 +4024,7 @@ function renderSettings() {
   }
   const llmPresetSel = document.getElementById("llm-provider-preset");
   if (llmPresetSel && llmPresets.length) {
-    llmPresetSel.innerHTML = `<option value="">快速切换模型预设...</option>`
+    llmPresetSel.innerHTML = `<option value="">${t("settings.llmPresetPlaceholder", "快速切换模型预设...")}</option>`
       + llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
     if (llmPresetSel.dataset.bound !== "1") {
       llmPresetSel.dataset.bound = "1";
@@ -4022,15 +4083,15 @@ function renderSettings() {
   if (syncBadge) {
     const on = settings.reply_sync_enabled === "true";
     syncBadge.className = `zone-tag ${on ? "zone-GREEN" : "zone-SKIP"}`;
-    syncBadge.textContent = on ? "已开启" : "已关闭";
+    syncBadge.textContent = on ? t("settings.badge.replyOn", "已开启") : t("settings.badge.replyOff", "已关闭");
   }
   const syncStatus = document.getElementById("reply-sync-status");
   if (syncStatus) {
     const lastAt = settings.last_reply_sync_at;
     const summary = settings.last_reply_sync_summary;
     syncStatus.textContent = lastAt
-      ? `上次自动同步：${fmtTime(lastAt)}${summary ? ` · ${summary}` : ""}`
-      : "上次自动同步：暂无";
+      ? t("settings.lastSyncAt", `上次自动同步：${fmtTime(lastAt)}${summary ? ` · ${summary}` : ""}`, { time: fmtTime(lastAt) })
+      : t("settings.lastSync", "上次自动同步：暂无");
   }
   if (form.deliver_auto_send) form.deliver_auto_send.value = settings.deliver_auto_send ?? "true";
   if (form.deliver_send_image) form.deliver_send_image.value = settings.deliver_send_image ?? "true";
@@ -4069,18 +4130,20 @@ function renderSettings() {
   if (badge) {
     const ready = Boolean(state.data?.llmConfigured);
     badge.className = `zone-tag ${ready ? "zone-GREEN" : "zone-SKIP"}`;
-    badge.textContent = ready ? "已配置" : "未配置";
+    badge.textContent = ready ? t("settings.badge.configured", "已配置") : t("settings.badge.unconfigured", "未配置");
   }
   if (settings.min_hr_active && els.scrapeHrActive) els.scrapeHrActive.value = settings.min_hr_active;
+  const langSel = document.getElementById("ui-locale-select");
+  if (langSel) langSel.value = state.data?.ui_locale || "auto";
 }
 
 const BOSS_STAGE_LABELS = {
-  NEW_GREET: "新招呼",
-  CHATTING: "仅沟通",
-  EXCHANGED: "有交换",
-  INTERVIEW: "面试/通知",
-  DRAFT: "草稿待发",
-  NOT_INTERESTED: "不合适",
+  NEW_GREET: t("stage.NEW_GREET", "新招呼"),
+  CHATTING: t("stage.CHATTING", "仅沟通"),
+  EXCHANGED: t("stage.EXCHANGED", "有交换"),
+  INTERVIEW: t("stage.INTERVIEW", "面试/通知"),
+  DRAFT: t("stage.DRAFT", "草稿待发"),
+  NOT_INTERESTED: t("stage.NOT_INTERESTED", "不合适"),
 };
 
 function buildConversationLedger() {
@@ -4200,8 +4263,8 @@ function buildConversationLedger() {
 
 function deliveryConvBadgesHtml(c) {
   const platBadge = platformBadgeHtml(c.platform || "boss");
-  const syncBadge = c.isJustSynced ? `<span class="just-synced-pill"><span class="just-synced-dot" aria-hidden="true"></span>刚刚同步</span>` : "";
-  const unreadHtml = c.unreadCount > 0 ? `<span class="zone-tag zone-RED">未读 ${esc(c.unreadCount)}</span>` : "";
+  const syncBadge = c.isJustSynced ? `<span class="just-synced-pill"><span class="just-synced-dot" aria-hidden="true"></span>${t("deliv.badge.justSynced", "刚刚同步")}</span>` : "";
+  const unreadHtml = c.unreadCount > 0 ? `<span class="zone-tag zone-RED">${t("deliv.badge.unread", `未读 ${esc(c.unreadCount)}`, { n: esc(c.unreadCount) })}</span>` : "";
   const stageColor = c.bossStage === "INTERVIEW" || c.bossStage === "EXCHANGED"
     ? "zone-GREEN"
     : c.bossStage === "NEW_GREET" || c.bossStage === "DRAFT"
@@ -4211,17 +4274,17 @@ function deliveryConvBadgesHtml(c) {
         : "zone-GREEN";
   const stageText = c.platform !== "boss" && c.platform_stage
     ? c.platform_stage
-    : (BOSS_STAGE_LABELS[c.bossStage] || "跟进中");
+    : (BOSS_STAGE_LABELS[c.bossStage] || t("stage.default", "跟进中"));
   const stageBadge = `<span class="zone-tag ${stageColor}">${esc(stageText)}</span>`;
   let materialBadge = "";
   if (c.isDraft) {
-    materialBadge = `<span class="meta-pill">草稿待发</span>`;
+    materialBadge = `<span class="meta-pill">${t("stage.DRAFT", "草稿待发")}</span>`;
   } else if ((c.platform || "boss") === "boss") {
     materialBadge = c.hasImg
-      ? `<span class="zone-tag zone-GREEN">已发送文字+图片</span>`
+      ? `<span class="zone-tag zone-GREEN">${t("deliv.badge.textImg", "已发送文字+图片")}</span>`
       : c.hasText
-        ? `<span class="meta-pill">已发送文字</span>`
-        : `<span class="meta-pill">HR主动发来</span>`;
+        ? `<span class="meta-pill">${t("deliv.badge.text", "已发送文字")}</span>`
+        : `<span class="meta-pill">${t("deliv.badge.hrInitiated", "HR主动发来")}</span>`;
   }
 
   return `${syncBadge} ${platBadge} ${unreadHtml} ${stageBadge} ${materialBadge}`.trim();
@@ -4245,23 +4308,23 @@ function renderPlatformHealthStrip() {
           ? "dot-green"
           : "dot-gray";
       const statusText = broken
-        ? `熔断：${(ps.breaker_reason || ps.status).slice(0, 18)}`
+        ? t("deliv.health.broken", `熔断：${(ps.breaker_reason || ps.status).slice(0, 18)}`, { reason: (ps.breaker_reason || ps.status).slice(0, 18) })
         : ps.status === "OK"
-          ? `正常 ${ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : ""}`
+          ? t("deliv.health.okTime", `正常 ${ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : ""}`, { time: ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : "" })
           : ps.status === "ERROR"
-            ? "上次异常"
-            : "待同步";
+            ? t("deliv.health.error", "上次异常")
+            : t("deliv.health.pending", "待同步");
       return `
         <div class="plat-health-pill ${broken ? "is-broken" : ""}" title="${esc(ps.breaker_reason || ps.label)}">
           <span class="plat-dot ${dotCls}" aria-hidden="true"></span>
           <strong>${esc(platformShortLabel(ps.platform))}</strong>
           <span class="muted">${esc(statusText)}</span>
-          ${broken ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;font-size:11px;" data-clear-plat-breaker="${esc(ps.platform)}">解熔断</button>` : ""}
+          ${broken ? `<button type="button" class="btn btn-ghost btn-xs" style="padding:1px 6px;font-size:11px;" data-clear-plat-breaker="${esc(ps.platform)}">${t("deliv.health.clear", "解熔断")}</button>` : ""}
         </div>
       `;
     })
     .join("")
-    + (unnotified.length > 0 ? `<span class="zone-tag zone-YELLOW" style="margin-left:auto;">${esc(unnotified.length)} 条未确认新动态</span>` : "");
+    + (unnotified.length > 0 ? `<span class="zone-tag zone-YELLOW" style="margin-left:auto;">${t("deliv.health.unnotified", `${esc(unnotified.length)} 条未确认新动态`, { n: esc(unnotified.length) })}</span>` : "");
 
   els.platformHealthStrip.querySelectorAll("[data-clear-plat-breaker]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -4294,31 +4357,31 @@ function renderDeliveries() {
 
   els.deliveryKpiStrip.innerHTML = `
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>全平台会话与投递</strong></div>
-      <div class="kpi-num">${esc(profConvs.length)} 条 <span class="kpi-inline-note">(${esc(uniqueCompanies)} 家去重企业)</span></div>
-      <div class="kpi-sub">非Boss已投 ${esc(nonBossCount)} · 邮件草稿 ${esc(draftCount)}</div>
+      <div class="kpi-head"><strong>${t("deliv.kpi.ledger", "全平台会话与投递")}</strong></div>
+      <div class="kpi-num">${esc(profConvs.length)} ${t("common.countUnit", "条")} <span class="kpi-inline-note">${t("deliv.kpi.ledgerNote", `(${esc(uniqueCompanies)} 家去重企业)`, { n: esc(uniqueCompanies) })}</span></div>
+      <div class="kpi-sub">${t("deliv.kpi.ledgerSub", `非Boss已投 ${esc(nonBossCount)} · 邮件草稿 ${esc(draftCount)}`, { n: esc(nonBossCount), m: esc(draftCount) })}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>未读 / 新招呼</strong></div>
-      <div class="kpi-num is-warn">未读 ${esc(unreadTotal)} · 新招呼 ${esc(newGreetCount)}</div>
-      <div class="kpi-sub">支持一键只读同步 5 平台</div>
+      <div class="kpi-head"><strong>${t("deliv.kpi.unread", "未读 / 新招呼")}</strong></div>
+      <div class="kpi-num is-warn">${t("deliv.kpi.unreadNum", `未读 ${esc(unreadTotal)} · 新招呼 ${esc(newGreetCount)}`, { n: esc(unreadTotal), m: esc(newGreetCount) })}</div>
+      <div class="kpi-sub">${t("deliv.kpi.unreadSub", "支持一键只读同步 5 平台")}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>Boss 文字 / 图片</strong></div>
-      <div class="kpi-num is-accent">仅文字 ${esc(textOnlyCount)} · 文字+图片 ${esc(textAndImgCount)}</div>
-      <div class="kpi-sub">跨平台企业自动标黄去重</div>
+      <div class="kpi-head"><strong>${t("deliv.kpi.boss", "Boss 文字 / 图片")}</strong></div>
+      <div class="kpi-num is-accent">${t("deliv.kpi.bossNum", `仅文字 ${esc(textOnlyCount)} · 文字+图片 ${esc(textAndImgCount)}`, { n: esc(textOnlyCount), m: esc(textAndImgCount) })}</div>
+      <div class="kpi-sub">${t("deliv.kpi.bossSub", "跨平台企业自动标黄去重")}</div>
     </div>
     <div class="funnel-card kpi-card">
-      <div class="kpi-head"><strong>进展节点</strong></div>
-      <div class="kpi-num is-good">有交换 ${esc(exchangedCount)} · 面试/通知 ${esc(interviewCount)}</div>
-      <div class="kpi-sub">不合适 ${esc(notIntCount)} 个</div>
+      <div class="kpi-head"><strong>${t("deliv.kpi.stages", "进展节点")}</strong></div>
+      <div class="kpi-num is-good">${t("deliv.kpi.stagesNum", `有交换 ${esc(exchangedCount)} · 面试/通知 ${esc(interviewCount)}`, { n: esc(exchangedCount), m: esc(interviewCount) })}</div>
+      <div class="kpi-sub">${t("deliv.kpi.stagesSub", `不合适 ${esc(notIntCount)} 个`, { n: esc(notIntCount) })}</div>
     </div>
   `;
 
   if (els.deliveryProfileFilter) {
     const profiles = [...new Set(convs.map((c) => c.profile_id).filter(Boolean))];
     const prev = state.deliveryProfile || getPrimaryProfileId();
-    els.deliveryProfileFilter.innerHTML = `<option value="ALL">全部账号</option>`
+    els.deliveryProfileFilter.innerHTML = `<option value="ALL">${t("deliv.account.all", "全部账号")}</option>`
       + profiles.map((pid) => `<option value="${esc(pid)}" ${prev === pid ? "selected" : ""}>${esc(profileDisplayName(pid))}</option>`).join("");
   }
 
@@ -4369,7 +4432,7 @@ function renderDeliveries() {
   }
 
   if (filtered.length === 0) {
-    els.deliveriesList.innerHTML = `<p class="muted">当前平台/标签下暂无记录。</p>`;
+    els.deliveriesList.innerHTML = `<p class="muted">${t("deliveries.emptyFiltered", "当前平台/标签下暂无记录。")}</p>`;
     return;
   }
 
@@ -4381,7 +4444,7 @@ function renderDeliveries() {
           <span class="just-synced-pill"><span class="just-synced-dot" aria-hidden="true"></span>${esc(state.lastSyncSummary.label)}</span>
           <span>${esc(state.lastSyncSummary.text)}</span>
         </div>
-        <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-sync-hl">清除高亮</button>
+        <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-sync-hl">${t("deliv.clearHighlight", "清除高亮")}</button>
       </div>
     `
     : "";
@@ -4390,24 +4453,24 @@ function renderDeliveries() {
       const isBoss = (c.platform || "boss") === "boss";
       const canSendImg = Boolean(isBoss && c.job_id && hasResumeImg && !c.hasImg);
       const quoteLabel = c.isDraft
-        ? "邮件草稿主题："
+        ? t("deliv.quote.draft", "邮件草稿主题：")
         : c.lastSender === "ME"
-          ? "我方最近发出："
+          ? t("deliv.quote.me", "我方最近发出：")
           : c.hrInitiated
-            ? "HR主动发来："
-            : "对方最新动态：";
+            ? t("deliv.quote.hr", "HR主动发来：")
+            : t("deliv.quote.other", "对方最新动态：");
       return `
         <article class="delivery-card ${c.isJustSynced ? "is-just-synced" : ""}">
           <div class="delivery-card-head">
             <div>
               <strong>${esc(c.company_name)}</strong>${c.job_title ? ` · <span>${esc(c.job_title)}</span>` : ""}
               ${c.salary_range ? ` <span class="meta-pill">${esc(c.salary_range)}</span>` : ""}
-              <span class="muted" style="margin-left:6px;">${esc(profileDisplayName(c.profile_id))} · ${esc(fmtTime(c.created_at))}${c.msgCount > 1 ? ` · 共${esc(c.msgCount)}条动态` : ""}</span>
+              <span class="muted" style="margin-left:6px;">${esc(profileDisplayName(c.profile_id))} · ${esc(fmtTime(c.created_at))}${c.msgCount > 1 ? ` · ${t("deliv.msgCount", `共${esc(c.msgCount)}条动态`, { n: esc(c.msgCount) })}` : ""}</span>
             </div>
             <div class="delivery-card-badges">
               ${deliveryConvBadgesHtml(c)}
               ${c.job_id ? `
-                <select class="input-compact" style="padding:2px 6px;font-size:11.5px;" data-conv-stage="${c.job_id}" aria-label="切换对话阶段">
+                <select class="input-compact" style="padding:2px 6px;font-size:11.5px;" data-conv-stage="${c.job_id}" aria-label="${esc(t("deliv.stageSelectAria", "切换对话阶段"))}">
                   ${Object.entries(BOSS_STAGE_LABELS).map(([k, v]) => `<option value="${k}" ${c.bossStage === k ? "selected" : ""}>${v}</option>`).join("")}
                 </select>
               ` : ""}
@@ -4417,11 +4480,11 @@ function renderDeliveries() {
           <div class="delivery-card-actions">
             <span class="muted" style="font-size:12px;">${esc(c.detail || "")}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? "连续沟通" : "查看动态/生成回复"}</button>` : ""}
-              ${isBoss && c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">查看岗位详情</button>` : ""}
-              ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">发送图片简历</button>` : ""}
-              ${isBoss && c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">在 Ego 打开</button>` : ""}
-              ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" data-open-https="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">原平台打开</a>` : ""}
+              ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? t("deliv.action.followup", "连续沟通") : t("deliv.action.nonBossFollowup", "查看动态/生成回复")}</button>` : ""}
+              ${isBoss && c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">${t("deliv.action.viewJob", "查看岗位详情")}</button>` : ""}
+              ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${t("deliv.action.sendImg", "发送图片简历")}</button>` : ""}
+              ${isBoss && c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${t("deliv.action.egoOpen", "在 Ego 打开")}</button>` : ""}
+              ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" data-open-https="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">${t("deliv.action.platOpen", "原平台打开")}</a>` : ""}
             </div>
           </div>
         </article>
@@ -4480,14 +4543,14 @@ function renderDeliveries() {
     btn.addEventListener("click", async () => {
       const jobId = btn.dataset.delivSendImg;
       const pid = btn.dataset.delivProfile;
-      setWorkerBusy(true, `正在用 ${pid} 补发高清图片简历...`);
+      setWorkerBusy(true, t("action.sendImgBusy", `正在用 ${pid} 补发高清图片简历...`, { id: pid }));
       try {
         const res = await api(`/api/jobs/${jobId}/deliver`, {
           method: "POST",
           body: JSON.stringify({ profileId: pid, onlySendImage: true, autoSend: true, sendImageResume: true }),
         });
         if (res.status === "VERIFICATION_REQUIRED") showVerifyBanner(res);
-        else els.liveLogLatest.textContent = res.delivery?.message || "已完成补发图片尝试";
+        else els.liveLogLatest.textContent = res.delivery?.message || t("action.sendImgDone", "已完成补发图片尝试");
         await refreshState();
       } catch (err) {
         appAlert(err.message, { type: "error" });
@@ -4501,7 +4564,7 @@ function renderDeliveries() {
 function renderDeliveryLogs() {
   const convs = buildConversationLedger();
   if (convs.length === 0) {
-    els.deliveryLogsList.innerHTML = `<p class="muted">暂无沟通记录。</p>`;
+    els.deliveryLogsList.innerHTML = `<p class="muted">${t("deliveries.empty", "暂无沟通记录。")}</p>`;
     return;
   }
   els.deliveryLogsList.innerHTML = convs
@@ -4537,7 +4600,7 @@ document.querySelectorAll(".seg-btn[data-delivery-filter]").forEach((btn) => {
 });
 
 els.btnSyncAllPlatforms?.addEventListener("click", async () => {
-  setWorkerBusy(true, "正在只读同步 5 平台（Boss/智联/51job/牛客/163邮箱）...");
+  setWorkerBusy(true, t("sync.all.busy", "正在只读同步 5 平台（Boss/智联/51job/牛客/163邮箱）..."));
   try {
     const res = await api("/api/deliveries/sync-platforms", {
       method: "POST",
@@ -4551,16 +4614,16 @@ els.btnSyncAllPlatforms?.addEventListener("click", async () => {
     state.justSyncedJobIds = new Set(updIds);
     const brokenList = Object.entries(res.platform_results || {})
       .filter(([, r]) => r.status === "VERIFICATION_REQUIRED" || r.status === "AUTH_EXPIRED")
-      .map(([p, r]) => `${platformShortLabel(p)}(${r.status === "AUTH_EXPIRED" ? "需重登" : "需验证"})`);
+      .map(([p, r]) => `${platformShortLabel(p)}(${r.status === "AUTH_EXPIRED" ? t("sync.all.needReauth", "需重登") : t("sync.all.needVerify", "需验证")})`);
     const summaryParts = [];
-    if (newCnt > 0) summaryParts.push(`发现 ${newCnt} 条新动态/回复`);
-    else if (updIds.length > 0) summaryParts.push(`更新 ${updIds.length} 条会话记录`);
-    else summaryParts.push("各平台均已是最新状态");
-    if (brokenList.length > 0) summaryParts.push(`单平台熔断：${brokenList.join("、")}`);
-    const msg = `全平台只读同步完成：${summaryParts.join("；")}`;
+    if (newCnt > 0) summaryParts.push(t("sync.all.newEvents", `发现 ${newCnt} 条新动态/回复`, { n: newCnt }));
+    else if (updIds.length > 0) summaryParts.push(t("sync.all.updated", `更新 ${updIds.length} 条会话记录`, { n: updIds.length }));
+    else summaryParts.push(t("sync.all.upToDate", "各平台均已是最新状态"));
+    if (brokenList.length > 0) summaryParts.push(t("sync.all.broken", `单平台熔断：${brokenList.join("、")}`, { list: brokenList.join("、") }));
+    const msg = t("sync.all.done", `全平台只读同步完成：${summaryParts.join("；")}`, { summary: summaryParts.join("；") });
     state.lastSyncSummary = {
-      label: "全平台同步",
-      text: updIds.length > 0 ? `已置顶高亮 ${updIds.length} 条刚刚同步/更新的会话（${summaryParts.join("；")}）` : msg,
+      label: t("sync.all.label", "全平台同步"),
+      text: updIds.length > 0 ? t("sync.all.highlight", `已置顶高亮 ${updIds.length} 条刚刚同步/更新的会话（${summaryParts.join("；")}）`, { n: updIds.length, summary: summaryParts.join("；") }) : msg,
     };
     if (updIds.length > 0) {
       state.deliveryPlatform = "ALL";
@@ -4572,7 +4635,7 @@ els.btnSyncAllPlatforms?.addEventListener("click", async () => {
     showToast(msg, { type: updIds.length > 0 ? "success" : "info" });
     await refreshState();
   } catch (err) {
-    appAlert(err.message.includes("Not found") ? "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。" : err.message, { title: "全平台同步提示", type: "error" });
+    appAlert(err.message.includes("Not found") ? t("sync.all.stale", "当前运行中的旧版服务尚未切服重启，待重启后即可启用全平台同步。") : err.message, { title: t("sync.all.toastTitle", "全平台同步提示"), type: "error" });
   } finally {
     setWorkerBusy(false);
   }
@@ -4594,7 +4657,7 @@ els.deliverySearchInput?.addEventListener("input", () => {
 });
 
 els.btnSyncBossChats?.addEventListener("click", async () => {
-  setWorkerBusy(true, "正在从 Boss 聊天列表同步最新对话与 HR 回复...");
+  setWorkerBusy(true, t("sync.boss.busy", "正在从 Boss 聊天列表同步最新对话与 HR 回复..."));
   try {
     const res = await api("/api/deliveries/sync-boss", { method: "POST", body: JSON.stringify({}) });
     if (res.status === "VERIFICATION_REQUIRED") {
@@ -4609,12 +4672,12 @@ els.btnSyncBossChats?.addEventListener("click", async () => {
       state.justSyncedJobIds = new Set(updIds);
       const names = (res.matchedCompanies || []).slice(0, 4).join("、");
       const msg = (nNew > 0 || nUpd > 0)
-        ? `Boss 同步完成：新增 ${nNew} 条、更新 ${nUpd} 条（${names || "已更新台账"}）`
-        : "同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「连续沟通」即可自动拉取。";
+        ? t("sync.boss.done", `Boss 同步完成：新增 ${nNew} 条、更新 ${nUpd} 条（${names || t("sync.boss.ledgerUpdated", "已更新台账")}）`, { n: nNew, m: nUpd, names: names || t("sync.boss.ledgerUpdated", "已更新台账") })
+        : t("sync.boss.upToDate", "同步完成，已是最新状态；如需看完整多轮聊天记录，点卡片上的「连续沟通」即可自动拉取。");
       state.lastSyncSummary = {
-        label: "仅同步 Boss",
+        label: t("sync.boss.label", "仅同步 Boss"),
         text: updIds.length > 0
-          ? `本次同步置顶高亮 ${updIds.length} 条会话：${names || msg}`
+          ? t("sync.boss.highlight", `本次同步置顶高亮 ${updIds.length} 条会话：${names || msg}`, { n: updIds.length, summary: names || msg })
           : msg,
       };
       if (updIds.length > 0) {
@@ -4644,7 +4707,7 @@ function renderFollowupModalBody() {
   const msgs = state.followupMessages || [];
   const hasImgAsset = Boolean(state.data?.resume_image?.exists);
 
-  els.followupModalSub.textContent = `[${platformFullLabel(job.platform)}] ${job.company_name} · ${job.job_title} · 当前状态：${job.platform_stage || STATUS_LABELS[job.status] || job.status}`;
+  els.followupModalSub.textContent = t("followup.sub", `[${platformFullLabel(job.platform)}] ${job.company_name} · ${job.job_title} · 当前状态：${job.platform_stage || statusLabel(job.status) || job.status}`, { platform: platformFullLabel(job.platform), company: job.company_name, job: job.job_title, stage: job.platform_stage || statusLabel(job.status) || job.status });
   if (els.followupSyncBtn) els.followupSyncBtn.hidden = !isBoss;
   if (els.followupSendBtn) els.followupSendBtn.hidden = !isBoss;
   if (els.followupSendImgWrap) els.followupSendImgWrap.hidden = !isBoss;
@@ -4654,19 +4717,19 @@ function renderFollowupModalBody() {
     if (hasUrl) els.followupOpenExtLink.href = job.job_url;
   }
   els.followupImgUnlockPill.textContent = !isBoss
-    ? `${platformShortLabel(job.platform)} 只读监控模式（复制后去原平台回复）`
+    ? t("followup.readonlyMode", `${platformShortLabel(job.platform)} 只读监控模式（复制后去原平台回复）`, { plat: platformShortLabel(job.platform) })
     : !hasImgAsset
-      ? "未配置图片简历"
+      ? t("followup.noImgAsset", "未配置图片简历")
       : state.followupCanSendImg
-        ? "Boss已解锁发图"
+        ? t("followup.imgUnlocked", "Boss已解锁发图")
         : msgs.some((m) => m.sender === "HR")
-          ? "HR已回，可尝试发图"
-          : "对方回复前 Boss 暂锁首图";
+          ? t("followup.imgHrReplied", "HR已回，可尝试发图")
+          : t("followup.imgLocked", "对方回复前 Boss 暂锁首图");
 
   if (msgs.length === 0) {
     els.followupChatThread.innerHTML = isBoss
-      ? `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">暂无本地缓存对话，点击右上角「拉取最新 Boss 对话」或在下方粘贴 HR 回复。</div>`
-      : `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || STATUS_LABELS[job.status] || job.status)}）。${job.custom_greeting ? `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>` : ""}可在下方粘贴 HR 回复生成参考回复。</div>`;
+      ? `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">${t("followup.emptyBoss", "暂无本地缓存对话，点击右上角「拉取最新 Boss 对话」或在下方粘贴 HR 回复。")}</div>`
+      : `<div class="muted" style="text-align:center;margin:auto;padding:24px 12px;font-size:12.5px;">${t("followup.emptyNonBoss", `当前为 ${esc(platformFullLabel(job.platform))} 只读记录（状态：${esc(job.platform_stage || statusLabel(job.status) || job.status)}）。`, { plat: esc(platformFullLabel(job.platform)), stage: esc(job.platform_stage || statusLabel(job.status) || job.status) })}${job.custom_greeting ? t("followup.emptyNonBossGreeting", `<div style="margin-top:8px;text-align:left;"><strong>投递/邮件主题：</strong>${esc(job.custom_greeting)}</div>`, { greeting: esc(job.custom_greeting) }) : ""}${t("followup.emptyNonBossSuffix", "可在下方粘贴 HR 回复生成参考回复。")}</div>`;
   } else {
     // Deduplicate consecutive identical messages (e.g. synced timestamp + "最新" duplicate)
     const dedupedMsgs = [];
@@ -4695,7 +4758,7 @@ function renderFollowupModalBody() {
         const isImgPlaceholder = /^\[图片(?:消息|简历)?\]$/.test(cleanBody);
         const isImg = Boolean(m.imageUrl || m.kind === "image" || isImgPlaceholder);
         const isResume = Boolean(m.kind === "resume" || /附件简历|微简历|已发送.*简历/i.test(cleanBody));
-        const senderLabel = m.sender === "ME" ? "我" : (m.sender === "HR" ? "HR" : "系统");
+        const senderLabel = m.sender === "ME" ? t("followup.sender.me", "我") : (m.sender === "HR" ? t("followup.sender.hr", "HR") : t("followup.sender.system", "系统"));
         const rowCls = m.sender === "ME" ? "is-me" : (m.sender === "HR" ? "is-hr" : "is-system");
         const bubbleCls = m.sender === "ME" ? "chat-bubble-me" : (m.sender === "HR" ? "chat-bubble-hr" : "chat-bubble-system");
         const resumeUrl = hasImgAsset ? (_resumeImgCache.dataUrl || (!isTauriRuntime() ? state.data.resume_image.url : "")) : "";
@@ -4708,10 +4771,10 @@ function renderFollowupModalBody() {
         const imgHtml = isImg && (primaryImgSrc || needsLocalImg)
           ? `<div class="chat-bubble-img-wrap"><img class="chat-bubble-img" src="${esc(primaryImgSrc)}" referrerpolicy="no-referrer" alt="聊天图片"${fallbackAttr}${localAttr} data-preview-chat-img></div>`
           : isImg
-            ? `<div class="muted" style="font-size:12px;">[图片未加载，点右上角「拉取最新 Boss 对话」查看]</div>`
+            ? `<div class="muted" style="font-size:12px;">${t("followup.imgNotLoaded", "[图片未加载，点右上角「拉取最新 Boss 对话」查看]")}</div>`
             : "";
         const resumeBadgeHtml = isResume && !isImg
-          ? `<div class="chat-bubble-attach">附件简历 · ${esc(cleanBody.replace(/^\[|\]$/g, "") || "已发送附件简历")}</div>`
+          ? `<div class="chat-bubble-attach">${t("followup.attachResume", `附件简历 · ${esc(cleanBody.replace(/^\[|\]$/g, "") || t("followup.attachResumeSent", "已发送附件简历"))}`, { name: esc(cleanBody.replace(/^\[|\]$/g, "") || t("followup.attachResumeSent", "已发送附件简历")) })}</div>`
           : "";
         const showText = cleanBody && !(isImg && isImgPlaceholder) && !resumeBadgeHtml;
         const timeText = m.time ? esc(m.time) : "";
@@ -4745,14 +4808,14 @@ function renderFollowupModalBody() {
 
   const adv = state.followupAdvice;
   if (adv) {
-    els.followupIntentTitle.textContent = `对方意图：${adv.intent_label || "待分析"}`;
+    els.followupIntentTitle.textContent = t("followup.intent", `对方意图：${adv.intent_label || t("followup.intentPendingLabel", "待分析")}`, { label: adv.intent_label || t("followup.intentPendingLabel", "待分析") });
     if (els.followupModelBadge) {
       if (adv.used_llm) {
         const elapsedTxt = formatElapsedSec(adv.elapsed_ms);
         const modelShort = String(adv.llm_model || "").trim();
         els.followupModelBadge.hidden = false;
-        els.followupModelBadge.textContent = [modelShort ? `AI · ${modelShort}` : "AI 定制", elapsedTxt].filter(Boolean).join(" · ");
-        els.followupModelBadge.title = adv.llm_model ? `模型：${adv.llm_model}${elapsedTxt ? `（耗时 ${elapsedTxt}）` : ""}` : "AI 实时定制";
+        els.followupModelBadge.textContent = [modelShort ? t("followup.aiBadgeModel", `AI · ${modelShort}`, { model: modelShort }) : t("followup.aiBadge", "AI 定制"), elapsedTxt].filter(Boolean).join(" · ");
+        els.followupModelBadge.title = adv.llm_model ? t("followup.aiBadgeTitleModel", `模型：${adv.llm_model}${elapsedTxt ? `（耗时 ${elapsedTxt}）` : ""}`, { model: adv.llm_model, elapsed: elapsedTxt ? `（耗时 ${elapsedTxt}）` : "" }) : t("followup.aiBadgeTitleLive", "AI 实时定制");
       } else {
         els.followupModelBadge.hidden = true;
       }
@@ -4760,8 +4823,8 @@ function renderFollowupModalBody() {
     els.followupStrategyTip.innerHTML = esc(adv.strategy_tip || "");
     if (els.followupTraceMeta) {
       const traceParts = [];
-      if (adv.based_on_hr_msg) traceParts.push(`针对 HR 消息「${adv.based_on_hr_msg}」`);
-      if (adv.generated_at) traceParts.push(`生成于 ${fmtShortClock(adv.generated_at)}`);
+      if (adv.based_on_hr_msg) traceParts.push(t("followup.trace.hrMsg", `针对 HR 消息「${adv.based_on_hr_msg}」`, { msg: adv.based_on_hr_msg }));
+      if (adv.generated_at) traceParts.push(t("followup.trace.generatedAt", `生成于 ${fmtShortClock(adv.generated_at)}`, { t: fmtShortClock(adv.generated_at) }));
       if (traceParts.length && adv.used_llm) {
         els.followupTraceMeta.hidden = false;
         els.followupTraceMeta.textContent = traceParts.join(" · ");
@@ -4776,7 +4839,7 @@ function renderFollowupModalBody() {
     const noTemplate = templates.length === 0;
     // 后端明确要求模型且未给模板时：安静地提示，不报错、不塞假模板。
     const quietHint = adv.requires_llm && noTemplate
-      ? `<div class="inline-note"><span>未配置 AI 模型，可直接手写回复或点击个人常用语</span><button type="button" class="btn-text" id="followup-goto-settings-btn">前往设置</button></div>`
+      ? `<div class="inline-note"><span>${t("followup.noModelHint", "未配置 AI 模型，可直接手写回复或点击个人常用语")}</span><button type="button" class="btn-text" id="followup-goto-settings-btn">${t("followup.gotoSettings", "前往设置")}</button></div>`
       : "";
     els.followupTemplatesList.innerHTML = quietHint
       + templates
@@ -4784,7 +4847,7 @@ function renderFollowupModalBody() {
         <button type="button" class="reply-tpl-card ${curText === t.text ? "active" : ""}" data-followup-tpl="${idx}">
           <div class="reply-tpl-head">
             <span>${esc(t.label)}</span>
-            <span class="meta-pill">${esc(t.tag || "参考")}</span>
+            <span class="meta-pill">${esc(t.tag || t("followup.tplTag", "参考"))}</span>
           </div>
           <div class="muted" style="font-size:12px;line-height:1.45;">${esc(t.text)}</div>
         </button>
@@ -4822,7 +4885,7 @@ function renderFollowupModalBody() {
   if (!hasImgAsset) els.followupSendImgChk.checked = false;
 }
 
-function setFollowupAiProgress(running, { title = "AI 正在生成参考回复", steps = ["分析 HR 最新消息意图", "结合简历事实生成参考回复"] } = {}) {
+function setFollowupAiProgress(running, { title = t("followup.aiProgress.defaultTitle", "AI 正在生成参考回复"), steps = [t("followup.aiProgress.defaultStep1", "分析 HR 最新消息意图"), t("followup.aiProgress.defaultStep2", "结合简历事实生成参考回复")] } = {}) {
   if (state.followupAiTimerId) {
     clearInterval(state.followupAiTimerId);
     state.followupAiTimerId = null;
@@ -4835,7 +4898,7 @@ function setFollowupAiProgress(running, { title = "AI 正在生成参考回复",
     }
     if (els.followupRecalcBtn) {
       els.followupRecalcBtn.disabled = false;
-      els.followupRecalcBtn.textContent = "重新生成";
+      els.followupRecalcBtn.textContent = t("followup.recalc", "重新生成");
     }
     return;
   }
@@ -4844,7 +4907,7 @@ function setFollowupAiProgress(running, { title = "AI 正在生成参考回复",
   const task = { title, model, steps, stepIdx: 0, startedAt };
   if (els.followupRecalcBtn) {
     els.followupRecalcBtn.disabled = true;
-    els.followupRecalcBtn.textContent = "生成中...";
+    els.followupRecalcBtn.textContent = t("followup.aiProgress.busy", "生成中...");
   }
   if (box) {
     box.hidden = false;
@@ -4914,8 +4977,8 @@ async function openFollowupModal(jobId, profileId) {
   }
 
   setFollowupAiProgress(true, {
-    title: "AI 正在分析对话并生成参考回复",
-    steps: ["识别 HR 最新意图", "结合简历事实定制参考回复"],
+    title: t("followup.aiProgress.openTitle", "AI 正在分析对话并生成参考回复"),
+    steps: [t("followup.aiProgress.openStep1", "识别 HR 最新意图"), t("followup.aiProgress.openStep2", "结合简历事实定制参考回复")],
   });
   try {
     const res = await api(`/api/jobs/${jobId}/chat/suggest`, {
@@ -4930,7 +4993,7 @@ async function openFollowupModal(jobId, profileId) {
     renderFollowupModalBody();
     pulseFollowupReplies();
   } catch (err) {
-    els.followupStrategyTip.textContent = `生成模板失败：${err.message}`;
+    els.followupStrategyTip.textContent = t("followup.strategyError", `生成模板失败：${err.message}`, { msg: err.message });
   } finally {
     setFollowupAiProgress(false);
   }
@@ -4939,12 +5002,12 @@ async function openFollowupModal(jobId, profileId) {
 async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
   if (!state.followupJobId) return;
   els.followupSyncBtn.disabled = true;
-  els.followupStrategyTip.textContent = "正在自动拉取 Boss 实时完整对话并生成参考回复...";
+  els.followupStrategyTip.textContent = t("followup.syncBusy", "正在自动拉取 Boss 实时完整对话并生成参考回复...");
   setFollowupAiProgress(true, {
-    title: "同步 Boss 实时对话并生成回复",
-    steps: ["从 Boss 拉取完整聊天记录", "AI 分析意图并定制参考回复"],
+    title: t("followup.aiProgress.syncTitle", "同步 Boss 实时对话并生成回复"),
+    steps: [t("followup.aiProgress.syncStep1", "从 Boss 拉取完整聊天记录"), t("followup.aiProgress.syncStep2", "AI 分析意图并定制参考回复")],
   });
-  setWorkerBusy(true, "正在从 Boss 拉取真实对话记录并生成参考回复...");
+  setWorkerBusy(true, t("followup.syncBusyWorker", "正在从 Boss 拉取真实对话记录并生成参考回复..."));
   try {
     const res = await api(`/api/jobs/${state.followupJobId}/chat/sync`, {
       method: "POST",
@@ -4972,7 +5035,7 @@ async function syncFollowupFromBoss({ silentNotFound = false } = {}) {
     pulseFollowupReplies();
   } catch (err) {
     if (!silentNotFound) appAlert(err.message, { type: "error" });
-    else els.followupStrategyTip.textContent = `拉取实时对话失败：${err.message}`;
+    else els.followupStrategyTip.textContent = t("followup.syncFail", `拉取实时对话失败：${err.message}`, { msg: err.message });
   } finally {
     els.followupSyncBtn.disabled = false;
     setFollowupAiProgress(false);
@@ -4990,14 +5053,14 @@ els.followupRecalcBtn?.addEventListener("click", async () => {
   if (!state.followupJobId) return;
   const manualLine = els.followupManualHrInput.value.trim();
   const nextMsgs = manualLine
-    ? [...(state.followupMessages || []), { sender: "HR", time: "刚才", text: manualLine }]
+    ? [...(state.followupMessages || []), { sender: "HR", time: t("followup.msgJustNow", "刚才"), text: manualLine }]
     : (state.followupMessages || []);
   state.followupMessages = nextMsgs;
   els.followupManualHrInput.value = "";
   renderFollowupModalBody();
   setFollowupAiProgress(true, {
-    title: "AI 正在重新定制参考回复",
-    steps: ["读取最新对话上下文", "大模型生成高匹配度回复方案"],
+    title: t("followup.aiProgress.recalcTitle", "AI 正在重新定制参考回复"),
+    steps: [t("followup.aiProgress.recalcStep1", "读取最新对话上下文"), t("followup.aiProgress.recalcStep2", "大模型生成高匹配度回复方案")],
   });
   try {
     const res = await api(`/api/jobs/${state.followupJobId}/chat/suggest`, {
@@ -5022,8 +5085,8 @@ els.followupCopyBtn?.addEventListener("click", async () => {
   const txt = els.followupReplyTextarea.value.trim();
   if (!txt) return;
   await navigator.clipboard.writeText(txt);
-  els.followupCopyBtn.textContent = "已复制";
-  setTimeout(() => { els.followupCopyBtn.textContent = "复制回复"; }, 1400);
+  els.followupCopyBtn.textContent = t("common.copied", "已复制");
+  setTimeout(() => { els.followupCopyBtn.textContent = t("followup.copyReplyBtn", "复制回复"); }, 1400);
 });
 
 els.followupPreviewImgBtn?.addEventListener("click", async () => {
@@ -5039,9 +5102,9 @@ els.followupSendBtn?.addEventListener("click", async () => {
   if (!state.followupJobId) return;
   const replyText = els.followupReplyTextarea.value.trim();
   const sendImageResume = Boolean(els.followupSendImgChk.checked);
-  if (!replyText && !sendImageResume) return showToast("请先选择或输入回复内容，或勾选图片简历", { type: "warn" });
+  if (!replyText && !sendImageResume) return showToast(t("followup.sendEmpty", "请先选择或输入回复内容，或勾选图片简历"), { type: "warn" });
   els.followupSendBtn.disabled = true;
-  setWorkerBusy(true, "正在通过 Ego 发送跟进回复...");
+  setWorkerBusy(true, t("followup.sendBusy", "正在通过 Ego 发送跟进回复..."));
   try {
     const res = await api(`/api/jobs/${state.followupJobId}/chat/send`, {
       method: "POST",
@@ -5059,10 +5122,10 @@ els.followupSendBtn?.addEventListener("click", async () => {
     state.followupAdvice = res.advice || state.followupAdvice;
     els.followupReplyTextarea.value = "";
     els.followupReplyLen.textContent = "0";
-    els.liveLogLatest.textContent = res.delivery?.message || "已发送回复";
+    els.liveLogLatest.textContent = res.delivery?.message || t("followup.sendDone", "已发送回复");
     await refreshState();
     renderFollowupModalBody();
-    showToast(res.delivery?.message || "已发送回复", { type: "success" });
+    showToast(res.delivery?.message || t("followup.sendDone", "已发送回复"), { type: "success" });
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
@@ -5092,8 +5155,8 @@ document.querySelectorAll("[data-batch-top]").forEach((btn) => {
     updateBatchBarUi();
     renderJobList();
     els.liveLogLatest.textContent = picked.length > 0
-      ? `已按当前排序选中前 ${picked.length} 个待沟通岗位`
-      : "当前筛选条件下暂无可批量打招呼的待沟通岗位";
+      ? t("batchflow.picked", `已按当前排序选中前 ${picked.length} 个待沟通岗位`, { n: picked.length })
+      : t("batchflow.pickedNone", "当前筛选条件下暂无可批量打招呼的待沟通岗位");
   });
 });
 
@@ -5122,9 +5185,9 @@ els.btnBatchFavorite?.addEventListener("click", async () => {
     } else {
       await refreshState();
     }
-    els.liveLogLatest.textContent = `已批量收藏 ${res.updated ?? ids.length} 个岗位，可在「已收藏」分类中查看`;
+    els.liveLogLatest.textContent = t("batchflow.favorited", `已批量收藏 ${res.updated ?? ids.length} 个岗位，可在「已收藏」分类中查看`, { n: res.updated ?? ids.length });
   } catch (err) {
-    appAlert(`批量收藏失败：${err.message}`, { title: "批量收藏失败", type: "error" });
+    appAlert(t("batchflow.favFail", `批量收藏失败：${err.message}`, { msg: err.message }), { title: t("batchflow.favFailTitle", "批量收藏失败"), type: "error" });
   }
 });
 
@@ -5140,7 +5203,7 @@ els.btnBatchStop?.addEventListener("click", () => {
   state.batchAbortRequested = true;
   if (els.batchProgressText) {
     els.batchProgressText.hidden = false;
-    els.batchProgressText.textContent = "正在停止批量投递，当前条完成后将中止队列...";
+    els.batchProgressText.textContent = t("batchflow.stopping", "正在停止批量投递，当前条完成后将中止队列...");
   }
 });
 
@@ -5163,11 +5226,11 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
   const sendImageResume = Boolean(els.batchSendImgChk?.checked && state.data?.resume_image?.exists);
 
   if (!llmReady && !greetingText) {
-    showToast("未配置 AI 模型，请先填写批量使用的打招呼内容", { type: "warn" });
+    showToast(t("batchflow.noGreeting", "未配置 AI 模型，请先填写批量使用的打招呼内容"), { type: "warn" });
     els.batchGreetingInput?.focus();
     return;
   }
-  if (!(await appConfirm(`确认批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`, { title: "确认批量投递", okText: "开始发送", type: "info" }))) {
+  if (!(await appConfirm(t("batchflow.confirm", `确认批量打招呼这 ${targets.length} 个岗位吗？\n\n系统会自动低速间隔 4.5~7.5 秒发送，遇到已沟通过或黑名单公司将自动跳过，遇到验证立即暂停。`, { n: targets.length }), { title: t("batchflow.confirmTitle", "确认批量投递"), okText: t("batchflow.confirmOk", "开始发送"), type: "info" }))) {
     return;
   }
 
@@ -5192,12 +5255,12 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
       if (latestJob.blacklisted || CONTACTED_STATUSES.has(latestJob.status) || sameAccountContacted) {
         skippedCount++;
         state.batchSelectedIds.delete(latestJob.id);
-        if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel}：黑名单或此前已沟通，已自动防重跳过`;
+        if (els.batchProgressText) els.batchProgressText.textContent = t("batchflow.progressSkipped", `${stepLabel}：黑名单或此前已沟通，已自动防重跳过`, { step: stepLabel });
         continue;
       }
 
-      setWorkerBusy(true, `批量打招呼 ${stepLabel} (${profileId})`);
-      if (els.batchProgressText) els.batchProgressText.textContent = `正在投递 ${stepLabel}（账号：${profileDisplayName(profileId)}）...`;
+      setWorkerBusy(true, t("batchflow.busyLabel", `批量打招呼 ${stepLabel} (${profileId})`, { step: stepLabel, account: profileId }));
+      if (els.batchProgressText) els.batchProgressText.textContent = t("batchflow.progressSending", `正在投递 ${stepLabel}（账号：${profileDisplayName(profileId)}）...`, { step: stepLabel, account: profileDisplayName(profileId) });
 
       try {
         const res = await api(`/api/jobs/${latestJob.id}/deliver`, {
@@ -5213,12 +5276,12 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
         if (res.status === "VERIFICATION_REQUIRED") {
           verifyHalted = true;
           showVerifyBanner(res);
-          if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel} 触发验证，已停止队列保护账号`;
+          if (els.batchProgressText) els.batchProgressText.textContent = t("batchflow.progressVerify", `${stepLabel} 触发验证，已停止队列保护账号`, { step: stepLabel });
           break;
         }
         okCount++;
         state.batchSelectedIds.delete(latestJob.id);
-        els.liveLogLatest.textContent = `${stepLabel}：${res.delivery?.message || "已发出"}`;
+        els.liveLogLatest.textContent = t("batchflow.progressStep", `${stepLabel}：${res.delivery?.message || t("batchflow.sentDefault", "已发出")}`, { step: stepLabel, result: res.delivery?.message || t("batchflow.sentDefault", "已发出") });
         await refreshState();
       } catch (err) {
         if (/防重复|黑名单/.test(err.message)) {
@@ -5226,14 +5289,14 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
           state.batchSelectedIds.delete(latestJob.id);
         } else {
           failedCount++;
-          if (els.batchProgressText) els.batchProgressText.textContent = `${stepLabel} 失败：${err.message}`;
+          if (els.batchProgressText) els.batchProgressText.textContent = t("batchflow.progressFail", `${stepLabel} 失败：${err.message}`, { step: stepLabel, msg: err.message });
           if (/防封熔断|安全上限/.test(err.message)) break;
         }
       }
 
       if (i < targets.length - 1 && !state.batchAbortRequested && !verifyHalted) {
         const waitMs = 4500 + Math.floor(Math.random() * 3000);
-        if (els.batchProgressText) els.batchProgressText.textContent = `已完成 ${okCount} 条，防风控冷却 ${(waitMs / 1000).toFixed(1)}s 后继续下一条...`;
+        if (els.batchProgressText) els.batchProgressText.textContent = t("batchflow.progressWait", `已完成 ${okCount} 条，防风控冷却 ${(waitMs / 1000).toFixed(1)}s 后继续下一条...`, { n: okCount, s: (waitMs / 1000).toFixed(1) });
         await sleep(waitMs);
       }
     }
@@ -5243,13 +5306,13 @@ els.btnBatchDeliver?.addEventListener("click", async () => {
     setWorkerBusy(false);
     await refreshState();
     const summary = verifyHalted
-      ? `批量队列因安全验证已暂停：成功 ${okCount} 条、防重跳过 ${skippedCount} 条`
+      ? t("batchflow.summaryVerify", `批量队列因安全验证已暂停：成功 ${okCount} 条、防重跳过 ${skippedCount} 条`, { ok: okCount, skip: skippedCount })
       : state.batchAbortRequested
-        ? `已手动停止批量投递：成功 ${okCount} 条、跳过 ${skippedCount} 条、失败 ${failedCount} 条`
-        : `批量投递完成：成功 ${okCount} 条、防重/黑名单跳过 ${skippedCount} 条、失败 ${failedCount} 条${failedCount > 0 ? "\n\n可在「沟通跟进」查看每条原因。" : ""}`;
+        ? t("batchflow.summaryAborted", `已手动停止批量投递：成功 ${okCount} 条、跳过 ${skippedCount} 条、失败 ${failedCount} 条`, { ok: okCount, skip: skippedCount, fail: failedCount })
+        : t("batchflow.summaryDone", `批量投递完成：成功 ${okCount} 条、防重/黑名单跳过 ${skippedCount} 条、失败 ${failedCount} 条${failedCount > 0 ? "\n\n可在「沟通跟进」查看每条原因。" : ""}`, { ok: okCount, skip: skippedCount, fail: failedCount, suffix: failedCount > 0 ? t("batchflow.summarySuffix", "\n\n可在「沟通跟进」查看每条原因。") : "" });
     if (els.batchProgressText) els.batchProgressText.textContent = summary;
     els.liveLogLatest.textContent = summary;
-    appAlert(summary, { title: "批量打招呼完成", type: "success" });
+    appAlert(summary, { title: t("batchflow.doneTitle", "批量打招呼完成"), type: "success" });
   }
 });
 
@@ -5276,7 +5339,7 @@ els.btnSaveWatchlist.addEventListener("click", async () => {
     body: JSON.stringify({ watchlist_keywords: JSON.stringify(state.watchlist) }),
   });
   await refreshState();
-  els.liveLogLatest.textContent = `已保存 ${state.watchlist.length} 个默认巡检词`;
+  els.liveLogLatest.textContent = t("patrol.savedDefaultWords", `已保存 ${state.watchlist.length} 个默认巡检词`, { n: state.watchlist.length });
 });
 
 // Safe minimal Markdown -> HTML renderer for in-app Release Notes (strictly XSS-escaped)
@@ -5329,7 +5392,7 @@ function renderReleaseNotesHtml(rawMd) {
       }
       skippingInstallSection = false;
       const lvl = hMatch[1].length <= 2 ? "h4" : "h5";
-      const labelMap = { Added: "新增功能", Fixed: "问题修复", Changed: "体验优化", Performance: "性能优化" };
+      const labelMap = { Added: t("update.notes.added", "新增功能"), Fixed: t("update.notes.fixed", "问题修复"), Changed: t("update.notes.changed", "体验优化"), Performance: t("update.notes.performance", "性能优化") };
       const cleanTitle = labelMap[title] || title;
       blocks.push(`<${lvl} class="upd-md-${lvl}">${formatInlineMd(cleanTitle)}</${lvl}>`);
       continue;
@@ -5366,9 +5429,9 @@ function formatBytesMb(bytes) {
 // GitHub Update Flow
 async function checkUpdates({ openModal = false, silent = false } = {}) {
   if (openModal) {
-    els.updateStatusText.textContent = "正在检查最新版本...";
+    els.updateStatusText.textContent = t("update.checking", "正在检查最新版本...");
     if (els.updateStateBadge) els.updateStateBadge.hidden = true;
-    if (els.updateMetaRow) els.updateMetaRow.textContent = "正在连接 GitHub Releases 清单...";
+    if (els.updateMetaRow) els.updateMetaRow.textContent = t("update.connecting", "正在连接 GitHub Releases 清单...");
     if (els.updateNotesWrap) els.updateNotesWrap.hidden = true;
     els.updateNotesBox.innerHTML = "";
     els.updateProgressWrap.hidden = true;
@@ -5385,34 +5448,34 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         : "https://github.com/ShawnLi-code/OfferRouter/releases";
     els.updateReleaseLink.href = safeReleaseUrl;
     if (info.has_update) {
-      els.updateBannerTitle.textContent = `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`;
-      els.updateBannerDesc.textContent = info.asset ? `可一键下载安装 (${info.asset.name})` : "点击查看更新说明";
+      els.updateBannerTitle.textContent = t("update.bannerNew", `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`, { latest: info.latest_version, current: info.current_version });
+      els.updateBannerDesc.textContent = info.asset ? t("update.bannerAsset", `可一键下载安装 (${info.asset.name})`, { name: info.asset.name }) : t("update.bannerNotes", "点击查看更新说明");
       els.updateBanner.hidden = false;
     }
     if (openModal || !silent) {
       const curVer = info.current_version || state.data?.version || "";
       const latVer = info.latest_version || curVer;
       els.updateStatusText.textContent = info.has_update
-        ? `发现新版本 v${latVer}`
-        : `当前已是最新版本 v${curVer}`;
+        ? t("update.statusNew", `发现新版本 v${latVer}`, { ver: latVer })
+        : t("update.statusLatest", `当前已是最新版本 v${curVer}`, { ver: curVer });
 
       if (els.updateStateBadge) {
         els.updateStateBadge.hidden = false;
-        els.updateStateBadge.textContent = info.has_update ? "可更新" : "已是最新";
+        els.updateStateBadge.textContent = info.has_update ? t("update.badge.available", "可更新") : t("update.badge.latest", "已是最新");
         els.updateStateBadge.className = `update-state-badge ${info.has_update ? "is-available" : "is-latest"}`;
       }
 
       if (els.updateMetaRow) {
         const modeLabel = info.install_mode === "portable"
-          ? "便携单文件版"
+          ? t("update.mode.portable", "便携单文件版")
           : info.install_mode === "installer"
-            ? "标准安装版"
+            ? t("update.mode.installer", "标准安装版")
             : info.install_mode === "dmg"
-              ? "macOS 应用"
-              : "桌面客户端";
-        const parts = [`当前 v${curVer}`];
-        if (latVer && latVer !== curVer) parts.push(`线上 v${latVer}`);
-        if (info.published_at) parts.push(`发布于 ${String(info.published_at).slice(0, 10)}`);
+              ? t("update.mode.dmg", "macOS 应用")
+              : t("update.mode.desktop", "桌面客户端");
+        const parts = [t("update.meta.current", `当前 v${curVer}`, { ver: curVer })];
+        if (latVer && latVer !== curVer) parts.push(t("update.meta.online", `线上 v${latVer}`, { ver: latVer }));
+        if (info.published_at) parts.push(t("update.meta.published", `发布于 ${String(info.published_at).slice(0, 10)}`, { date: String(info.published_at).slice(0, 10) }));
         if (info.asset?.size) parts.push(`${modeLabel} · ${formatBytesMb(info.asset.size)}`);
         else parts.push(modeLabel);
         els.updateMetaRow.textContent = parts.join(" · ");
@@ -5432,24 +5495,24 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         const mode = info.install_mode || "";
         els.btnApplyUpdate.textContent =
           mode === "portable"
-            ? "立即下载并原地替换重启"
+            ? t("update.apply.portable", "立即下载并原地替换重启")
             : mode === "installer"
-              ? "立即下载并启动安装升级"
+              ? t("update.apply.installer", "立即下载并启动安装升级")
               : mode === "dmg"
-                ? "下载并打开新版 DMG"
-                : "下载新版更新包";
+                ? t("update.apply.dmg", "下载并打开新版 DMG")
+                : t("update.apply.default", "下载新版更新包");
       }
       if (!els.updateModal.open && !silent) els.updateModal.showModal();
     }
   } catch (err) {
     if (openModal) {
-      els.updateStatusText.textContent = "检查更新失败";
+      els.updateStatusText.textContent = t("update.checkFailed", "检查更新失败");
       if (els.updateStateBadge) {
         els.updateStateBadge.hidden = false;
-        els.updateStateBadge.textContent = "网络异常";
+        els.updateStateBadge.textContent = t("update.badge.error", "网络异常");
         els.updateStateBadge.className = "update-state-badge is-error";
       }
-      if (els.updateMetaRow) els.updateMetaRow.textContent = err.message || "无法连接 GitHub Releases";
+      if (els.updateMetaRow) els.updateMetaRow.textContent = err.message || t("update.checkFailMeta", "无法连接 GitHub Releases");
     }
   } finally {
     if (els.btnRecheckUpdate) els.btnRecheckUpdate.disabled = false;
@@ -5474,11 +5537,11 @@ els.btnApplyUpdate.addEventListener("click", async () => {
   els.btnApplyUpdate.disabled = true;
   els.updateProgressWrap.hidden = false;
   els.updateProgress.value = 0;
-  els.updateProgressLabel.textContent = `正在下载 ${info.asset.name}...`;
+  els.updateProgressLabel.textContent = t("update.downloading", `正在下载 ${info.asset.name}...`, { name: info.asset.name });
   els.updateStatusText.textContent =
     info.install_mode === "portable"
-      ? "正在下载新版便携程序，完成后自动退出、原地替换并重启（数据目录不受影响）..."
-      : "正在下载更新包，完成后将自动启动安装...";
+      ? t("update.portableStatus", "正在下载新版便携程序，完成后自动退出、原地替换并重启（数据目录不受影响）...")
+      : t("update.installerStatus", "正在下载更新包，完成后将自动启动安装...");
   try {
     const res = await api("/api/update/apply", {
       method: "POST",
@@ -5489,14 +5552,14 @@ els.btnApplyUpdate.addEventListener("click", async () => {
       }),
     });
     els.updateProgress.value = 100;
-    els.updateProgressLabel.textContent = "下载完成 100%";
+    els.updateProgressLabel.textContent = t("update.progressDone", "下载完成 100%");
     els.updateStatusText.textContent =
-      res.message || (res.should_exit ? "更新包已就绪，正在退出并启动新版..." : "更新包已下载并打开。");
+      res.message || (res.should_exit ? t("update.readyExit", "更新包已就绪，正在退出并启动新版...") : t("update.downloaded", "更新包已下载并打开。"));
     if (!res.should_exit) {
       els.btnApplyUpdate.disabled = false;
     }
   } catch (err) {
-    els.updateStatusText.textContent = `更新失败：${err.message}`;
+    els.updateStatusText.textContent = t("update.fail", `更新失败：${err.message}`, { msg: err.message });
     els.btnApplyUpdate.disabled = false;
   }
 });
@@ -5504,12 +5567,12 @@ els.btnApplyUpdate.addEventListener("click", async () => {
 // Patrol & Quick Scrape & Re-score
 els.btnPatrol.addEventListener("click", async () => {
   const keywords = [...state.selectedWatchlist];
-  if (keywords.length === 0) return showToast("请至少勾选 1 个巡检岗位词", { type: "warn" });
+  if (keywords.length === 0) return showToast(t("patrol.noWordsToast", "请至少勾选 1 个巡检岗位词"), { type: "warn" });
   const modeVal = els.scrapeMode.value || "";
   const scanMode = "single";
   const profileId = modeVal.startsWith("single:") ? modeVal.slice("single:".length) : getPrimaryProfileId();
 
-  setWorkerBusy(true, `正在低速巡检 ${keywords.length} 类岗位...`);
+  setWorkerBusy(true, t("patrol.busy", `正在低速巡检 ${keywords.length} 类岗位...`, { n: keywords.length }));
   try {
     const res = await api("/api/jobs/patrol", {
       method: "POST",
@@ -5525,7 +5588,7 @@ els.btnPatrol.addEventListener("click", async () => {
     if (res.status === "VERIFICATION_REQUIRED") {
       showVerifyBanner(res);
     } else {
-      els.liveLogLatest.textContent = res.summary || `巡检完成，新增/更新 ${res.savedCount} 条岗位`;
+      els.liveLogLatest.textContent = res.summary || t("patrol.doneLog", `巡检完成，新增/更新 ${res.savedCount} 条岗位`, { n: res.savedCount });
     }
     await refreshState();
   } catch (err) {
@@ -5551,7 +5614,7 @@ els.btnClosePatrolDrawer?.addEventListener("click", () => {
 });
 
 els.btnPatrolRunDrawer?.addEventListener("click", () => {
-  if (state.selectedWatchlist.size === 0) return showToast("请至少勾选 1 个巡检岗位词", { type: "warn" });
+  if (state.selectedWatchlist.size === 0) return showToast(t("patrol.noWordsToast", "请至少勾选 1 个巡检岗位词"), { type: "warn" });
   if (els.patrolDrawer) els.patrolDrawer.hidden = true;
   if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
   els.btnPatrol?.click();
@@ -5560,7 +5623,7 @@ els.btnPatrolRunDrawer?.addEventListener("click", () => {
 els.btnScrape?.addEventListener("click", async () => {
   const query = els.scrapeQuery?.value.trim() || state.watchlist[0] || "";
   if (!query) {
-    showToast("请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）", { type: "warn" });
+    showToast(t("patrol.noQueryToast", "请先输入想搜索的岗位关键词（或在巡检词里添加岗位词）"), { type: "warn" });
     els.scrapeQuery?.focus();
     return;
   }
@@ -5568,7 +5631,7 @@ els.btnScrape?.addEventListener("click", async () => {
   const profileId = modeVal.startsWith("single:")
     ? modeVal.slice("single:".length)
     : getPrimaryProfileId();
-  setWorkerBusy(true, `正在采集「${query}」...`);
+  setWorkerBusy(true, t("patrol.scraping", `正在采集「${query}」...`, { query }));
   try {
     const res = await api("/api/jobs/scrape", {
       method: "POST",
@@ -5597,11 +5660,11 @@ els.scrapeQuery?.addEventListener("keydown", (e) => {
 });
 
 async function reEvaluateAll() {
-  setWorkerBusy(true, "正在按最新简历重算全部岗位匹配分...");
+  setWorkerBusy(true, t("patrol.rescoreBusy", "正在按最新简历重算全部岗位匹配分..."));
   try {
     const res = await api("/api/jobs/re-evaluate-all", { method: "POST" });
     await refreshState();
-    els.liveLogLatest.textContent = `已按最新简历重算全部 ${res.count} 条岗位（精选保留 ${res.passCount} 条）`;
+    els.liveLogLatest.textContent = t("patrol.rescoreDone", `已按最新简历重算全部 ${res.count} 条岗位（精选保留 ${res.passCount} 条）`, { n: res.count, m: res.passCount });
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
@@ -5613,25 +5676,25 @@ els.btnRecalcAll.addEventListener("click", reEvaluateAll);
 
 els.btnPurgeFiltered.addEventListener("click", async () => {
   const cnt = Number(els.cntFiltered.textContent || 0);
-  if (!(await appConfirm(`确定清空这 ${cnt} 条已过滤的杂岗吗？`, { title: "清空已过滤杂岗", okText: "确认清空", danger: true }))) return;
+  if (!(await appConfirm(t("action.purgeConfirm", `确定清空这 ${cnt} 条已过滤的杂岗吗？`, { n: cnt }), { title: t("action.purgeTitle", "清空已过滤杂岗"), okText: t("action.purgeOk", "确认清空"), danger: true }))) return;
   await api("/api/jobs/purge-filtered", { method: "POST" });
   await refreshState();
 });
 
 els.btnCalcCommute.addEventListener("click", async () => {
-  setWorkerBusy(true, "正在通过高德官方 API 批量测算通勤...");
+  setWorkerBusy(true, t("action.calcCommuteBusy", "正在通过高德官方 API 批量测算通勤..."));
   try {
     const res = await api("/api/jobs/enrich-commute", { method: "POST", body: JSON.stringify({}) });
     await refreshState();
-    els.liveLogLatest.textContent = `已完成 ${res.updated} 个精选岗位的通勤测算`;
+    els.liveLogLatest.textContent = t("action.calcCommuteDone", `已完成 ${res.updated} 个精选岗位的通勤测算`, { n: res.updated });
   } catch (err) {
-    const msg = String(err?.message || "通勤测算失败");
+    const msg = String(err?.message || t("action.calcCommuteFail", "通勤测算失败"));
     if (msg.includes("高德")) {
-      if (await appConfirm(`${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`, { title: "需要高德通勤 Key", okText: "前往设置", type: "info" })) {
+      if (await appConfirm(t("action.calcCommuteAmapConfirm", `${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`, { msg }), { title: t("action.calcCommuteAmapTitle", "需要高德通勤 Key"), okText: t("action.calcCommuteAmapOk", "前往设置"), type: "info" })) {
         switchView("settings");
       }
     } else {
-      appAlert(msg, { title: "批量测算通勤失败", type: "error" });
+      appAlert(msg, { title: t("action.calcCommuteFailTitle", "批量测算通勤失败"), type: "error" });
     }
   } finally {
     setWorkerBusy(false);
@@ -5699,7 +5762,7 @@ els.settingsForm.addEventListener("submit", async (e) => {
     if (els.settingsForm?.[name]) els.settingsForm[name].dataset.dirty = "0";
   });
   await refreshState();
-  els.liveLogLatest.textContent = "设置已保存生效";
+  els.liveLogLatest.textContent = t("settings.saved", "设置已保存生效");
 });
 
 ["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt"].forEach((name) => {
@@ -5722,7 +5785,7 @@ async function saveAiConfigOnly() {
     if (form[name]) form[name].dataset.dirty = "0";
   });
   await refreshState();
-  els.liveLogLatest.textContent = "AI 模型配置与提示词已保存启用";
+  els.liveLogLatest.textContent = t("settings.savedAi", "AI 模型配置与提示词已保存启用");
 }
 
 document.getElementById("btn-save-ai")?.addEventListener("click", async () => {
@@ -5731,7 +5794,7 @@ document.getElementById("btn-save-ai")?.addEventListener("click", async () => {
   btn.disabled = true;
   try {
     await saveAiConfigOnly();
-    showToast("AI 模型与提示词已保存，现在打开「连续沟通」将默认使用大模型生成回复。", { type: "success", duration: 4200 });
+    showToast(t("settings.savedAiToast", "AI 模型与提示词已保存，现在打开「连续沟通」将默认使用大模型生成回复。"), { type: "success", duration: 4200 });
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
@@ -5746,7 +5809,7 @@ document.getElementById("btn-fetch-models")?.addEventListener("click", async () 
   const hint = document.getElementById("llm-models-hint");
   if (!form || !btn || !list) return;
   btn.disabled = true;
-  btn.textContent = "拉取中...";
+  btn.textContent = t("settings.fetchModelsBusy", "拉取中...");
   try {
     const res = await api("/api/settings/fetch-models", {
       method: "POST",
@@ -5759,13 +5822,13 @@ document.getElementById("btn-fetch-models")?.addEventListener("click", async () 
       .map((m) => String(typeof m === "string" ? m : m?.id || "").trim())
       .filter(Boolean);
     list.innerHTML = models.map((m) => `<option value="${esc(m)}"></option>`).join("");
-    if (hint) hint.textContent = models.length ? `已拉取 ${models.length} 个模型，可下拉选择或自由手填` : "未拉取到模型，可自由手填";
-    els.liveLogLatest.textContent = models.length ? `已拉取 ${models.length} 个模型` : "未拉取到模型";
+    if (hint) hint.textContent = models.length ? t("settings.modelsHintOk", `已拉取 ${models.length} 个模型，可下拉选择或自由手填`, { n: models.length }) : t("settings.modelsHintEmpty", "未拉取到模型，可自由手填");
+    els.liveLogLatest.textContent = models.length ? t("settings.fetchedModelsLog", `已拉取 ${models.length} 个模型`, { n: models.length }) : t("settings.fetchedNone", "未拉取到模型");
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
     btn.disabled = false;
-    btn.textContent = "拉取模型";
+    btn.textContent = t("settings.fetchModelsBtn", "拉取模型");
   }
 });
 
@@ -5782,7 +5845,7 @@ document.getElementById("btn-test-llm")?.addEventListener("click", async () => {
   const btn = document.getElementById("btn-test-llm");
   if (!form || !btn) return;
   btn.disabled = true;
-  btn.textContent = "测试中...";
+  btn.textContent = t("settings.testLlmBusy", "测试中...");
   try {
     const res = await api("/api/settings/test-llm", {
       method: "POST",
@@ -5793,12 +5856,12 @@ document.getElementById("btn-test-llm")?.addEventListener("click", async () => {
       }),
     });
     await saveAiConfigOnly();
-    showToast(`${res.message || "模型连接成功"} 已自动保存并设为默认回复引擎。`, { type: "success", duration: 4200 });
+    showToast(`${res.message || t("settings.testLlmOk", "模型连接成功")} ${t("settings.testLlmSavedSuffix", "已自动保存并设为默认回复引擎。")}`, { type: "success", duration: 4200 });
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
     btn.disabled = false;
-    btn.textContent = "测试并保存启用";
+    btn.textContent = t("settings.testLlmBtn", "测试并保存启用");
   }
 });
 
@@ -5812,7 +5875,7 @@ async function cancelActiveTask() {
     setWorkerBusy(false);
     await refreshState();
     const label = res.aborted?.abortedLabel;
-    els.liveLogLatest.textContent = label ? `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话` : "已释放任务锁";
+    els.liveLogLatest.textContent = label ? t("action.cancelBusy", `已停止「${label}」并释放浏览器，现在可直接打招呼或拉取对话`, { label }) : t("action.cancelDone", "已释放任务锁");
   } catch (err) {
     appAlert(err.message, { type: "error" });
   } finally {
@@ -5844,8 +5907,8 @@ function handleServerEvent(kind, p) {
       refreshState();
       return;
     }
-    setWorkerBusy(true, `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}`);
-    els.liveLogLatest.textContent = `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}（已累计 ${p.savedCount ?? 0} 条）`;
+    setWorkerBusy(true, t("patrol.progressBusy", `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}`, { step: p.step, total: p.total, profileId: p.profileId, keyword: p.keyword }));
+    els.liveLogLatest.textContent = t("patrol.progressLog", `巡检 [${p.step}/${p.total}] ${p.profileId} · ${p.keyword}（已累计 ${p.savedCount ?? 0} 条）`, { step: p.step, total: p.total, profileId: p.profileId, keyword: p.keyword, n: p.savedCount ?? 0 });
   } else if (kind === "verification" && p) {
     showVerifyBanner(p);
   } else if (kind === "update-progress" && p) {
@@ -5853,8 +5916,8 @@ function handleServerEvent(kind, p) {
     const dlMb = p.downloaded ? (p.downloaded / 1048576).toFixed(1) : "";
     const totalMb = p.total ? (p.total / 1048576).toFixed(1) : "";
     els.updateProgressLabel.textContent = totalMb
-      ? `已下载 ${p.percent || 0}%（${dlMb} / ${totalMb} MB）`
-      : `已下载 ${p.percent || 0}%`;
+      ? t("update.progressPct", `已下载 ${p.percent || 0}%（${dlMb} / ${totalMb} MB）`, { p: p.percent || 0, dl: dlMb, total: totalMb })
+      : t("update.progressPctOnly", `已下载 ${p.percent || 0}%`, { p: p.percent || 0 });
   }
 }
 
@@ -5886,9 +5949,9 @@ document.addEventListener("click", async (e) => {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1500);
-    els.liveLogLatest.textContent = "已导出本地备份 JSON";
+    els.liveLogLatest.textContent = t("action.exportDone", "已导出本地备份 JSON");
   } catch (err) {
-    appAlert(`导出失败：${err.message}`, { title: "导出失败", type: "error" });
+    appAlert(t("action.exportFail", `导出失败：${err.message}`, { msg: err.message }), { title: t("action.exportFailTitle", "导出失败"), type: "error" });
   }
 });
 
@@ -5926,13 +5989,13 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
       : "如：~/.local/bin/ego-browser 或 /usr/local/bin/ego-browser";
   const shouldOpenDetails = Boolean(info.ego?.installed || state.data?.settings?.ego_browser_path);
   const installedTip = info.ego?.installed
-    ? `<div class="ego-warn-banner">已检测到二进制 <code>${esc(info.ego.bin || "")}</code>，但暂未连上服务：请先打开 <strong>Ego Lite</strong> 客户端完成首次引导再点「重新检测」（旧版本可运行 <code>${esc(upgradeCmd)}</code>）。</div>`
+    ? `<div class="ego-warn-banner">${t("ego.guide.installedTip", `已检测到二进制 <code>${esc(info.ego.bin || "")}</code>，但暂未连上服务：请先打开 <strong>Ego Lite</strong> 客户端完成首次引导再点「重新检测」（旧版本可运行 <code>${esc(upgradeCmd)}</code>）。`, { bin: esc(info.ego.bin || ""), cmd: esc(upgradeCmd) })}</div>`
     : "";
 
   const tabs = [
     { key: "windows", label: "Windows" },
     { key: "macos", label: "macOS" },
-    { key: "linux", label: "Linux / 其他环境" },
+    { key: "linux", label: t("ego.guide.tab.linux", "Linux / 其他环境") },
   ];
 
   const tabButtons = tabs.map((t) => {
@@ -5944,9 +6007,9 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
     <div role="tabpanel" class="ego-os-panel" data-os-panel="windows" aria-labelledby="${uid}-tab-windows" ${activeOs === "windows" ? 'tabindex="0"' : 'hidden="until-found"'}>
       <div class="ego-os-panel-body">
         <ol class="ego-steps-list">
-          <li>点击上方按钮打开 <strong>lite.ego.app</strong>，下载并运行 Windows 安装程序（若触发 Defender 提示，点「更多信息 → 仍要运行」）。</li>
-          <li>打开 <strong>Ego Lite</strong> 并完成首次引导（会自动注册 <code>ego-browser</code>），在里面登录 Boss 等招聘平台。</li>
-          <li>回到此处点击「<strong>我装好了，重新检测</strong>」即可自动发现账号配置。</li>
+          <li>${t("ego.guide.win.step1", "点击上方按钮打开 <strong>lite.ego.app</strong>，下载并运行 Windows 安装程序（若触发 Defender 提示，点「更多信息 → 仍要运行」）。")}</li>
+          <li>${t("ego.guide.win.step2", "打开 <strong>Ego Lite</strong> 并完成首次引导（会自动注册 <code>ego-browser</code>），在里面登录 Boss 等招聘平台。")}</li>
+          <li>${t("ego.guide.win.step3", "回到此处点击「<strong>我装好了，重新检测</strong>」即可自动发现账号配置。")}</li>
         </ol>
       </div>
     </div>`;
@@ -5955,9 +6018,9 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
     <div role="tabpanel" class="ego-os-panel" data-os-panel="macos" aria-labelledby="${uid}-tab-macos" ${activeOs === "macos" ? 'tabindex="0"' : 'hidden="until-found"'}>
       <div class="ego-os-panel-body">
         <ol class="ego-steps-list">
-          <li>前往 <strong>lite.ego.app</strong> 下载对应芯片（Apple Silicon / Intel）的 DMG，将 <code>ego lite.app</code> 拖入「应用程序」。</li>
-          <li>打开 <strong>Ego Lite</strong> 完成首次引导（自动注册 <code>~/.local/bin/ego-browser</code>）；若提示未验证开发者，在「系统设置 → 隐私与安全性」点「仍要打开」。</li>
-          <li>登录招聘平台后，回到此处点击「<strong>我装好了，重新检测</strong>」。</li>
+          <li>${t("ego.guide.mac.step1", "前往 <strong>lite.ego.app</strong> 下载对应芯片（Apple Silicon / Intel）的 DMG，将 <code>ego lite.app</code> 拖入「应用程序」。")}</li>
+          <li>${t("ego.guide.mac.step2", "打开 <strong>Ego Lite</strong> 完成首次引导（自动注册 <code>~/.local/bin/ego-browser</code>）；若提示未验证开发者，在「系统设置 → 隐私与安全性」点「仍要打开」。")}</li>
+          <li>${t("ego.guide.mac.step3", "登录招聘平台后，回到此处点击「<strong>我装好了，重新检测</strong>」。")}</li>
         </ol>
       </div>
     </div>`;
@@ -5966,9 +6029,9 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
     <div role="tabpanel" class="ego-os-panel" data-os-panel="linux" aria-labelledby="${uid}-tab-linux" ${activeOs === "linux" ? 'tabindex="0"' : 'hidden="until-found"'}>
       <div class="ego-os-panel-body">
         <ul class="ego-steps-list ego-steps-bullets">
-          <li><strong>官方支持说明</strong>：Ego Lite 目前官方安装包主推 Windows / macOS，Linux 暂未提供标准安装器（可前往 <strong>lite.ego.app</strong> 关注后续构建）。</li>
-          <li><strong>无 Ego 也能直接用</strong>：点下方「下一步」即可零门槛使用<strong>离线导入 JD、赛道匹配、企业背调、简历编辑、AI 助聊、本地 Chrome 打开 JD 与 <code>--cli</code> 无头模式</strong>。</li>
-          <li><strong>自定义二进制</strong>：若本机已有自建或容器版 <code>ego-browser</code>，展开下方填入路径或设置环境变量 <code>EGO_BROWSER_BIN</code> 即可接通。</li>
+          <li>${t("ego.guide.linux.step1", "<strong>官方支持说明</strong>：Ego Lite 目前官方安装包主推 Windows / macOS，Linux 暂未提供标准安装器（可前往 <strong>lite.ego.app</strong> 关注后续构建）。")}</li>
+          <li>${t("ego.guide.linux.step2", "<strong>无 Ego 也能直接用</strong>：点下方「下一步」即可零门槛使用<strong>离线导入 JD、赛道匹配、企业背调、简历编辑、AI 助聊、本地 Chrome 打开 JD 与 <code>--cli</code> 无头模式</strong>。")}</li>
+          <li>${t("ego.guide.linux.step3", "<strong>自定义二进制</strong>：若本机已有自建或容器版 <code>ego-browser</code>，展开下方填入路径或设置环境变量 <code>EGO_BROWSER_BIN</code> 即可接通。")}</li>
         </ul>
       </div>
     </div>`;
@@ -5976,12 +6039,12 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
   return `
     <div class="ego-setup-box">
       <div class="ego-setup-actions">
-        <button type="button" class="btn btn-primary btn-xs" data-open-https="${esc(officialUrl)}">↗ 打开 Ego Lite 官网 (lite.ego.app)</button>
-        <button type="button" class="btn btn-secondary btn-xs" data-ego-recheck="1">我装好了，重新检测</button>
-        <span class="ego-offline-pill">不安装也可离线体验筛选与 AI 助聊</span>
+        <button type="button" class="btn btn-primary btn-xs" data-open-https="${esc(officialUrl)}">${t("ego.guide.official", "↗ 打开 Ego Lite 官网 (lite.ego.app)")}</button>
+        <button type="button" class="btn btn-secondary btn-xs" data-ego-recheck="1">${t("ego.guide.recheck", "我装好了，重新检测")}</button>
+        <span class="ego-offline-pill">${t("ego.guide.offlinePill", "不安装也可离线体验筛选与 AI 助聊")}</span>
       </div>
       ${installedTip}
-      <div class="ego-os-tablist" role="tablist" aria-label="按操作系统查看 Ego Lite 配置指引">
+      <div class="ego-os-tablist" role="tablist" aria-label="${esc(t("ego.guide.tablistAria", "按操作系统查看 Ego Lite 配置指引"))}">
         ${tabButtons}
       </div>
       <div class="ego-os-panels">
@@ -5990,12 +6053,12 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
         ${linuxPanel}
       </div>
       <details class="ego-custom-details" ${shouldOpenDetails ? "open" : ""}>
-        <summary>已有 ego-browser 但未自动识别？手动指定路径或环境变量</summary>
+        <summary>${t("ego.guide.customSummary", "已有 ego-browser 但未自动识别？手动指定路径或环境变量")}</summary>
         <div class="ego-custom-path-row">
-          <input type="text" class="input-compact" data-ego-path-input value="${esc(currentPath)}" placeholder="${esc(pathPlaceholder)}" aria-label="自定义 ego-browser 可执行文件路径">
-          <button type="button" class="btn btn-secondary btn-xs" data-ego-save-path="1">保存并重新检测</button>
+          <input type="text" class="input-compact" data-ego-path-input value="${esc(currentPath)}" placeholder="${esc(pathPlaceholder)}" aria-label="${esc(t("ego.guide.pathAria", "自定义 ego-browser 可执行文件路径"))}">
+          <button type="button" class="btn btn-secondary btn-xs" data-ego-save-path="1">${t("ego.guide.savePath", "保存并重新检测")}</button>
         </div>
-        <div class="muted" style="font-size:11.5px;margin-top:4px;">留空保存可恢复自动探测；也支持启动前设置环境变量 <code>EGO_BROWSER_BIN</code>。</div>
+        <div class="muted" style="font-size:11.5px;margin-top:4px;">${t("ego.guide.customNote", "留空保存可恢复自动探测；也支持启动前设置环境变量 <code>EGO_BROWSER_BIN</code>。")}</div>
       </details>
     </div>
   `;
@@ -6035,7 +6098,7 @@ function bindPreflightGuideHandlers(targetEl, { isOnboarding = false } = {}) {
         await runPreflightCheck({ probeProfiles: true, targetEl });
         if (isOnboarding) populateOnboardingControls();
       } catch (err) {
-        appAlert(`保存路径失败：${err.message}`, { title: "保存路径失败", type: "error" });
+        appAlert(t("action.pathSaveFail", `保存路径失败：${err.message}`, { msg: err.message }), { title: t("action.pathSaveFailTitle", "保存路径失败"), type: "error" });
         saveBtn.disabled = false;
       }
     });
@@ -6103,26 +6166,26 @@ function renderPreflightCards(info, targetEl) {
   const egoStatusCls = egoOk ? "status-ok" : "status-warn";
   const egoTagCls = egoOk ? "zone-GREEN" : "zone-YELLOW";
   const egoTagLabel = egoOk
-    ? "已就绪"
-    : (egoInstalled ? "待唤醒" : (normOs === "linux" ? "离线可用" : "可选 / 未安装"));
+    ? t("preflight.egoTag.ready", "已就绪")
+    : (egoInstalled ? t("preflight.egoTag.wakeup", "待唤醒") : (normOs === "linux" ? t("preflight.egoTag.linux", "离线可用") : t("preflight.egoTag.missing", "可选 / 未安装")));
   const profilesTxt = info.ego?.profiles?.length
-    ? `已识别账号配置：${info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")}`
-    : (egoOk ? "Ego 已就绪（首次使用时会在 Ego 内保留登录态）" : "");
+    ? t("preflight.ego.profiles", `已识别账号配置：${info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")}`, { list: info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、") })
+    : (egoOk ? t("preflight.ego.readyNote", "Ego 已就绪（首次使用时会在 Ego 内保留登录态）") : "");
   const uid = (targetEl.id || "pf").replace(/[^a-zA-Z0-9_-]/g, "");
   const setupGuideHtml = egoOk ? "" : buildEgoSetupGuideHtml(info, uid, normOs);
 
   targetEl.innerHTML = `
     <div class="preflight-item status-ok">
       <div class="preflight-main">
-        <strong>1. 系统与本地服务内核</strong>
-        <span class="muted">当前系统：${esc(osLabel)} (${esc(info.os?.arch || "")}) · 内核：${esc(engineLabel)} · 本机 Chrome ${info.chrome_detected ? "已检测到" : "未检测到（可选）"}</span>
+        <strong>${t("preflight.card1", "1. 系统与本地服务内核")}</strong>
+        <span class="muted">${t("preflight.card1Meta", `当前系统：${esc(osLabel)} (${esc(info.os?.arch || "")}) · 内核：${esc(engineLabel)} · 本机 Chrome ${info.chrome_detected ? "已检测到" : "未检测到（可选）"}`, { os: esc(osLabel), arch: esc(info.os?.arch || ""), engine: esc(engineLabel), chrome: info.chrome_detected ? t("preflight.chrome.found", "已检测到") : t("preflight.chrome.missing", "未检测到（可选）") })}</span>
       </div>
-      <span class="zone-tag zone-GREEN">正常</span>
+      <span class="zone-tag zone-GREEN">${t("preflight.statusOk", "正常")}</span>
     </div>
     <div class="preflight-item preflight-item-col ${egoStatusCls}">
       <div class="preflight-head-row">
         <div class="preflight-main">
-          <strong>2. Ego Lite 浏览器引擎（自动抓岗 & 沟通）</strong>
+          <strong>${t("preflight.card2", "2. Ego Lite 浏览器引擎（自动抓岗 & 沟通）")}</strong>
           <span class="muted">${esc(info.ego?.message || "")}</span>
           ${profilesTxt ? `<span class="muted" style="font-size:11.5px;">${esc(profilesTxt)}</span>` : ""}
         </div>
@@ -6132,10 +6195,10 @@ function renderPreflightCards(info, targetEl) {
     </div>
     <div class="preflight-item ${info.llm?.configured ? "status-ok" : "status-warn"}">
       <div class="preflight-main">
-        <strong>3. 大模型 AI 助聊（可选增强）</strong>
-        <span class="muted">${info.llm?.configured ? `已配置模型：${esc(info.llm.model)}` : "未配置 Key：可先使用免费本地规则匹配与回复模板，随时在设置中填入"}</span>
+        <strong>${t("preflight.card3", "3. 大模型 AI 助聊（可选增强）")}</strong>
+        <span class="muted">${info.llm?.configured ? t("preflight.llm.configured", `已配置模型：${esc(info.llm.model)}`, { model: esc(info.llm.model) }) : t("preflight.llm.unconfigured", "未配置 Key：可先使用免费本地规则匹配与回复模板，随时在设置中填入")}</span>
       </div>
-      <span class="zone-tag ${info.llm?.configured ? "zone-GREEN" : "zone-YELLOW"}">${info.llm?.configured ? "已启用" : "可选"}</span>
+      <span class="zone-tag ${info.llm?.configured ? "zone-GREEN" : "zone-YELLOW"}">${info.llm?.configured ? t("preflight.llm.tagOn", "已启用") : t("preflight.llm.tagOptional", "可选")}</span>
     </div>
   `;
 
@@ -6151,7 +6214,7 @@ function renderPreflightCards(info, targetEl) {
 }
 
 async function runPreflightCheck({ probeProfiles = false, targetEl = els.preflightCards } = {}) {
-  if (targetEl) targetEl.innerHTML = `<div class="log-item muted">正在检测本机环境与 Ego 配置...</div>`;
+  if (targetEl) targetEl.innerHTML = `<div class="log-item muted">${t("preflight.checkingDetailed", "正在检测本机环境与 Ego 配置...")}</div>`;
   try {
     const info = await api(`/api/preflight${probeProfiles ? "?probeProfiles=1" : ""}`);
     if (info.ego?.profiles?.length) {
@@ -6161,7 +6224,7 @@ async function runPreflightCheck({ probeProfiles = false, targetEl = els.preflig
     renderPreflightCards(info, targetEl);
     return info;
   } catch (err) {
-    if (targetEl) targetEl.innerHTML = `<div class="conflict-alert">环境检测出错：${esc(err.message)}</div>`;
+    if (targetEl) targetEl.innerHTML = `<div class="conflict-alert">${t("preflight.error", `环境检测出错：${esc(err.message)}`, { msg: esc(err.message) })}</div>`;
     return null;
   }
 }
@@ -6191,9 +6254,9 @@ function updateOnboardingNavLabels() {
   const btnNext = document.getElementById("btn-ob-next");
   if (!btnNext) return;
   if (obState.step === 1) {
-    btnNext.textContent = obState.egoReady ? "下一步：选择职业赛道 →" : "暂不装 Ego，先用离线模式下一步 →";
+    btnNext.textContent = obState.egoReady ? t("onboarding.nextTrack", "下一步：选择职业赛道 →") : t("onboarding.nextOffline", "暂不装 Ego，先用离线模式下一步 →");
   } else if (obState.step === 2) {
-    btnNext.textContent = "下一步：账号与 AI 配置 →";
+    btnNext.textContent = t("onboarding.nextAccount", "下一步：账号与 AI 配置 →");
   }
 }
 
@@ -6374,9 +6437,9 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
     if (res.state) state.data = res.state;
     els.onboardingModal?.close();
     await refreshState();
-    els.liveLogLatest.textContent = "求职画像已就绪，点击左上角「巡检新岗」即可开始抓取岗位。";
+    els.liveLogLatest.textContent = t("onboarding.done", "求职画像已就绪，点击左上角「巡检新岗」即可开始抓取岗位。");
   } catch (err) {
-    appAlert(`保存引导配置失败：${err.message}`, { title: "保存引导配置失败", type: "error" });
+    appAlert(t("onboarding.saveFail", `保存引导配置失败：${err.message}`, { msg: err.message }), { title: t("onboarding.saveFailTitle", "保存引导配置失败"), type: "error" });
   } finally {
     if (finishBtn) finishBtn.disabled = false;
   }

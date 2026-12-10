@@ -2127,3 +2127,117 @@ fn test_sync_logs_do_not_consume_daily_delivery_quota() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_locale_parse_env_order_and_resolution() {
+    use crate::locale::{
+        detect_locale_from_env, normalize_ui_locale_pref, parse_locale_tag, resolve_ui_locale,
+    };
+    use std::collections::HashMap;
+
+    // Single locale-tag parsing -> "zh-CN" | "en" | None (undetermined)
+    assert_eq!(parse_locale_tag("zh_CN.UTF-8"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh-CN"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh_TW"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh_HK"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("ZH-HANS"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh-Hant-TW"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("zh_SG.utf8"), Some("zh-CN"));
+    assert_eq!(parse_locale_tag("en_US.UTF-8"), Some("en"));
+    assert_eq!(parse_locale_tag("en-US"), Some("en"));
+    assert_eq!(parse_locale_tag("en"), Some("en"));
+    assert_eq!(parse_locale_tag("C"), Some("en"));
+    assert_eq!(parse_locale_tag("POSIX"), Some("en"));
+    assert_eq!(parse_locale_tag("fr_FR.UTF-8"), Some("en"));
+    assert_eq!(parse_locale_tag("de-DE"), Some("en"));
+    assert_eq!(parse_locale_tag("C.UTF-8"), Some("en"));
+    assert_eq!(parse_locale_tag(""), None);
+    assert_eq!(parse_locale_tag("   "), None);
+
+    // POSIX env order: LC_ALL > LC_MESSAGES > LANG; empty values fall through
+    let env = |vars: &[(&str, &str)]| -> Option<&'static str> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        detect_locale_from_env(|k| map.get(k).cloned())
+    };
+    assert_eq!(env(&[]), None);
+    assert_eq!(env(&[("LANG", "zh_CN.UTF-8")]), Some("zh-CN"));
+    assert_eq!(env(&[("LANG", "en_US.UTF-8")]), Some("en"));
+    assert_eq!(
+        env(&[("LC_MESSAGES", "en_US"), ("LANG", "zh_CN.UTF-8")]),
+        Some("en")
+    );
+    assert_eq!(
+        env(&[("LC_ALL", "C"), ("LC_MESSAGES", "zh_CN"), ("LANG", "zh_CN.UTF-8")]),
+        Some("en")
+    );
+    assert_eq!(
+        env(&[("LC_ALL", "zh_CN.UTF-8"), ("LANG", "en_US.UTF-8")]),
+        Some("zh-CN")
+    );
+    assert_eq!(
+        env(&[("LC_ALL", "en_US.UTF-8"), ("LC_MESSAGES", "zh_CN")]),
+        Some("en")
+    );
+    assert_eq!(env(&[("LC_ALL", ""), ("LANG", "en_US.UTF-8")]), Some("en"));
+    assert_eq!(env(&[("LANG", "")]), None);
+
+    // Preference normalization: only "zh-CN" / "en" are explicit; anything else is "auto"
+    assert_eq!(normalize_ui_locale_pref("zh-CN"), Some("zh-CN"));
+    assert_eq!(normalize_ui_locale_pref("en"), Some("en"));
+    assert_eq!(normalize_ui_locale_pref("auto"), None);
+    assert_eq!(normalize_ui_locale_pref(""), None);
+    assert_eq!(normalize_ui_locale_pref("fr-FR"), None);
+
+    // Resolution: explicit pref wins over detection; auto falls back to detection
+    assert_eq!(resolve_ui_locale("zh-CN", None), "zh-CN");
+    assert_eq!(resolve_ui_locale("en", Some("zh-CN")), "en");
+    assert_eq!(resolve_ui_locale("auto", Some("zh-CN")), "zh-CN");
+    assert_eq!(resolve_ui_locale("auto", Some("en")), "en");
+    // Undetermined system locale: backend defaults to zh-CN; the frontend
+    // re-resolves with navigator.language as the documented tie-breaker.
+    assert_eq!(resolve_ui_locale("auto", None), "zh-CN");
+}
+
+#[test]
+fn test_ui_locale_setting_persistence_via_state_api() {
+    let tmp = make_temp_dir("ui_locale");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        // Default: ui_locale "auto"; system_locale is null or a supported locale;
+        // resolved matches the auto-detection chain (host-dependent, not fixed).
+        let st = dispatch(state.clone(), "GET", "/api/state", "").await;
+        assert_eq!(st.status, 200);
+        assert_eq!(st.body["ui_locale"].as_str(), Some("auto"));
+        let sys = st.body["system_locale"].as_str();
+        assert!(sys.is_none() || sys == Some("zh-CN") || sys == Some("en"));
+        let expect_auto = crate::locale::resolve_ui_locale("auto", crate::locale::detect_system_locale());
+        assert_eq!(st.body["resolved_locale"].as_str(), Some(expect_auto));
+
+        // Persist an explicit English preference
+        let set = dispatch(state.clone(), "POST", "/api/settings", r#"{"ui_locale":"en"}"#).await;
+        assert_eq!(set.status, 200);
+        assert_eq!(set.body["ok"].as_bool(), Some(true));
+        assert_eq!(set.body["state"]["ui_locale"].as_str(), Some("en"));
+        assert_eq!(set.body["state"]["resolved_locale"].as_str(), Some("en"));
+
+        // Invalid values normalize back to auto
+        dispatch(state.clone(), "POST", "/api/settings", r#"{"ui_locale":"fr-FR"}"#).await;
+        let st2 = dispatch(state.clone(), "GET", "/api/state", "").await;
+        assert_eq!(st2.body["ui_locale"].as_str(), Some("auto"));
+
+        // Explicit zh-CN restores Chinese regardless of host detection
+        dispatch(state.clone(), "POST", "/api/settings", r#"{"ui_locale":"zh-CN"}"#).await;
+        let st3 = dispatch(state.clone(), "GET", "/api/state", "").await;
+        assert_eq!(st3.body["ui_locale"].as_str(), Some("zh-CN"));
+        assert_eq!(st3.body["resolved_locale"].as_str(), Some("zh-CN"));
+    });
+
+    let _ = fs::remove_dir_all(&tmp);
+}
