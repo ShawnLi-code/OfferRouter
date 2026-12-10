@@ -1190,6 +1190,13 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.14": `### Added
+- **Bilingual UI (Simplified Chinese / English)**: every screen, dialog, toast and validation message now renders in the UI locale, switched at runtime from the settings page and persisted across restarts.
+- **Automatic English fallback for non-Chinese systems**: on first launch the app inspects \`LANG\` / \`LC_ALL\` / \`LC_MESSAGES\` (and the macOS / Windows system locale) and selects English whenever the system language is not Chinese, so no manual setup is needed.
+
+### Fixed
+- **960px layout and onboarding dialog polish**: the top toolbar no longer overflows or clips at \`960×720\`, long company names truncate cleanly, and the first-run onboarding dialog fits without a horizontal scrollbar.
+- **English release notes in the update dialog**: the in-app updater now shows English release notes for EN users instead of the Chinese GitHub release body.`,
   "1.1.13": `### Fixed
 - **History sync no longer burns today's greeting quota; delivery ledger display completed**: \`count_today_deliveries\` now strictly excludes \`BOSS_HISTORY_SYNC\` / \`PLATFORM_SYNC\` / \`PLATFORM_IMPORT\` / \`EMAIL_DRAFT_IMPORT\` / \`BOSS_ALREADY_CONTACTED\` sync records, so HR replies pulled in by sync no longer count against today's \`180\` quota. The frontend \`buildConversationLedger\` now puts them in the \`SENT\` state too, ending the mismatch where the backend counted +7 but the ledger list showed nothing.
 - **"Sync Boss only" now refreshes the top-bar timestamp and highlights newly synced conversations**: \`sync_boss_chats_once\` updates the \`platform_sync_state\` timestamp and returns \`updatedJobIds\`; after clicking "Sync Boss only" or "Sync all platforms", just-synced or updated conversations move to the top with a champagne-gold left bar and a \`Just synced\` badge, and the top sync summary bar offers one-click "Clear highlights".

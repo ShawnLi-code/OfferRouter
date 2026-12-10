@@ -4,6 +4,16 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.14] - 2026-12-10
+
+### Added
+- **中英双语界面（简体中文 / English）**：全部界面、弹窗、Toast 与校验提示按 UI 语言渲染，可在设置页运行时切换并持久化。
+- **非中文系统自动回退英文**：首次启动读取 `LANG` / `LC_ALL` / `LC_MESSAGES` 与系统语言，非中文系统自动选中英文，无需手动设置。
+
+### Fixed
+- **960px 布局与引导弹窗修复**：顶部工具栏在 `960×720` 下不再溢出裁切，长公司名正常省略，首次引导弹窗无横向滚动条。
+- **更新弹窗英文更新日志**：英文界面不再回退到 GitHub Release 的中文正文。
+
 ## [1.1.13] - 2026-12-09
 
 ### Fixed
