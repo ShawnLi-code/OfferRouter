@@ -88,6 +88,17 @@ test("6. reverse parity: no stale dict entries (every key is referenced)", () =>
     referenced.add(`plat.${p}.short`);
   }
   for (const th of ["black_gold", "light", "dark"]) referenced.add(`theme.${th}`);
+  for (const k of ["NEW_GREET", "CHATTING", "EXCHANGED", "INTERVIEW", "DRAFT", "NOT_INTERESTED"]) referenced.add(`stage.${k}`);
+  for (const k of ["qa_ai", "backend", "frontend", "ai_algo", "product", "ops_mkt", "design", "custom", "general"]) {
+    referenced.add(`preset.${k}`);
+    referenced.add(`presetDesc.${k}`);
+  }
+  for (const k of ["balanced", "big_tech", "strict_bgcheck"]) {
+    referenced.add(`risk.${k}`);
+    referenced.add(`riskDesc.${k}`);
+  }
+  for (const k of ["all", "fresh_0_1", "1_3_only", "prefer_1_3_allow_3_5", "prefer_3_5", "prefer_5_plus"]) referenced.add(`exp.${k}`);
+  for (const k of ["deepseek", "siliconflow", "zhipu", "qwen", "moonshot", "openai", "ollama", "commandcode", "custom"]) referenced.add(`llmpreset.${k}`);
   const stale = Object.keys(I18N_EN).filter((k) => !referenced.has(k));
   assert.deepEqual(stale, [], "I18N_EN has entries never referenced (typos or dead keys)");
 });

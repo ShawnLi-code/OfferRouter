@@ -920,9 +920,29 @@ function getPrimaryProfileId() {
 
 function profileDisplayName(profileId) {
   const tr = (state.data?.tracks || []).find((t) => t.profile_id === profileId);
-  if (tr?.profile_name) return tr.profile_name;
+  if (tr?.profile_name) return tr.profile_name === "默认账号" ? t("common.defaultAccount", "默认账号") : tr.profile_name;
   const ep = (state.egoProfiles || []).find((p) => p.id === profileId);
   return ep?.name || profileId || t("common.mainAccount", "主力账号");
+}
+
+// Backend seed/profile/mode labels are zh data; map them by key at render
+// time so a late locale switch relabels dropdowns too.
+const presetLabel = (p) => t(`preset.${p.key}`, p.label);
+const presetDesc = (p) => t(`presetDesc.${p.key}`, p.desc || "");
+const riskLabel = (m) => t(`risk.${m.key}`, m.label);
+const riskDesc = (m) => t(`riskDesc.${m.key}`, m.desc || "");
+const expLabel = (m) => t(`exp.${m.key}`, m.label);
+const llmPresetLabel = (p) => t(`llmpreset.${p.key}`, p.label);
+
+// "全国" (code 100010000) is the backend's nationwide city constant.
+function cityDisplayName(name) {
+  const n = String(name || "");
+  return n === "全国" ? t("common.national", "全国") : n;
+}
+
+// Backend keyword placeholder for unmatched patrol sources.
+function kwDisplayName(kw) {
+  return kw === "未知来源" ? t("funnel.unknownSource", "未知来源") : kw;
 }
 
 function getBatchSelectableJobs() {
@@ -1010,7 +1030,7 @@ function renderCitySelectControl() {
     ? els.scrapeCity.value
     : (state.data.settings?.search_city || "100010000");
   els.scrapeCity.innerHTML = opts
-    .map((c) => `<option value="${esc(c.code)}" ${c.code === curVal ? "selected" : ""}>${esc(c.name)}</option>`)
+    .map((c) => `<option value="${esc(c.code)}" ${c.code === curVal ? "selected" : ""}>${esc(cityDisplayName(c.name))}</option>`)
     .join("");
   els.scrapeCity.dataset.initialized = "1";
 }
@@ -1048,8 +1068,8 @@ function getUserCustomTags() {
 }
 
 function updatePatrolSummaryPill() {
-  const cityOpt = els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim()
-    || (state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name
+    const cityOpt = cityDisplayName(els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim())
+    || cityDisplayName((state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name)
     || t("common.national", "全国");
   const selectedCount = state.selectedWatchlist.size;
   const totalCount = state.watchlist.length;
@@ -1815,6 +1835,15 @@ function fmtShortClock(iso) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
 }
 
+// "MM-DD HH:MM" built from Date components — locale-formatted strings must
+// never be sliced (en renders "12/10/2026, 02:00" with different indices).
+function fmtDayClock(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(5, 16);
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${fmtShortClock(iso)}`;
+}
+
 function highlightSkillsInRawText(rawText, skills) {
   const text = String(rawText || "");
   const cleanSkills = [...new Set((skills || [])
@@ -2434,7 +2463,7 @@ async function renderInspector(fetchFresh = false) {
       <div>
         <h2 class="inspector-title">${esc(job.job_title)} · ${esc(job.company_name)}</h2>
         <p class="inspector-sub">
-          <span class="salary">${esc(job.salary_range || t("insp.salaryNA", "薪资面议"))}</span> · ${esc(job.experience_req || t("insp.expAny", "经验不限"))} · ${esc(job.education_req || t("insp.eduAny", "学历不限"))} · ${esc(job.scale || t("insp.scaleUnknown", "规模未知"))} · ${esc(job.recruiter_title || t("insp.hrTitle", "HR"))}（${esc(job.recruiter_active || t("insp.hrActive", "近期活跃"))}）
+          <span class="salary">${esc(job.salary_range || t("insp.salaryNA", "薪资面议"))}</span> · ${esc(job.experience_req || t("insp.expAny", "经验不限"))} · ${esc(job.education_req || t("insp.eduAny", "学历不限"))} · ${esc(job.scale || t("insp.scaleUnknown", "规模未知"))} · ${esc(job.recruiter_title || t("insp.hrTitle", "HR"))}${t("insp.hrActiveWrap", `（${esc(job.recruiter_active || t("insp.hrActive", "近期活跃"))}）`, { v: esc(job.recruiter_active || t("insp.hrActive", "近期活跃")) })}
         </p>
       </div>
       <div class="inspector-controls">
@@ -3211,7 +3240,7 @@ function renderResumes() {
     ? tracks.map((t) => ({ id: t.profile_id, name: t.profile_name }))
     : (state.egoProfiles.length ? state.egoProfiles : [{ id: getPrimaryProfileId(), name: t("common.mainAccount", "主力账号") }]);
 
-  const avatarChar = (r.candidate_name || "简").trim().slice(0, 1);
+  const avatarChar = (r.candidate_name || t("resume.avatarFallback", "简")).trim().slice(0, 1);
   const degreeTxt = r.education?.[0]?.degree || t("resume.degreeDefault", "本科");
   const kbTxt = resumeImg.exists ? `${Math.max(1, Math.round((resumeImg.bytes || 0) / 1024))} KB` : "";
 
@@ -3787,7 +3816,7 @@ function renderTelemetryDayList() {
         </div>
         ${preview.length ? `
           <div class="day-kw-preview">
-            ${preview.map((kw) => `<span class="day-kw-chip">${esc(kw)}</span>`).join("")}
+            ${preview.map((kw) => `<span class="day-kw-chip">${esc(kwDisplayName(kw))}</span>`).join("")}
             ${moreCnt > 0 ? `<span class="day-kw-more">+${moreCnt}</span>` : ""}
           </div>` : ""}
       </button>
@@ -3833,7 +3862,7 @@ function renderTelemetryDetailPane() {
       els.telemetryDayRuns.hidden = false;
       els.telemetryDayRuns.innerHTML = `<span class="runs-strip-label">${dayObj ? t("funnel.runs.dayLabel", "当日批次") : t("funnel.runs.recentLabel", "最近批次")}</span>` + matchedRuns.map((r) => {
         const modeText = r.mode === "SINGLE" ? t("funnel.runs.modeSingle", "单词快采") : t("funnel.runs.modeDaily", "每日巡检");
-        const timeShort = r.finished_at ? fmtTime(r.finished_at).slice(dayObj ? 11 : 5, 16) : r.run_date;
+        const timeShort = r.finished_at ? (dayObj ? fmtShortClock(r.finished_at) : fmtDayClock(r.finished_at)) : r.run_date;
         const quotaTxt = r.planned_quota ? `${r.scanned_count}/${r.planned_quota}` : `${r.scanned_count}`;
         return `<span class="run-pill"><strong>${esc(timeShort)}</strong> ${esc(modeText)} · ${t("funnel.runs.scan", `扫 ${esc(quotaTxt)} / 留 ${esc(r.kept_count)}`, { q: esc(quotaTxt), n: esc(r.kept_count) })}</span>`;
       }).join("");
@@ -3862,7 +3891,7 @@ function renderTelemetryDetailPane() {
         const canJump = k.keyword && k.keyword !== "未知来源";
         return `
           <tr>
-            <td><strong>${esc(k.keyword)}</strong></td>
+            <td><strong>${esc(kwDisplayName(k.keyword))}</strong></td>
             <td>${esc(k.total)}</td>
             <td class="num-kept">${esc(k.kept)}</td>
             <td class="num-filt">${esc(k.filtered)}</td>
@@ -4009,23 +4038,23 @@ function renderSettings() {
 
   if (form.job_profile_preset && presets.length) {
     form.job_profile_preset.innerHTML = presets
-      .map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`)
+      .map((p) => `<option value="${esc(p.key)}">${esc(presetLabel(p))}</option>`)
       .join("");
   }
   if (form.company_risk_mode && riskModes.length) {
     form.company_risk_mode.innerHTML = riskModes
-      .map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`)
+      .map((m) => `<option value="${esc(m.key)}">${esc(riskLabel(m))}</option>`)
       .join("");
   }
   if (form.filter_exp_mode && expModes.length) {
     form.filter_exp_mode.innerHTML = expModes
-      .map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`)
+      .map((m) => `<option value="${esc(m.key)}">${esc(expLabel(m))}</option>`)
       .join("");
   }
   const llmPresetSel = document.getElementById("llm-provider-preset");
   if (llmPresetSel && llmPresets.length) {
     llmPresetSel.innerHTML = `<option value="">${t("settings.llmPresetPlaceholder", "快速切换模型预设...")}</option>`
-      + llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
+      + llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(llmPresetLabel(p))}</option>`).join("");
     if (llmPresetSel.dataset.bound !== "1") {
       llmPresetSel.dataset.bound = "1";
       llmPresetSel.addEventListener("change", () => {
@@ -4137,14 +4166,20 @@ function renderSettings() {
   if (langSel) langSel.value = state.data?.ui_locale || "auto";
 }
 
-const BOSS_STAGE_LABELS = {
-  NEW_GREET: t("stage.NEW_GREET", "新招呼"),
-  CHATTING: t("stage.CHATTING", "仅沟通"),
-  EXCHANGED: t("stage.EXCHANGED", "有交换"),
-  INTERVIEW: t("stage.INTERVIEW", "面试/通知"),
-  DRAFT: t("stage.DRAFT", "草稿待发"),
-  NOT_INTERESTED: t("stage.NOT_INTERESTED", "不合适"),
+// Evaluated at render time so a late locale switch relabels stages too
+// (a static object would freeze the module-load locale).
+const BOSS_STAGE_KEYS = ["NEW_GREET", "CHATTING", "EXCHANGED", "INTERVIEW", "DRAFT", "NOT_INTERESTED"];
+const BOSS_STAGE_ZH = {
+  NEW_GREET: "新招呼",
+  CHATTING: "仅沟通",
+  EXCHANGED: "有交换",
+  INTERVIEW: "面试/通知",
+  DRAFT: "草稿待发",
+  NOT_INTERESTED: "不合适",
 };
+function bossStageLabel(key) {
+  return t(`stage.${key}`, BOSS_STAGE_ZH[key] || key || "");
+}
 
 function buildConversationLedger() {
   const logs = (state.data?.logs || []).filter((l) => l.status === "DELIVERED" || l.status === "DRAFT" || l.status === "SENT");
@@ -4274,7 +4309,7 @@ function deliveryConvBadgesHtml(c) {
         : "zone-GREEN";
   const stageText = c.platform !== "boss" && c.platform_stage
     ? c.platform_stage
-    : (BOSS_STAGE_LABELS[c.bossStage] || t("stage.default", "跟进中"));
+    : (c.bossStage ? bossStageLabel(c.bossStage) : t("stage.default", "跟进中"));
   const stageBadge = `<span class="zone-tag ${stageColor}">${esc(stageText)}</span>`;
   let materialBadge = "";
   if (c.isDraft) {
@@ -4310,12 +4345,12 @@ function renderPlatformHealthStrip() {
       const statusText = broken
         ? t("deliv.health.broken", `熔断：${(ps.breaker_reason || ps.status).slice(0, 18)}`, { reason: (ps.breaker_reason || ps.status).slice(0, 18) })
         : ps.status === "OK"
-          ? t("deliv.health.okTime", `正常 ${ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : ""}`, { time: ps.last_ok_at ? fmtTime(ps.last_ok_at).slice(5) : "" })
+          ? t("deliv.health.okTime", `正常 ${ps.last_ok_at ? fmtDayClock(ps.last_ok_at) : ""}`, { time: ps.last_ok_at ? fmtDayClock(ps.last_ok_at) : "" })
           : ps.status === "ERROR"
             ? t("deliv.health.error", "上次异常")
             : t("deliv.health.pending", "待同步");
       return `
-        <div class="plat-health-pill ${broken ? "is-broken" : ""}" title="${esc(ps.breaker_reason || ps.label)}">
+        <div class="plat-health-pill ${broken ? "is-broken" : ""}" title="${esc(ps.breaker_reason || platformFullLabel(ps.platform))}">
           <span class="plat-dot ${dotCls}" aria-hidden="true"></span>
           <strong>${esc(platformShortLabel(ps.platform))}</strong>
           <span class="muted">${esc(statusText)}</span>
@@ -4471,7 +4506,7 @@ function renderDeliveries() {
               ${deliveryConvBadgesHtml(c)}
               ${c.job_id ? `
                 <select class="input-compact" style="padding:2px 6px;font-size:11.5px;" data-conv-stage="${c.job_id}" aria-label="${esc(t("deliv.stageSelectAria", "切换对话阶段"))}">
-                  ${Object.entries(BOSS_STAGE_LABELS).map(([k, v]) => `<option value="${k}" ${c.bossStage === k ? "selected" : ""}>${v}</option>`).join("")}
+                  ${BOSS_STAGE_KEYS.map((k) => `<option value="${k}" ${c.bossStage === k ? "selected" : ""}>${bossStageLabel(k)}</option>`).join("")}
                 </select>
               ` : ""}
             </div>
@@ -5983,10 +6018,10 @@ function buildEgoSetupGuideHtml(info, uid, activeOs) {
   const upgradeCmd = guide.upgrade_cmd || "ego-browser upgrade";
   const currentPath = state.data?.settings?.ego_browser_path || (info.ego?.installed ? info.ego.bin : "");
   const pathPlaceholder = activeOs === "windows"
-    ? "如：C:\\Users\\你\\.local\\share\\ego\\active_version_dir\\ego-browser.exe"
+    ? t("ego.guide.pathPlaceholder.win", "如：C:\\Users\\你\\.local\\share\\ego\\active_version_dir\\ego-browser.exe")
     : activeOs === "macos"
-      ? "如：~/.local/bin/ego-browser 或 /Applications/ego lite.app/Contents/MacOS/ego-browser"
-      : "如：~/.local/bin/ego-browser 或 /usr/local/bin/ego-browser";
+      ? t("ego.guide.pathPlaceholder.mac", "如：~/.local/bin/ego-browser 或 /Applications/ego lite.app/Contents/MacOS/ego-browser")
+      : t("ego.guide.pathPlaceholder.linux", "如：~/.local/bin/ego-browser 或 /usr/local/bin/ego-browser");
   const shouldOpenDetails = Boolean(info.ego?.installed || state.data?.settings?.ego_browser_path);
   const installedTip = info.ego?.installed
     ? `<div class="ego-warn-banner">${t("ego.guide.installedTip", `已检测到二进制 <code>${esc(info.ego.bin || "")}</code>，但暂未连上服务：请先打开 <strong>Ego Lite</strong> 客户端完成首次引导再点「重新检测」（旧版本可运行 <code>${esc(upgradeCmd)}</code>）。`, { bin: esc(info.ego.bin || ""), cmd: esc(upgradeCmd) })}</div>`
@@ -6154,6 +6189,22 @@ function bindPreflightGuideHandlers(targetEl, { isOnboarding = false } = {}) {
   }
 }
 
+// The backends attach a zh `message` to the Ego probe result; EN mode derives
+// its own guidance from the structured status (ok/installed/profiles) instead.
+function egoStatusMessage(info) {
+  const ego = info?.ego || {};
+  const zh = String(ego.message || "");
+  if (getUiLocale() !== "en") return zh;
+  if (ego.ok === false && ego.error) {
+    return t("ego.msg.probeError", `Detected ego-browser, but reading account profiles failed: ${ego.error}`, { msg: ego.error });
+  }
+  const n = Array.isArray(ego.profiles) ? ego.profiles.length : 0;
+  if (ego.ok && n > 0) return t("ego.msg.ready", `Ego engine is ready — {n} browser profile(s) detected`, { n });
+  if (ego.ok && ego.installed) return t("ego.msg.detected", `Detected ego-browser (${ego.bin || ""})`, { bin: ego.bin || "" });
+  if (ego.installed) return t("ego.msg.installedNoService", "Detected the ego-browser binary, but the service is not connected yet — offline filtering and AI chat still work");
+  return t("ego.msg.notInstalled", "No ego-browser executable detected on this machine (offline filtering and AI chat still work)");
+}
+
 function renderPreflightCards(info, targetEl) {
   if (!targetEl) return;
   const normOs = detectNormalizedOs(info.os?.platform);
@@ -6168,8 +6219,10 @@ function renderPreflightCards(info, targetEl) {
   const egoTagLabel = egoOk
     ? t("preflight.egoTag.ready", "已就绪")
     : (egoInstalled ? t("preflight.egoTag.wakeup", "待唤醒") : (normOs === "linux" ? t("preflight.egoTag.linux", "离线可用") : t("preflight.egoTag.missing", "可选 / 未安装")));
-  const profilesTxt = info.ego?.profiles?.length
-    ? t("preflight.ego.profiles", `已识别账号配置：${info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、")}`, { list: info.ego.profiles.map((p) => `${p.name || p.id} (${p.id})`).join("、") })
+  const profileList = (info.ego?.profiles || []).map((p) => `${p.name || p.id} (${p.id})`);
+  const listJoiner = getUiLocale() === "en" ? ", " : "、";
+  const profilesTxt = profileList.length
+    ? t("preflight.ego.profiles", `已识别账号配置：${profileList.join("、")}`, { list: profileList.join(listJoiner) })
     : (egoOk ? t("preflight.ego.readyNote", "Ego 已就绪（首次使用时会在 Ego 内保留登录态）") : "");
   const uid = (targetEl.id || "pf").replace(/[^a-zA-Z0-9_-]/g, "");
   const setupGuideHtml = egoOk ? "" : buildEgoSetupGuideHtml(info, uid, normOs);
@@ -6186,7 +6239,7 @@ function renderPreflightCards(info, targetEl) {
       <div class="preflight-head-row">
         <div class="preflight-main">
           <strong>${t("preflight.card2", "2. Ego Lite 浏览器引擎（自动抓岗 & 沟通）")}</strong>
-          <span class="muted">${esc(info.ego?.message || "")}</span>
+          <span class="muted">${esc(egoStatusMessage(info))}</span>
           ${profilesTxt ? `<span class="muted" style="font-size:11.5px;">${esc(profilesTxt)}</span>` : ""}
         </div>
         <span class="zone-tag ${egoTagCls}">${egoTagLabel}</span>
@@ -6304,8 +6357,8 @@ function populateOnboardingControls() {
   if (grid && presets.length) {
     grid.innerHTML = presets.map((p) => `
       <button type="button" class="ob-preset-card ${p.key === obState.presetKey ? "active" : ""}" data-ob-preset="${esc(p.key)}">
-        <span class="ob-preset-title">${esc(p.label)}</span>
-        <span class="ob-preset-desc">${esc(p.desc)}</span>
+        <span class="ob-preset-title">${esc(presetLabel(p))}</span>
+        <span class="ob-preset-desc">${esc(presetDesc(p))}</span>
       </button>
     `).join("");
     grid.querySelectorAll("[data-ob-preset]").forEach((btn) => {
@@ -6327,12 +6380,12 @@ function populateOnboardingControls() {
   }
   const expSel = document.getElementById("ob-exp-mode");
   if (expSel && expModes.length) {
-    expSel.innerHTML = expModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)}</option>`).join("");
+    expSel.innerHTML = expModes.map((m) => `<option value="${esc(m.key)}">${esc(expLabel(m))}</option>`).join("");
     expSel.value = settings.filter_exp_mode || "all";
   }
   const riskSel = document.getElementById("ob-risk-mode");
   if (riskSel && riskModes.length) {
-    riskSel.innerHTML = riskModes.map((m) => `<option value="${esc(m.key)}">${esc(m.label)}${m.desc ? ` — ${esc(m.desc)}` : ""}</option>`).join("");
+    riskSel.innerHTML = riskModes.map((m) => `<option value="${esc(m.key)}">${esc(riskLabel(m))}${m.desc ? ` — ${esc(riskDesc(m))}` : ""}</option>`).join("");
     const modeKeys = riskModes.map((m) => m.key);
     riskSel.value = modeKeys.includes(settings.company_risk_mode) ? settings.company_risk_mode : modeKeys[0];
   }
@@ -6366,7 +6419,7 @@ function populateOnboardingControls() {
   const llmBase = document.getElementById("ob-llm-base");
   const llmModel = document.getElementById("ob-llm-model");
   if (llmSel && llmPresets.length) {
-    llmSel.innerHTML = llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(p.label)}</option>`).join("");
+    llmSel.innerHTML = llmPresets.map((p) => `<option value="${esc(p.key)}">${esc(llmPresetLabel(p))}</option>`).join("");
     const matched = llmPresets.find((p) => p.base_url && p.base_url === settings.llm_base_url) || llmPresets[0];
     llmSel.value = matched.key;
     if (llmBase) llmBase.value = settings.llm_base_url || matched.base_url;

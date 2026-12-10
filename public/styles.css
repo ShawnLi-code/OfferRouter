@@ -767,6 +767,10 @@ html, body {
   flex: none;
   white-space: nowrap;
 }
+/* English labels are longer than zh; toolbar buttons must stay on one line. */
+.toolbar .btn {
+  white-space: nowrap;
+}
 
 .toolbar-search-wrap {
   display: inline-flex;
@@ -2425,6 +2429,23 @@ dialog::backdrop {
 .modal-head h2, .modal-title-h1 { margin: 0; font-size: 15px; font-weight: 700; letter-spacing: -0.01em; }
 .modal-pad { padding: 18px 20px; }
 .modal-shell { max-width: 100%; }
+/* Tall dialogs (onboarding step 1 with the Ego guide) must fit short windows:
+   cap the open dialog height and scroll only the body, keeping the header and
+   footer nav buttons visible and clickable. */
+#onboarding-modal[open] {
+  max-height: min(92vh, 860px);
+}
+#onboarding-modal .modal-shell {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: min(92vh, 860px);
+}
+#onboarding-modal .modal-pad {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
 .modal-shell-lg { max-width: min(860px, 94vw); }
 dialog:has(.modal-shell-lg) { max-width: min(860px, 94vw); }
 dialog:has(.followup-modal-shell) { max-width: min(940px, 94vw); }
@@ -3460,9 +3481,18 @@ dialog:has(.followup-modal-shell) { max-width: min(940px, 94vw); }
   backdrop-filter: blur(6px);
 }
 
-@media (max-width: 1100px) {
-  .toolbar-search { width: 160px; }
-  .live-log-inline { max-width: 240px; }
+/* Narrow-window toolbar: let the action row drop to its own line so the
+   English buttons (Patrol new jobs / Title-company / Filters) can never
+   overlap or clip at the 960px minimum width. */
+@media (max-width: 1120px) {
+  .toolbar { flex-wrap: wrap; row-gap: 8px; }
+  .toolbar-actions { flex: 1 1 100%; justify-content: space-between; }
+  .toolbar-search { width: 170px; }
+  .live-log-inline { max-width: none; flex: 1 1 auto; }
+}
+
+@media (max-width: 1010px) {
+  .toolbar-search { width: 140px; }
 }
 
 @media (max-width: 960px) {
