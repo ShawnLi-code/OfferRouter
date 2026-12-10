@@ -1185,6 +1185,18 @@ export const I18N_EN = {
 };
 
 
+// English release notes, keyed by version. The update dialog normally shows the
+// GitHub release body, which is authored in Chinese; EN UI renders this instead.
+// shortcut: only versions listed here are translated — an unknown version falls
+// back to the remote (zh) body, so add an entry when shipping a new release.
+export const RELEASE_NOTES_EN = {
+  "1.1.13": `### Fixed
+- **History sync no longer burns today's greeting quota; delivery ledger display completed**: \`count_today_deliveries\` now strictly excludes \`BOSS_HISTORY_SYNC\` / \`PLATFORM_SYNC\` / \`PLATFORM_IMPORT\` / \`EMAIL_DRAFT_IMPORT\` / \`BOSS_ALREADY_CONTACTED\` sync records, so HR replies pulled in by sync no longer count against today's \`180\` quota. The frontend \`buildConversationLedger\` now puts them in the \`SENT\` state too, ending the mismatch where the backend counted +7 but the ledger list showed nothing.
+- **"Sync Boss only" now refreshes the top-bar timestamp and highlights newly synced conversations**: \`sync_boss_chats_once\` updates the \`platform_sync_state\` timestamp and returns \`updatedJobIds\`; after clicking "Sync Boss only" or "Sync all platforms", just-synced or updated conversations move to the top with a champagne-gold left bar and a \`Just synced\` badge, and the top sync summary bar offers one-click "Clear highlights".
+- **Continuous-chat pull no longer misses the resume attachment card in Boss conversations**: \`fetch_chat_msgs.js\` now extracts \`.item-resume\` / \`[class*='resume']\` / \`.message-card\` resume attachments and image messages from the Boss chat DOM/Vue stream, and the continuous-chat dialog shows them in a dedicated "Resume attachment" badge bubble.`,
+};
+
+
 // Simple {var} interpolation over the resolved string.
 export function interpolate(str, vars) {
   if (!vars) return str;

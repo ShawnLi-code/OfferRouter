@@ -1,4 +1,5 @@
 import { t, getUiLocale, applyLocaleFromState, applyUiLocale } from "./i18n.js";
+import { RELEASE_NOTES_EN } from "./i18n-core.js";
 
 const DEFAULT_ROLES = [];
 
@@ -5521,8 +5522,12 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         els.updateMetaRow.textContent = parts.join(" · ");
       }
 
-      if (info.release_notes) {
-        els.updateNotesBox.innerHTML = renderReleaseNotesHtml(info.release_notes);
+      // The remote release body is Chinese; EN UI prefers the locale-keyed English
+      // notes for the same version, and only falls back to the remote body when the
+      // version has no translation yet.
+      const releaseNotes = (getUiLocale() === "en" && RELEASE_NOTES_EN[latVer]) || info.release_notes;
+      if (releaseNotes) {
+        els.updateNotesBox.innerHTML = renderReleaseNotesHtml(releaseNotes);
         if (els.updateNotesTag) els.updateNotesTag.textContent = latVer ? `v${latVer}` : "";
         if (els.updateNotesWrap) els.updateNotesWrap.hidden = false;
       } else if (els.updateNotesWrap) {
