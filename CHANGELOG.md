@@ -4,6 +4,11 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.15] - 2026-12-15
+
+### Added
+- **发现岗位列表一键刷新**：在岗位工作台顶部工具栏新增「刷新」按钮（支持防重入锁、加载态反馈、Toast 与状态栏日志提示、失败弹窗提示与选中岗位保持），无需退出或重启应用即可重读本地最新岗位数据；完整同步中英双语提示文案。
+
 ## [1.1.14] - 2026-12-10
 
 ### Added

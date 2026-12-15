@@ -92,6 +92,7 @@ const els = {
   patrolSummaryPill: document.getElementById("patrol-summary-pill"),
   patrolDrawer: document.getElementById("patrol-drawer"),
   btnToggleFilters: document.getElementById("btn-toggle-filters"),
+  btnRefreshJobs: document.getElementById("btn-refresh-jobs"),
   filtersDrawer: document.getElementById("filters-drawer"),
   filterCountDot: document.getElementById("filter-count-dot"),
   jobCommuteFilterWrap: document.getElementById("job-commute-filter-wrap"),
@@ -902,6 +903,36 @@ async function refreshState() {
   }
   renderAll();
 }
+
+let jobsRefreshInFlight = false;
+
+async function refreshJobsData() {
+  if (jobsRefreshInFlight) return;
+  jobsRefreshInFlight = true;
+  const btn = els.btnRefreshJobs;
+  if (btn) {
+    btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
+    btn.textContent = t("jobs.refreshing", "刷新中...");
+  }
+  try {
+    await refreshState();
+    const count = state.data?.jobs?.length ?? 0;
+    els.liveLogLatest.textContent = t("jobs.refreshedLog", `已刷新岗位数据（共 ${count} 个岗位）`, { n: count });
+    showToast(t("jobs.refreshedToast", `岗位数据已刷新（共 ${count} 个岗位）`, { n: count }), { type: "success" });
+  } catch (err) {
+    appAlert(t("jobs.refreshFail", `刷新失败：${err.message}`, { msg: err.message }), { title: t("jobs.refreshFailTitle", "刷新失败"), type: "error" });
+  } finally {
+    jobsRefreshInFlight = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.textContent = t("jobs.refresh", "刷新");
+    }
+  }
+}
+
+els.btnRefreshJobs?.addEventListener("click", refreshJobsData);
 
 async function loadEgoProfiles() {
   try {

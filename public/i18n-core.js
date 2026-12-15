@@ -64,6 +64,13 @@ export const I18N_EN = {
   "search.placeholderTitle": "Search title / company…",
   "search.placeholderAll": "Search title / company / JD…",
   "live.default": "Ready · Select a job for match, greeting & intel",
+  "jobs.refresh": "Refresh",
+  "jobs.refreshTitle": "Reload the latest local job data",
+  "jobs.refreshing": "Refreshing...",
+  "jobs.refreshedLog": "Job data refreshed ({n} jobs in total)",
+  "jobs.refreshedToast": "Job data refreshed ({n} jobs)",
+  "jobs.refreshFail": "Refresh failed: {msg}",
+  "jobs.refreshFailTitle": "Refresh failed",
   // ---------- patrol drawer ----------
   "patrol.kwTitle": "Patrol keywords",
   "patrol.kwSelected": "Selected {a} / {b}",
@@ -1190,6 +1197,8 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.15": `### Added
+- **One-click job list refresh**: added a \`Refresh\` button to the Discover toolbar (with in-flight lock, loading state, toast & live-log feedback, error alert recovery, and selection preservation) so you can reload the latest local job data without restarting the app.`,
   "1.1.14": `### Added
 - **Bilingual UI (Simplified Chinese / English)**: every screen, dialog, toast and validation message now renders in the UI locale, switched at runtime from the settings page and persisted across restarts.
 - **Automatic English fallback for non-Chinese systems**: on first launch the app inspects \`LANG\` / \`LC_ALL\` / \`LC_MESSAGES\` (and the macOS / Windows system locale) and selects English whenever the system language is not Chinese, so no manual setup is needed.
