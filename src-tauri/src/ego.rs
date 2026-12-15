@@ -841,10 +841,11 @@ pub fn build_zhaopin_search_url(query: &str, city_name: &str) -> String {
         "苏州" => "639",
         _ => "489",
     };
-    let mut url = url::Url::parse("https://sou.zhaopin.com/").unwrap();
+    let mut url = url::Url::parse("https://www.zhaopin.com/jobs/").unwrap();
     {
         let mut qp = url.query_pairs_mut();
         qp.append_pair("jl", jl);
+        qp.append_pair("pageMode", "search");
         if !query.trim().is_empty() {
             qp.append_pair("kw", query.trim());
         }

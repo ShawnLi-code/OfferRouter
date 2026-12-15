@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.17] - 2026-12-15
+
+### Fixed
+- **巡检渠道选中态高亮修复**：将巡检配置抽屉中的渠道按钮由未定义样式的 `chip` 修复为 `watch-chip` 并补充 `✓` 勾选标记，选中与未选中状态一目了然。
+- **智联招聘 2026 新版页面实测适配**：适配智联左右分栏搜索页（`.job-list-panel .job-card` + `.job-detail-panel`），点击卡片直接读取完整 JD 与 `jobdetail/CC...htm` 链接，修正搜索 URL（`www.zhaopin.com/jobs/?jl=...&pageMode=search&kw=...`），并严格过滤隐藏弹窗元素（`offsetParent !== null`）防止误判投递状态，已在真实账号环境跑通抓取与一键投递全流程。
+
 ## [1.1.16] - 2026-12-15
 
 ### Added

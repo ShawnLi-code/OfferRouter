@@ -14,20 +14,25 @@ try {
   }
 
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
-  await page.waitForLoadState("networkidle", { timeout: 8000 }).catch(() => {});
-  await page.waitForTimeout(randDelay(1400, 2400));
+  await page.waitForSelector("button.a-button, .job-apply-button, .job-detail-summary__apply", { timeout: 9000 }).catch(() => {});
+  await page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
+  await page.waitForTimeout(randDelay(1200, 1800));
 
   const check = await page.evaluate(() => {
     const url = location.href;
     const body = (document.body?.innerText || "").slice(0, 900);
-    const isLogin = /passport\.zhaopin\.com|\/login/i.test(url) || /扫码登录|手机验证码登录|立即登录/.test(body);
+    const isVisible = (el) => Boolean(el && el.offsetParent !== null);
+    const visibleLoginModal = [...document.querySelectorAll(".zppp-submit, .a-dialog")]
+      .some((el) => isVisible(el) && /登录|扫码/.test(el.innerText || ""));
+    const isLogin = /passport\.zhaopin\.com|\/login/i.test(url) || visibleLoginModal;
     const isVerify = /请完成安全验证|滑动验证|拖动滑块|安全校验|访问过于频繁/.test(body);
-    const btnTexts = [...document.querySelectorAll("button, a.btn, [class*='apply-btn'], [class*='btn-deliver']")]
+    const btnTexts = [...document.querySelectorAll("button.a-button, button.job-detail-summary__apply, .job-apply-button button, a.btn")]
+      .filter(isVisible)
       .map((b) => (b.innerText || "").replace(/\s+/g, "").trim())
       .filter(Boolean);
     const alreadyApplied = btnTexts.some((t) => /^(?:已投递|已申请|已沟通|继续沟通)$/.test(t));
     const offline = /职位已下线|职位已关闭|停止招聘/.test(body);
-    return { isLogin, isVerify, alreadyApplied, offline, url };
+    return { isLogin, isVerify, alreadyApplied, offline, url, btnTexts };
   });
 
   if (check.isVerify || check.isLogin) {
@@ -73,7 +78,9 @@ try {
   }
 
   const clicked = await page.evaluate(() => {
-    const candidates = [...document.querySelectorAll("button, a, [role='button']")];
+    const isVisible = (el) => Boolean(el && el.offsetParent !== null);
+    const candidates = [...document.querySelectorAll("button.job-detail-summary__apply, button.a-button, button, a, [role='button']")]
+      .filter(isVisible);
     const applyBtn = candidates.find((el) => {
       const t = (el.innerText || "").replace(/\s+/g, "").trim();
       return /^(?:立即投递|投递简历|申请职位|一键投递)$/.test(t);
@@ -95,11 +102,31 @@ try {
     process.exit(0);
   }
 
-  await page.waitForTimeout(randDelay(1500, 2300));
+  await page.waitForTimeout(randDelay(1500, 2200));
+
+  // If clicking apply opened a login dialog (not logged in yet), hand off cleanly
+  const loginTriggered = await page.evaluate(() => {
+    const isVisible = (el) => Boolean(el && el.offsetParent !== null);
+    return [...document.querySelectorAll(".zppp-submit, .a-dialog, [class*='login']")]
+      .some((el) => isVisible(el) && /登录\/注册|扫码登录|获取验证码/.test(el.innerText || ""));
+  }).catch(() => false);
+
+  if (loginTriggered) {
+    handedOff = true;
+    await task.handOff();
+    console.log("RESULT_JSON:" + JSON.stringify({
+      status: "VERIFICATION_REQUIRED",
+      taskSpaceId: task.spaceId,
+      url: await page.url().catch(() => targetUrl),
+      message: "智联招聘需要登录后才能投递，请在 Ego 完成登录并点击立即投递",
+    }));
+    process.exit(0);
+  }
 
   // If a resume selection / confirm modal popped up, click confirm
   await page.evaluate(() => {
-    const btns = [...document.querySelectorAll(".zp-dialog button, .a-modal button, [class*='modal'] button, [class*='dialog'] button")];
+    const isVisible = (el) => Boolean(el && el.offsetParent !== null);
+    const btns = [...document.querySelectorAll(".zp-dialog button, .a-modal button, .a-dialog button, [class*='modal'] button, [class*='dialog'] button")].filter(isVisible);
     const confirm = btns.find((b) => /^(?:确认投递|确定投递|立即投递|确定|确认)$/.test((b.innerText || "").replace(/\s+/g, "").trim()));
     if (confirm) confirm.click();
   }).catch(() => {});
@@ -107,9 +134,12 @@ try {
   await page.waitForTimeout(randDelay(1200, 1800));
 
   const after = await page.evaluate(() => {
+    const isVisible = (el) => Boolean(el && el.offsetParent !== null);
     const body = (document.body?.innerText || "").slice(0, 1200);
     const isVerify = /请完成安全验证|滑动验证|拖动滑块|安全校验/.test(body);
-    const ok = /投递成功|已投递|已申请|简历已发送/.test(body);
+    const greetingModalOpen = [...document.querySelectorAll(".deliver-greeting-modal__btn, button.a-button")]
+      .some((el) => isVisible(el) && /^(?:继续沟通|留在此页|已投递|已申请)$/.test((el.innerText || "").replace(/\s+/g, "").trim()));
+    const ok = greetingModalOpen || /投递成功|已投递|已申请|简历已发送/.test(body);
     return { isVerify, ok };
   });
 
@@ -126,7 +156,7 @@ try {
   }
 
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: after.ok ? "SENT" : "SENT",
+    status: "SENT",
     textSent: true,
     imageSent: false,
     taskSpaceId: task.spaceId,

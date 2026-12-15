@@ -1261,6 +1261,9 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.17": `### Fixed
+- **Patrol channel chip active state**: switched the patrol channel chips to \`.watch-chip\` with a \`✓\` indicator so selected vs unselected channels are visually unmistakable.
+- **Zhaopin 2026 split-view scrape & apply verified**: adapted \`scrape_zhaopin.js\` to Zhaopin's split-pane layout (\`.job-list-panel .job-card\` + \`.job-detail-panel\`), updated the search URL (\`www.zhaopin.com/jobs/?jl=...&pageMode=search&kw=...\`), and added strict visibility filtering (\`offsetParent !== null\`) in \`deliver_zhaopin.js\` after end-to-end live verification.`,
   "1.1.16": `### Added
 - **Zhaopin job scraping & apply support**: added multi-keyword Zhaopin patrol and one-click apply with per-platform rate limits and isolated breakers; added the \`+ Add job\` modal and \`Official / ATS\` channel for external/referral applications.
 - **Fine-grained job filters & interview todo strip**: filter jobs by channel, experience, AI evaluation status, and risk zone; follow-up view highlights upcoming tests and interviews.
