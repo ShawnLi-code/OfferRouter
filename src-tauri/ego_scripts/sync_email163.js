@@ -5,6 +5,9 @@ const task = await taskSpace("email163-sync-" + Date.now(), { profileId });
 let handedOff = false;
 try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+  if (typeof __orEnableResourceBlock === "function") {
+    await __orEnableResourceBlock(page);
+  }
   await page.goto("https://mail.163.com/", { waitUntil: "domcontentloaded", timeout: 25000 });
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.waitForTimeout(randDelay(2200, 3000));
@@ -30,6 +33,10 @@ try {
         ? "AUTH_EXPIRED"
         : "NOT_READY";
     if (handOffOnVerify && status !== "NOT_READY") {
+      if (typeof __orDisableResourceBlock === "function") {
+        await __orDisableResourceBlock(page);
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+      }
       handedOff = true;
       await task.handOff();
     } else {

@@ -8,6 +8,11 @@ const state = {
   egoProfiles: [],
   activeView: "jobs",
   activeFilter: "ALL",
+  platformFilter: "all",
+  expFilter: "all",
+  aiFilter: "all",
+  riskFilter: "all",
+  patrolPlatforms: new Set(["boss"]),
   cityFilter: "all",
   commuteMaxMin: "all",
   searchText: "",
@@ -60,6 +65,8 @@ const els = {
   navDeliveriesCount: document.getElementById("nav-deliveries-count"),
   sideALabel: document.getElementById("side-a-label"),
   sideAQuota: document.getElementById("side-a-quota"),
+  sideMultiQuotas: document.getElementById("side-multi-quotas"),
+  sideConcurrencyNote: document.getElementById("side-concurrency-note"),
   sidePatrolStatus: document.getElementById("side-patrol-status"),
   sideScrapeRetention: document.getElementById("side-scrape-retention"),
   btnCheckUpdate: document.getElementById("btn-check-update"),
@@ -91,10 +98,21 @@ const els = {
   btnTogglePatrolCfg: document.getElementById("btn-toggle-patrol-cfg"),
   patrolSummaryPill: document.getElementById("patrol-summary-pill"),
   patrolDrawer: document.getElementById("patrol-drawer"),
+  patrolPlatformChips: document.getElementById("patrol-platform-chips"),
+  btnOpenImportJob: document.getElementById("btn-open-import-job"),
+  importJobModal: document.getElementById("import-job-modal"),
+  importJobForm: document.getElementById("import-job-form"),
   btnToggleFilters: document.getElementById("btn-toggle-filters"),
   btnRefreshJobs: document.getElementById("btn-refresh-jobs"),
   filtersDrawer: document.getElementById("filters-drawer"),
   filterCountDot: document.getElementById("filter-count-dot"),
+  jobPlatformFilter: document.getElementById("job-platform-filter"),
+  jobExpFilter: document.getElementById("job-exp-filter"),
+  jobAiFilter: document.getElementById("job-ai-filter"),
+  jobRiskFilter: document.getElementById("job-risk-filter"),
+  jobPlatformStrip: document.getElementById("job-platform-strip"),
+  deliveryTodoStrip: document.getElementById("delivery-todo-strip"),
+  platformLimitsGrid: document.getElementById("platform-limits-grid"),
   jobCommuteFilterWrap: document.getElementById("job-commute-filter-wrap"),
   jobSortCommuteOpt: document.getElementById("job-sort-commute-opt"),
   customTagsGroup: document.getElementById("custom-tags-group"),
@@ -229,6 +247,7 @@ const PLATFORM_META = {
   zhaopin: { label: "智联招聘", short: "智联", cls: "plat-zhaopin" },
   job51: { label: "前程无忧 51job", short: "51job", cls: "plat-job51" },
   nowcoder: { label: "牛客网", short: "牛客", cls: "plat-nowcoder" },
+  official: { label: "官网 / ATS", short: "官网", cls: "plat-official" },
   email163: { label: "163邮箱 / ATS", short: "163邮箱", cls: "plat-email163" },
 };
 
@@ -822,6 +841,15 @@ els.btnResetListFilters?.addEventListener("click", () => {
   if (els.jobCityFilter) els.jobCityFilter.value = "all";
   state.commuteMaxMin = "all";
   if (els.jobCommuteFilter) els.jobCommuteFilter.value = "all";
+  state.platformFilter = "all";
+  state.expFilter = "all";
+  state.aiFilter = "all";
+  state.riskFilter = "all";
+  if (els.jobPlatformFilter) els.jobPlatformFilter.value = "all";
+  if (els.jobExpFilter) els.jobExpFilter.value = "all";
+  if (els.jobAiFilter) els.jobAiFilter.value = "all";
+  if (els.jobRiskFilter) els.jobRiskFilter.value = "all";
+  syncPlatformStripUi();
   state.quickToday = false;
   state.quickHighScore = false;
   state.quickIdealSalary = false;
@@ -830,6 +858,60 @@ els.btnResetListFilters?.addEventListener("click", () => {
   updateFilterIndicator();
   renderJobList(true);
   renderInspector(false);
+});
+
+function syncPlatformStripUi() {
+  if (!els.jobPlatformStrip) return;
+  els.jobPlatformStrip.querySelectorAll("[data-job-plat]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.jobPlat === state.platformFilter);
+  });
+}
+
+els.jobPlatformStrip?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-job-plat]");
+  if (!btn) return;
+  state.platformFilter = btn.dataset.jobPlat || "all";
+  if (els.jobPlatformFilter && ["all", "boss", "zhaopin", "official"].includes(state.platformFilter)) {
+    els.jobPlatformFilter.value = state.platformFilter;
+  }
+  syncPlatformStripUi();
+  state.currentPage = 1;
+  renderJobList(true);
+  renderInspector(false);
+  updateFilterIndicator();
+});
+
+els.jobPlatformFilter?.addEventListener("change", () => {
+  state.platformFilter = els.jobPlatformFilter.value || "all";
+  syncPlatformStripUi();
+  state.currentPage = 1;
+  renderJobList(true);
+  renderInspector(false);
+  updateFilterIndicator();
+});
+
+els.jobExpFilter?.addEventListener("change", () => {
+  state.expFilter = els.jobExpFilter.value || "all";
+  state.currentPage = 1;
+  renderJobList(true);
+  renderInspector(false);
+  updateFilterIndicator();
+});
+
+els.jobAiFilter?.addEventListener("change", () => {
+  state.aiFilter = els.jobAiFilter.value || "all";
+  state.currentPage = 1;
+  renderJobList(true);
+  renderInspector(false);
+  updateFilterIndicator();
+});
+
+els.jobRiskFilter?.addEventListener("change", () => {
+  state.riskFilter = els.jobRiskFilter.value || "all";
+  state.currentPage = 1;
+  renderJobList(true);
+  renderInspector(false);
+  updateFilterIndicator();
 });
 
 let searchDebounceTimer = null;
@@ -869,6 +951,10 @@ els.jobSortSelect.addEventListener("change", () => {
 function updateFilterIndicator() {
   if (!els.filterCountDot) return;
   const active = (state.cityFilter && state.cityFilter !== "all")
+    || (state.platformFilter && state.platformFilter !== "all")
+    || (state.expFilter && state.expFilter !== "all")
+    || (state.aiFilter && state.aiFilter !== "all")
+    || (state.riskFilter && state.riskFilter !== "all")
     || state.commuteMaxMin !== "all"
     || state.sortBy !== "match";
   els.filterCountDot.hidden = !active;
@@ -1025,7 +1111,7 @@ function updateBatchBarUi() {
     const selectedId = pool.some((p) => p.id === prev) ? prev : pool[0].id;
     els.batchProfileSelect.innerHTML = pool.map((p) => {
       const tr = tracks.find((t) => t.profile_id === p.id);
-      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit || 180}${tr.breaker_active ? t("common.paused", " 暂停") : ""})` : "";
+      const qTxt = tr ? ` (${tr.today_delivered}/${tr.daily_limit || 150}${tr.breaker_active ? t("common.paused", " 暂停") : ""})` : "";
       return `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
     }).join("");
   }
@@ -1205,13 +1291,30 @@ function renderSidebarSummary() {
   els.btnPurgeFiltered.hidden = state.activeFilter !== "FILTERED" || filtered.length === 0;
 
   const t1 = tracks[0];
+  const pq = state.data?.platform_quotas || {};
   if (t1 && els.sideALabel && els.sideAQuota) {
-    const limit = Number(t1.daily_limit) || 180;
-    const used = Number(t1.today_delivered) || 0;
-    els.sideALabel.textContent = t("sidebar.todayGreet", "今日打招呼");
+    const bossQ = pq.boss;
+    const limit = Number(bossQ?.limit || t1.daily_limit) || 150;
+    const used = Number(bossQ?.used ?? t1.today_delivered) || 0;
+    els.sideALabel.textContent = t("sidebar.todayGreet", "Boss 今日打招呼");
     els.sideAQuota.textContent = t("common.quota", `${used} / ${limit}${t1.breaker_active ? t("common.paused", " 暂停") : ""}`, { used, limit, paused: t1.breaker_active ? t("common.paused", " 暂停") : "" });
     const fill = document.getElementById("side-quota-fill");
     if (fill) fill.style.width = `${Math.min(100, Math.round((used / limit) * 100))}%`;
+  }
+  if (els.sideMultiQuotas) {
+    const zl = pq.zhaopin || { used: 0, limit: 50 };
+    const j51 = pq.job51 || { used: 0, limit: 40 };
+    const nc = pq.nowcoder || { used: 0, limit: 30 };
+    const off = pq.official || { used: 0, limit: 0 };
+    els.sideMultiQuotas.innerHTML = `
+      <div class="side-mini-quota-row"><span>${esc(t("plat.zhaopin.short", "智联"))}</span><strong>${zl.used} / ${zl.limit}</strong></div>
+      <div class="side-mini-quota-row"><span>${esc(t("filters.platShortOther", "51/牛客"))}</span><strong>${Number(j51.used || 0) + Number(nc.used || 0)} / ${Number(j51.limit || 40) + Number(nc.limit || 30)}</strong></div>
+      <div class="side-mini-quota-row"><span>${esc(t("plat.official.short", "官网"))}</span><strong>${off.used || 0}</strong></div>
+    `;
+  }
+  if (els.sideConcurrencyNote) {
+    const conc = state.data?.browser_concurrency || 2;
+    els.sideConcurrencyNote.textContent = t("sidebar.concurrency", `并发上限：${conc} 浏览器（无图节流）`, { n: conc });
   }
 
   const st = state.data?.scrape_telemetry;
@@ -1419,6 +1522,33 @@ function highlightMatchHtml(rawText, query) {
 }
 
 function jobMatchesSecondaryFilters(j, todayStr, tokens) {
+  if (state.platformFilter && state.platformFilter !== "all") {
+    const jp = j.platform || "boss";
+    if (state.platformFilter === "other") {
+      if (jp !== "job51" && jp !== "nowcoder") return false;
+    } else if (jp !== state.platformFilter) {
+      return false;
+    }
+  }
+  if (state.expFilter && state.expFilter !== "all") {
+    const exp = String(j.experience_req || "");
+    if (state.expFilter === "1-3" && !/(?:1-3|1～3|1年以上|经验不限|不限)/.test(exp)) return false;
+    if (state.expFilter === "3-5" && !/(?:3-5|3～5|3年以上)/.test(exp)) return false;
+    if (state.expFilter === "5+" && !/(?:5-10|5年以上|10年以上)/.test(exp)) return false;
+    if (state.expFilter === "fresh" && !/(?:应届|在校|实习|无需经验|经验不限)/.test(exp)) return false;
+  }
+  if (state.aiFilter && state.aiFilter !== "all") {
+    const isAi = Boolean(j.ai_enriched || j.match?.ai_enriched);
+    const scoreVal = isAi ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0);
+    if (state.aiFilter === "ai_done" && !isAi) return false;
+    if (state.aiFilter === "ai_pending" && isAi) return false;
+    if (state.aiFilter === "score80" && scoreVal < 80) return false;
+  }
+  if (state.riskFilter && state.riskFilter !== "all") {
+    const zone = String(j.risk_zone || j.intel?.risk?.zone || "YELLOW").toUpperCase();
+    if (state.riskFilter === "green" && zone !== "GREEN") return false;
+    if (state.riskFilter === "no_red" && zone === "RED") return false;
+  }
   if (state.cityFilter && state.cityFilter !== "all") {
     const jc = String(j.city || "").replace(/市$/, "").trim();
     if (jc !== state.cityFilter) return false;
@@ -1473,6 +1603,10 @@ function getJobsInActiveTab() {
 function hasActiveListNarrowing() {
   return Boolean(
     state.searchText
+    || (state.platformFilter && state.platformFilter !== "all")
+    || (state.expFilter && state.expFilter !== "all")
+    || (state.aiFilter && state.aiFilter !== "all")
+    || (state.riskFilter && state.riskFilter !== "all")
     || (state.cityFilter && state.cityFilter !== "all")
     || state.commuteMaxMin !== "all"
     || state.quickToday
@@ -2619,11 +2753,11 @@ async function renderInspector(fetchFresh = false) {
           `}
         </section>
 
-        <!-- 卡片 3：打招呼卡（独立 AI 招呼语触发 + 支持一键撤回上一版 + 独立并发进度条） -->
+        <!-- 卡片 3：按平台自适应的投递 / 打招呼卡 -->
         <section id="insp-greet-card" class="greet-action-card ${updatedSet.has("greeting") ? "ai-just-updated" : ""}">
           <div class="greet-card-head">
             <span class="greet-card-title">
-              <span>${t("greet.title", "打招呼")}</span>
+              <span>${currentPlat === "boss" ? t("greet.title", "打招呼") : (currentPlat === "zhaopin" ? t("greet.titleZhaopin", "智联投递") : t("greet.titleExternal", "官网 / 外渠投递"))}</span>
               <span class="muted" style="font-weight:500;">${t("greet.len", `(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)`, { n: greetingText.length })}</span>
               ${greetingSourceTag}
             </span>
@@ -2650,12 +2784,13 @@ async function renderInspector(fetchFresh = false) {
                 <select id="insp-profile-select" class="input-compact">
                   ${profilePool.map((p) => {
                     const tr = tracks.find((t) => t.profile_id === p.id);
-                    const qTxt = tr ? ` ${tr.today_delivered}/${tr.daily_limit || 180}` : "";
+                    const qTxt = tr ? ` ${tr.today_delivered}/${tr.daily_limit || 150}` : "";
                     return `<option value="${esc(p.id)}" ${p.id === preferredProfile ? "selected" : ""}>${esc(profileDisplayName(p.id))}${esc(qTxt)}</option>`;
                   }).join("")}
                 </select>
               </label>
 
+              ${currentPlat === "boss" ? `
               <label class="check-label" for="insp-send-img-chk">
                 <input type="checkbox" id="insp-send-img-chk" ${defaultSendImg ? "checked" : ""} ${resumeImg.exists ? "" : "disabled"}>
                 <span>${t("greet.sendImg", "附图片简历")}</span>
@@ -2663,22 +2798,28 @@ async function renderInspector(fetchFresh = false) {
               ${resumeImg.exists
                 ? `<button type="button" class="btn-text" id="insp-preview-img-btn">${t("insp.preview", "预览")}</button>`
                 : `<button type="button" class="btn-text" id="insp-goto-resume-upload">${t("greet.uploadResume", "上传简历图")}</button>`}
+              ` : `<input type="checkbox" id="insp-send-img-chk" hidden>`}
 
+              ${(currentPlat === "boss" || currentPlat === "zhaopin") ? `
               <label class="check-label" for="insp-auto-send-chk" title="${esc(t("greet.autoSendTitle", "取消勾选则只填好内容停在聊天页，由你亲自发送"))}">
                 <input type="checkbox" id="insp-auto-send-chk" ${defaultAutoSend ? "checked" : ""}>
                 <span>${t("greet.autoSend", "自动发送")}</span>
               </label>
+              ` : `<input type="checkbox" id="insp-auto-send-chk" hidden>`}
             </div>
 
             <div class="greet-cta-group">
-              ${(alreadyContacted && imgDeliveryState !== "SENT" && resumeImg.exists)
+              ${(currentPlat === "boss" && alreadyContacted && imgDeliveryState !== "SENT" && resumeImg.exists)
                 ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-send-img-only" ${job.blacklisted ? "disabled" : ""}>${t("greet.sendImgOnly", "补发图片简历")}</button>`
                 : ""}
-              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>${t("greet.deliver", "一键打招呼")}</button>
+              ${currentPlat !== "boss"
+                ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-mark-delivered" ${job.blacklisted ? "disabled" : ""}>${t("greet.markDelivered", "标记已投递")}</button>`
+                : ""}
+              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>${currentPlat === "boss" ? t("greet.deliver", "一键打招呼") : (currentPlat === "zhaopin" ? t("greet.deliverZhaopin", "智联一键投递") : t("greet.openApply", "打开原页去投递"))}</button>
             </div>
           </div>
 
-          ${imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">${t("greet.imgPending", "上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。")}</p>` : ""}
+          ${currentPlat === "boss" && imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">${t("greet.imgPending", "上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。")}</p>` : ""}
         </section>
 
         <!-- 卡片 4：结构化岗位 JD 与备注 -->
@@ -2741,6 +2882,16 @@ async function renderInspector(fetchFresh = false) {
   const mainDeliverBtn = document.getElementById("insp-deliver-main");
 
   const updateDeliverBtnText = () => {
+    if (currentPlat !== "boss") {
+      if (currentPlat === "zhaopin") {
+        mainDeliverBtn.textContent = autoSendChk.checked
+          ? t("greet.deliverZhaopin", "智联一键投递")
+          : t("greet.deliverZhaopinPrefill", "打开智联核对后投递");
+      } else {
+        mainDeliverBtn.textContent = t("greet.openApply", "打开原页去投递");
+      }
+      return;
+    }
     if (alreadyContacted) {
       mainDeliverBtn.textContent = t("greet.deliverAgain", "再次打招呼");
       return;
@@ -3203,17 +3354,27 @@ async function renderInspector(fetchFresh = false) {
     }
   });
 
-  const executeDelivery = async ({ onlySendImage = false } = {}) => {
+  const executeDelivery = async ({ onlySendImage = false, manualMark = false } = {}) => {
     const profileId = document.getElementById("insp-profile-select").value;
-    const sameRepeat = !onlySendImage && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
-    const crossRepeat = !onlySendImage && !sameRepeat && crossPlatformHistory.length > 0;
+    if (!manualMark && currentPlat !== "boss" && currentPlat !== "zhaopin") {
+      try {
+        if (greetingEl.value.trim()) await navigator.clipboard.writeText(greetingEl.value.trim()).catch(() => {});
+        await api(`/api/jobs/${job.id}/open-chrome`, { method: "POST", body: "{}" });
+        showToast(t("greet.openedExternalToast", "已打开原网页并复制自荐语，投完后可点「标记已投递」"), { type: "info" });
+      } catch (err) {
+        appAlert(err.message, { type: "error" });
+      }
+      return;
+    }
+    const sameRepeat = !onlySendImage && !manualMark && (CONTACTED_STATUSES.has(job.status) || Boolean(sameAccountHistory));
+    const crossRepeat = !onlySendImage && !manualMark && !sameRepeat && crossPlatformHistory.length > 0;
     if (sameRepeat && !(await appConfirm(t("deliver.repeatConfirm", `当前账号（${profileDisplayName(profileId)}）此前已对「${job.company_name}」沟通过，确认还要再次发送打招呼语吗？`, { account: profileDisplayName(profileId), company: job.company_name }), { title: t("deliver.repeatTitle", "防重复提醒"), okText: t("deliver.repeatOk", "仍要发送") }))) {
       return;
     }
     if (crossRepeat && !(await appConfirm(t("deliver.crossConfirm", `该公司「${job.company_name}」此前已在【${crossPlatNames.join("、")}】投递过，确认还要跨平台补投吗？`, { company: job.company_name, platforms: crossPlatNames.join("、") }), { title: t("deliver.crossTitle", "跨平台防重复提醒"), okText: t("deliver.crossOk", "继续投递") }))) {
       return;
     }
-    if (!onlySendImage && !greetingEl.value.trim()) {
+    if (!onlySendImage && !manualMark && currentPlat === "boss" && !greetingEl.value.trim()) {
       showToast(t("deliver.noGreetingToast", "请先输入打招呼内容"), { type: "warn" });
       greetingEl.focus();
       return;
@@ -3222,7 +3383,9 @@ async function renderInspector(fetchFresh = false) {
     const sendImageResume = onlySendImage ? true : (sendImgChk.checked && resumeImg.exists);
 
     mainDeliverBtn.disabled = true;
-    setWorkerBusy(true, onlySendImage ? t("action.sendImgBusy", `正在用 ${profileId} 补发高清图片简历...`, { id: profileId }) : t("action.deliverBusy", `正在用 ${profileId} 自动打招呼...`, { id: profileId }));
+    if (!manualMark) {
+      setWorkerBusy(true, onlySendImage ? t("action.sendImgBusy", `正在用 ${profileId} 补发高清图片简历...`, { id: profileId }) : t("action.deliverBusy", `正在用 ${profileId} 自动打招呼...`, { id: profileId }));
+    }
     try {
       const res = await api(`/api/jobs/${job.id}/deliver`, {
         method: "POST",
@@ -3232,6 +3395,7 @@ async function renderInspector(fetchFresh = false) {
           autoSend,
           sendImageResume,
           onlySendImage,
+          manualMark,
           forceRepeat: Boolean(sameRepeat || crossRepeat),
         }),
       });
@@ -3239,6 +3403,7 @@ async function renderInspector(fetchFresh = false) {
         showVerifyBanner(res);
       } else {
         els.liveLogLatest.textContent = res.delivery?.message || t("action.deliverDone", "已完成打招呼操作");
+        if (manualMark) showToast(t("greet.markedToast", "已标记为已投递并纳入跨平台防重"), { type: "success" });
         if (res.delivery?.status === "SENT_TEXT_PENDING_IMAGE" && resumeImg.exists) {
           await copyResumeImageToClipboard().catch(() => {});
         }
@@ -3254,6 +3419,7 @@ async function renderInspector(fetchFresh = false) {
   };
 
   mainDeliverBtn.addEventListener("click", () => executeDelivery({ onlySendImage: false }));
+  document.getElementById("insp-mark-delivered")?.addEventListener("click", () => executeDelivery({ manualMark: true }));
   document.getElementById("insp-send-img-only")?.addEventListener("click", () => executeDelivery({ onlySendImage: true }));
 }
 
@@ -4027,8 +4193,8 @@ function renderSettings() {
             </select>
           </label>
           <label class="field">
-            <span>${t("settings.track.limit", "每日打招呼安全上限（最高 180）")}</span>
-            <input type="number" min="1" max="180" value="${esc(trk.daily_limit || 180)}" data-track-limit="${esc(trk.track_key)}">
+            <span>${t("settings.track.limit", "每日打招呼安全上限（最高 150）")}</span>
+            <input type="number" min="1" max="150" value="${esc(trk.daily_limit || 150)}" data-track-limit="${esc(trk.track_key)}">
           </label>
           <div class="right-row">
             <button type="button" class="btn btn-secondary btn-xs" data-save-track="${esc(trk.track_key)}">${t("settings.track.save", "保存账号配置")}</button>
@@ -4046,7 +4212,7 @@ function renderSettings() {
       const sel = els.tracksConfigList.querySelector(`[data-track-profile="${k}"]`);
       const nameInput = els.tracksConfigList.querySelector(`[data-track-name="${k}"]`);
       const opt = sel.selectedOptions[0];
-      const limit = Math.max(1, Math.min(180, Number(els.tracksConfigList.querySelector(`[data-track-limit="${k}"]`).value) || 180));
+      const limit = Math.max(1, Math.min(150, Number(els.tracksConfigList.querySelector(`[data-track-limit="${k}"]`).value) || 150));
       await api(`/api/tracks/${k}`, {
         method: "POST",
         body: JSON.stringify({
@@ -4066,6 +4232,57 @@ function renderSettings() {
       await refreshState();
     });
   });
+
+  if (els.platformLimitsGrid) {
+    const pq = state.data?.platform_quotas || {};
+    const pStates = state.data?.platforms_status || [];
+    const cfgRows = [
+      { key: "zhaopin", name: t("plat.zhaopin", "智联招聘"), def: 50, max: 100, hint: t("settings.platLimits.zhaopinHint", "官方日投约 100 份，默认安全上限 50") },
+      { key: "job51", name: "51job", def: 40, max: 80, hint: t("settings.platLimits.job51Hint", "前程无忧易触发滑块，默认安全上限 40") },
+      { key: "nowcoder", name: t("plat.nowcoder", "牛客网"), def: 30, max: 60, hint: t("settings.platLimits.nowcoderHint", "大厂校招/社招频控较严，默认安全上限 30") },
+    ];
+    els.platformLimitsGrid.innerHTML = cfgRows.map((r) => {
+      const q = pq[r.key] || { used: 0, limit: r.def };
+      const ps = pStates.find((s) => s.platform === r.key);
+      const broken = Boolean(ps?.breaker_active);
+      return `
+        <div class="platform-limits-row">
+          <div>
+            <strong>${esc(r.name)}</strong>
+            <div class="muted" style="font-size:11px;">${t("settings.platLimits.todayUsed", `今日已投 ${q.used} / ${q.limit}`, { used: q.used, limit: q.limit })}${broken ? ` · <span style="color:var(--red-fg)">${t("settings.track.paused", "(今日防封暂停)")}</span>` : ""}</div>
+          </div>
+          <label class="inline-ctrl" style="gap:8px;">
+            <span class="muted">${esc(r.hint)}</span>
+            <input type="number" min="1" max="${r.max}" value="${esc(q.limit || r.def)}" data-plat-limit="${r.key}" class="input-compact" style="width:78px;">
+          </label>
+          <div style="display:flex;gap:6px;">
+            ${broken ? `<button type="button" class="btn btn-ghost btn-xs" data-plat-clear="${r.key}">${t("settings.track.resume", "恢复使用")}</button>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("") + `
+      <div class="right-row" style="margin-top:4px;">
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-save-plat-limits">${t("settings.platLimits.save", "保存渠道安全限额")}</button>
+      </div>
+    `;
+    els.platformLimitsGrid.querySelector("#btn-save-plat-limits")?.addEventListener("click", async () => {
+      const limits = {};
+      els.platformLimitsGrid.querySelectorAll("[data-plat-limit]").forEach((inp) => {
+        const k = inp.dataset.platLimit;
+        const max = Number(inp.max) || 100;
+        limits[k] = Math.max(1, Math.min(max, Number(inp.value) || 30));
+      });
+      await api("/api/settings", { method: "POST", body: JSON.stringify({ platform_daily_limits: JSON.stringify(limits) }) });
+      await refreshState();
+      showToast(t("settings.platLimits.saved", "已更新各渠道每日投递安全上限"), { type: "success" });
+    });
+    els.platformLimitsGrid.querySelectorAll("[data-plat-clear]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await api(`/api/platforms/${btn.dataset.platClear}/clear-breaker`, { method: "POST" });
+        await refreshState();
+      });
+    });
+  }
 
   const form = els.settingsForm;
   const presets = state.data?.profile_presets || [];
@@ -4463,7 +4680,19 @@ function renderDeliveries() {
   setCount("pcnt-zhaopin", profConvs.filter((c) => c.platform === "zhaopin").length);
   setCount("pcnt-job51", profConvs.filter((c) => c.platform === "job51").length);
   setCount("pcnt-nowcoder", profConvs.filter((c) => c.platform === "nowcoder").length);
+  setCount("pcnt-official", profConvs.filter((c) => c.platform === "official").length);
   setCount("pcnt-email163", profConvs.filter((c) => c.platform === "email163").length);
+
+  if (els.deliveryTodoStrip) {
+    const todos = profConvs.filter((c) => c.bossStage === "INTERVIEW" || /笔试|测评|面试/.test(`${c.platform_stage} ${c.lastText}`)).slice(0, 3);
+    if (todos.length > 0) {
+      els.deliveryTodoStrip.hidden = false;
+      const summary = todos.map((c) => `【${platformShortLabel(c.platform)} · ${c.company_name}】${c.platform_stage || bossStageLabel(c.bossStage)}`).join(" ｜ ");
+      els.deliveryTodoStrip.innerHTML = `<span><strong>${t("deliv.todoTitle", "近期笔面试待办：")}</strong>${esc(summary)}</span>`;
+    } else {
+      els.deliveryTodoStrip.hidden = true;
+    }
+  }
 
   const q = state.deliverySearch.trim().toLowerCase();
   const baseFiltered = profConvs.filter((c) => {
@@ -4553,7 +4782,7 @@ function renderDeliveries() {
             <span class="muted" style="font-size:12px;">${esc(c.detail || "")}</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
               ${c.job_id ? `<button type="button" class="btn btn-primary btn-xs" data-deliv-followup="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${isBoss ? t("deliv.action.followup", "连续沟通") : t("deliv.action.nonBossFollowup", "查看动态/生成回复")}</button>` : ""}
-              ${isBoss && c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">${t("deliv.action.viewJob", "查看岗位详情")}</button>` : ""}
+              ${c.job_id ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-jump="${c.job_id}">${t("deliv.action.viewJob", "查看岗位详情")}</button>` : ""}
               ${canSendImg ? `<button type="button" class="btn btn-secondary btn-xs" data-deliv-send-img="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${t("deliv.action.sendImg", "发送图片简历")}</button>` : ""}
               ${isBoss && c.job_id ? `<button type="button" class="btn btn-ghost btn-xs" data-deliv-open="${c.job_id}" data-deliv-profile="${esc(c.profile_id)}">${t("deliv.action.egoOpen", "在 Ego 打开")}</button>` : ""}
               ${!isBoss && c.job_url ? `<a class="btn btn-ghost btn-xs" href="${esc(c.job_url)}" data-open-https="${esc(c.job_url)}" target="_blank" rel="noopener noreferrer">${t("deliv.action.platOpen", "原平台打开")}</a>` : ""}
@@ -5640,6 +5869,61 @@ els.btnApplyUpdate.addEventListener("click", async () => {
   }
 });
 
+// Patrol & Multi-platform chips & External Job Import
+els.patrolPlatformChips?.addEventListener("click", (e) => {
+  const btn = e.target.closest("[data-patrol-plat]");
+  if (!btn) return;
+  const plat = btn.dataset.patrolPlat;
+  if (!plat) return;
+  if (state.patrolPlatforms.has(plat)) {
+    if (state.patrolPlatforms.size === 1) return showToast(t("patrol.minOnePlat", "请至少保留 1 个巡检渠道"), { type: "warn" });
+    state.patrolPlatforms.delete(plat);
+  } else {
+    state.patrolPlatforms.add(plat);
+  }
+  els.patrolPlatformChips.querySelectorAll("[data-patrol-plat]").forEach((b) => {
+    const active = state.patrolPlatforms.has(b.dataset.patrolPlat);
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-pressed", String(active));
+  });
+});
+
+els.btnOpenImportJob?.addEventListener("click", () => {
+  els.importJobForm?.reset();
+  els.importJobModal?.showModal?.();
+});
+document.getElementById("btn-close-import-job")?.addEventListener("click", () => els.importJobModal?.close?.());
+document.getElementById("btn-cancel-import-job")?.addEventListener("click", () => els.importJobModal?.close?.());
+els.importJobForm?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const company = document.getElementById("imp-company")?.value.trim() || "";
+  const title = document.getElementById("imp-title")?.value.trim() || "";
+  if (!company || !title) return;
+  const payload = {
+    runWebSearch: false,
+    useLlm: false,
+    jobs: [{
+      platform: document.getElementById("imp-platform")?.value || "official",
+      company_name: company,
+      job_title: title,
+      city: document.getElementById("imp-city")?.value.trim() || "",
+      salary_range: document.getElementById("imp-salary")?.value.trim() || "",
+      job_url: document.getElementById("imp-url")?.value.trim() || "",
+      jd: document.getElementById("imp-jd")?.value.trim() || "",
+    }],
+  };
+  const res = await api("/api/jobs/import", { method: "POST", body: JSON.stringify(payload) });
+  els.importJobModal?.close?.();
+  await refreshState();
+  const importedId = res?.jobs?.[0]?.id;
+  if (importedId) {
+    state.selectedJobId = importedId;
+    renderJobList();
+    await renderInspector(false);
+  }
+  showToast(t("import.successToast", "已收录岗位并完成初筛评分"), { type: "success" });
+});
+
 // Patrol & Quick Scrape & Re-score
 els.btnPatrol.addEventListener("click", async () => {
   const keywords = [...state.selectedWatchlist];
@@ -5647,6 +5931,7 @@ els.btnPatrol.addEventListener("click", async () => {
   const modeVal = els.scrapeMode.value || "";
   const scanMode = "single";
   const profileId = modeVal.startsWith("single:") ? modeVal.slice("single:".length) : getPrimaryProfileId();
+  const platforms = [...state.patrolPlatforms];
 
   setWorkerBusy(true, t("patrol.busy", `正在低速巡检 ${keywords.length} 类岗位...`, { n: keywords.length }));
   try {
@@ -5654,6 +5939,7 @@ els.btnPatrol.addEventListener("click", async () => {
       method: "POST",
       body: JSON.stringify({
         keywords,
+        platforms,
         city: els.scrapeCity.value,
         minHrActive: els.scrapeHrActive.value,
         maxPerKeyword: Number(els.scrapeMax.value) || 10,
@@ -6465,7 +6751,7 @@ function populateOnboardingControls() {
       .join("");
   }
   const limitEl = document.getElementById("ob-daily-limit");
-  if (limitEl) limitEl.value = String((state.data?.tracks || [])[0]?.daily_limit || 180);
+  if (limitEl) limitEl.value = String((state.data?.tracks || [])[0]?.daily_limit || 150);
 
   const llmSel = document.getElementById("ob-llm-preset");
   const llmBase = document.getElementById("ob-llm-base");
@@ -6530,7 +6816,7 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
       target_salary_max_k: Number(document.getElementById("ob-target-max")?.value || 0),
       home_address: document.getElementById("ob-home-addr")?.value || "",
       profile_id: document.getElementById("ob-profile-select")?.value || "Profile 1",
-      daily_limit: Number(document.getElementById("ob-daily-limit")?.value || 180),
+      daily_limit: Number(document.getElementById("ob-daily-limit")?.value || 150),
       resume_skills: document.getElementById("ob-skills")?.value || "",
       resume_summary: document.getElementById("ob-resume-summary")?.value || "",
       llm_base_url: document.getElementById("ob-llm-base")?.value || "",

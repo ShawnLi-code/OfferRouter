@@ -2241,3 +2241,97 @@ fn test_ui_locale_setting_persistence_via_state_api() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_slot_manager_semaphore_cap_and_cancel_epoch() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::ego::{SlotManager, DEFAULT_BROWSER_CONCURRENCY};
+
+    let slots = Arc::new(SlotManager::new());
+    assert_eq!(slots.max_browser_concurrency(), DEFAULT_BROWSER_CONCURRENCY);
+    assert_eq!(slots.browser_permits_available(), 2);
+    assert!(slots.get_active_summary().is_null());
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let current = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let scopes = ["boss:P1", "zhaopin:P1", "job51:P1", "nowcoder:P1"];
+        let futs = scopes.into_iter().map(|sc| {
+            let s = slots.clone();
+            let c = current.clone();
+            let p = peak.clone();
+            async move {
+                let (lease_opt, _notices, cancelled) =
+                    s.acquire_slot(sc, sc, "PATROL").await.unwrap();
+                assert!(!cancelled);
+                let _lease = lease_opt.unwrap();
+                let now_running = c.fetch_add(1, Ordering::SeqCst) + 1;
+                p.fetch_max(now_running, Ordering::SeqCst);
+                let summary = s.get_active_summary();
+                assert_eq!(summary["busy"].as_bool(), Some(true));
+                assert!(summary["activeCount"].as_u64().unwrap_or(0) <= 2);
+                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                c.fetch_sub(1, Ordering::SeqCst);
+            }
+        });
+        futures_util::future::join_all(futs).await;
+
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        assert!(slots.get_active_summary().is_null());
+        assert_eq!(slots.browser_permits_available(), 2);
+
+        // Verify cancel_epoch stops queued waiters from running after abort_all()
+        let (hold1, _, _) = slots.acquire_slot("boss:hold1", "hold1", "PATROL").await.unwrap();
+        let (hold2, _, _) = slots.acquire_slot("zhaopin:hold2", "hold2", "PATROL").await.unwrap();
+        let slots_q = slots.clone();
+        let waiter = tokio::spawn(async move {
+            let (lease_opt, _, cancelled) =
+                slots_q.acquire_slot("job51:queued", "queued", "PATROL").await.unwrap();
+            (lease_opt.is_none(), cancelled)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        slots.abort_all();
+        drop(hold1);
+        drop(hold2);
+        let (none_lease, cancelled) = waiter.await.unwrap();
+        assert!(none_lease && cancelled);
+    });
+}
+
+#[test]
+fn test_ego_resource_block_wrapper_and_stream_parsers() {
+    use crate::ego::{
+        extract_streamed_items, parse_patrol_progress_line, wrap_ego_script,
+        DEFAULT_BLOCKED_RESOURCE_PATTERNS,
+    };
+
+    let wrapped = wrap_ego_script("console.log('hi');", &json!({ "profileId": "Profile 1" }));
+    assert!(wrapped.contains("__orEnableResourceBlock"));
+    assert!(wrapped.contains("__orDisableResourceBlock"));
+    for pat in ["*.png", "*.woff2", "*hm.baidu.com*"] {
+        assert!(DEFAULT_BLOCKED_RESOURCE_PATTERNS.contains(&pat));
+        assert!(wrapped.contains(pat));
+    }
+
+    let combined = "\
+PATROL_PROGRESS:{\"step\":1,\"total\":3,\"keyword\":\"测试开发\",\"savedCount\":0}\n\
+[SCRAPED 1] info\n\
+ITEM_JSON:{\"external_id\":\"boss_1\",\"job_title\":\"测试开发\",\"company_name\":\"示例科技\",\"matched_query\":\"测试开发\"}\n\
+ITEM_JSON:not-valid-json\n\
+ITEM_JSON:{\"external_id\":\"boss_2\",\"job_title\":\"AI测试\",\"company_name\":\"示例智能\",\"matched_query\":\"AI测试\"}\n";
+
+    let items = extract_streamed_items(combined);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["external_id"].as_str(), Some("boss_1"));
+    assert_eq!(items[1]["matched_query"].as_str(), Some("AI测试"));
+
+    let prog = parse_patrol_progress_line(
+        "PATROL_PROGRESS:{\"step\":2,\"total\":3,\"keyword\":\"AI测试\",\"savedCount\":5}",
+    )
+    .unwrap();
+    assert_eq!(prog["step"].as_u64(), Some(2));
+    assert_eq!(prog["keyword"].as_str(), Some("AI测试"));
+    assert!(parse_patrol_progress_line("normal log").is_none());
+}

@@ -5,6 +5,9 @@ const task = await taskSpace("boss-intel-search-" + Date.now(), { profileId });
 const results = {};
 try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+  if (typeof __orEnableResourceBlock === "function") {
+    await __orEnableResourceBlock(page);
+  }
 
   async function queryBaidu(wd) {
     const url = "https://www.baidu.com/s?wd=" + encodeURIComponent(wd);

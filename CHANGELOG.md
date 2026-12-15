@@ -4,6 +4,16 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.16] - 2026-12-15
+
+### Added
+- **智联招聘抓取与投递全闭环**：新增智联多词单会话抓岗与一键投递能力，支持与 Boss 并行巡检与独立防封熔断；新增「+ 收录岗位」弹窗与 `official`（官网 / ATS）渠道支持，覆盖非平台官网/内推投递与跨平台防重。
+- **精细化岗位筛选与管线待办**：新增列表顶部渠道快捷切换条，筛选抽屉扩展「来源渠道 / 经验要求 / AI 评估状态 / 风险区间」四维组合过滤；沟通跟进页新增近期笔面试待办置顶条。
+
+### Changed
+- **性能与防封调度底座升级**：浏览器并发池引入全局 `Semaphore(2)` 上限与跨平台并发同步，单平台巡检改用单进程多词复用 + 连续 15 个已知岗增量早停 + CDP 屏蔽图片/字体/埋点资源（命中验证码自动放行重载）。
+- **多渠道每日投递安全额度隔离**：Boss 每日打招呼上限调整为更稳妥的 **150/天**，智联默认 **50/天**、51job 默认 **40/天**、牛客默认 **30/天**，各渠道独立计数并在左栏与设置页统一管理。
+
 ## [1.1.15] - 2026-12-15
 
 ### Added

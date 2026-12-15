@@ -14,12 +14,13 @@ use crate::db::{
     DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
 };
 use crate::ego::{
-    build_boss_search_url, check_ego_environment,
-    extract_boss_encrypt_job_id, make_search_intel_placeholder, normalize_parsed_resume,
-    parse_marked_json, run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager,
-    DELIVER_BOSS_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS,
-    OPEN_BOSS_JOB_JS, RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML,
-    SCRAPE_BOSS_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
+    build_boss_search_url, build_zhaopin_search_url, check_ego_environment,
+    extract_boss_encrypt_job_id, extract_streamed_items, make_search_intel_placeholder,
+    normalize_parsed_resume, parse_marked_json, parse_patrol_progress_line,
+    run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager, DELIVER_BOSS_JS,
+    DELIVER_ZHAOPIN_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS, OPEN_BOSS_JOB_JS,
+    RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML, SCRAPE_BOSS_JS,
+    SCRAPE_ZHAOPIN_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
 };
 use crate::llm::{
     analyze_job_with_llm, enrich_job_with_llm, fetch_models, generate_greeting_with_llm,
@@ -28,7 +29,9 @@ use crate::llm::{
 use crate::matcher::{
     is_voice_outbound_job, match_resume_to_job, pick_greeting_by_template_style,
 };
-use crate::platform_sync::{platform_label, reconcile_platform_items, sync_platforms};
+use crate::platform_sync::{
+    normalize_platform, platform_label, reconcile_platform_items, sync_platforms,
+};
 use crate::profiles::{
     company_risk_modes, experience_mode_options, find_boss_city_by_code, find_boss_city_by_name,
     get_job_profile_preset, llm_provider_presets, matches_smart_tag, normalize_company_risk_mode,
@@ -1121,12 +1124,35 @@ pub fn build_state_payload(state: &AppState) -> Value {
 
     let recent_events = state.recent_logs.lock().unwrap().clone();
 
+    let active_pid = get_active_profile_id(&state.db);
+    let today_by_plat = state.db.count_today_deliveries_by_platform(&active_pid);
+    let plat_limits = state.db.get_platform_daily_limits();
+    let mut platform_quotas = Map::new();
+    for p in ["boss", "zhaopin", "job51", "nowcoder", "official"] {
+        let used = today_by_plat.get(p).copied().unwrap_or(0);
+        let limit = plat_limits
+            .get(p)
+            .copied()
+            .unwrap_or_else(|| Database::default_platform_daily_limit(p));
+        let max_safe = Database::max_safe_platform_daily_limit(p);
+        platform_quotas.insert(
+            p.to_string(),
+            json!({
+                "used": used,
+                "limit": limit,
+                "maxSafe": max_safe,
+            }),
+        );
+    }
+
     json!({
         "version": get_current_version(),
         "settings": Value::Object(masked_settings),
         "llmConfigured": is_llm_configured(&settings),
         "defaultFollowupPrompt": DEFAULT_FOLLOWUP_PROMPT,
         "tracks": tracks,
+        "platform_quotas": platform_quotas,
+        "browser_concurrency": state.slots.max_browser_concurrency(),
         "resumes": state.db.get_all_resumes(),
         "resume_image": state.db.get_resume_image_meta(),
         "jobs": slim_jobs,
@@ -1365,16 +1391,46 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
         .map(String::from)
         .unwrap_or_else(|| get_active_profile_id(&state.db));
 
-    let breaker_active = tracks
+    let target_platforms: Vec<String> = if let Some(arr) = opts.get("platforms").and_then(|v| v.as_array()) {
+        let mut out: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(normalize_platform))
+            .filter(|p| p == "boss" || p == "zhaopin")
+            .collect();
+        out.dedup();
+        if out.is_empty() { vec!["boss".to_string()] } else { out }
+    } else {
+        vec!["boss".to_string()]
+    };
+
+    let boss_breaker = tracks
         .iter()
         .find(|t| t.get("profile_id").and_then(|v| v.as_str()) == Some(&profile_id))
         .and_then(|t| t.get("breaker_active"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if breaker_active {
-        return Err(format!(
-            "账号 {profile_id} 今日曾触发安全验证，已熔断暂停巡检"
-        ));
+    let plat_states = state.db.get_platform_sync_states();
+    let zhaopin_breaker = plat_states
+        .iter()
+        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("zhaopin"))
+        .and_then(|s| s.get("breaker_active"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let mut runnable_platforms: Vec<String> = Vec::new();
+    for p in &target_platforms {
+        if p == "boss" && boss_breaker {
+            state.log_event(&format!("⚠️ Boss 账号 {profile_id} 今日已熔断，跳过 Boss 巡检"), "warn");
+            continue;
+        }
+        if p == "zhaopin" && zhaopin_breaker {
+            state.log_event("⚠️ 智联招聘今日已熔断，跳过智联巡检", "warn");
+            continue;
+        }
+        runnable_platforms.push(p.clone());
+    }
+    if runnable_platforms.is_empty() {
+        return Err(format!("所选巡检渠道均已触发当日防封熔断（{profile_id}），请先解除熔断或切换渠道"));
     }
 
     let keywords: Vec<String> = if let Some(arr) = opts.get("keywords").and_then(|v| v.as_array()) {
@@ -1439,85 +1495,212 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
     let mut details: Vec<Value> = Vec::new();
     let mut verification_hit: Option<Value> = None;
 
-    for (idx, kw) in keywords.iter().enumerate() {
+    if let Some(first_kw) = keywords.first() {
         state.emit_event(
             "patrol-progress",
-            json!({ "step": idx + 1, "total": keywords.len(), "keyword": kw, "profileId": profile_id, "savedCount": total_scanned }),
+            json!({ "step": 1, "total": keywords.len(), "keyword": first_kw, "profileId": profile_id, "savedCount": 0 }),
         );
-        let search_url = build_boss_search_url(kw, &city, &job_type, &experience, &salary);
-        let args = json!({
-            "profileId": profile_id,
-            "searchUrl": search_url,
-            "existingIds": known_ids,
-            "skipExisting": true,
-            "filterMinSalaryK": filter_min_k,
-            "excludeIntern": exclude_intern,
-            "excludeNonQa": exclude_non_qa,
-            "jobProfilePreset": preset,
-            "customExcludeKeywords": custom_exclude,
-            "targetCityName": target_city_name.trim_end_matches('市'),
-            "safeMax": max_per_kw,
-            "safeMinDelay": 4500,
-            "safeMaxDelay": 8500,
-            "maxClickBudget": (max_per_kw + 5).min(45),
-            "minHrActive": min_hr_active,
-        });
+    }
 
-        let timeout_secs = ((max_per_kw as u64) + 5) * 28 + 120;
-        let label = format!("巡检采集「{kw}」({profile_id})");
-        let run_res = run_ego_script_in_slot(
-            &state.slots,
-            &profile_id,
-            &label,
-            "PATROL",
-            custom_bin,
-            SCRAPE_BOSS_JS,
-            args,
-            timeout_secs,
-            |line| state.log_event(line, "info"),
-        )
-        .await;
+    let kw_count = (keywords.len() as u64).max(1);
+    let timeout_secs = (((max_per_kw as u64) + 5) * 22 * kw_count) + 120;
+    let total_kw_len = keywords.len();
+    let default_kw = keywords.first().cloned().unwrap_or_default();
 
-        let Ok((combined, _, aborted)) = run_res else {
-            let err_msg = run_res.unwrap_err();
-            state.log_event(&format!("巡检关键词「{kw}」失败: {err_msg}"), "warn");
-            continue;
-        };
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let work_fut = async {
+        let futs = runnable_platforms.iter().map(|plat| {
+            let plat = plat.clone();
+            let tx = log_tx.clone();
+            let prof = profile_id.clone();
+            let known_ids = known_ids.clone();
+            let custom_exclude = custom_exclude.clone();
+            let target_city_name = target_city_name.clone();
+            let keywords = keywords.clone();
+            let city = city.clone();
+            let job_type = job_type.clone();
+            let experience = experience.clone();
+            let salary = salary.clone();
+            let state_ev = state.clone();
 
-        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "jobs": [] }));
-        let st = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
-        let jobs = parsed
-            .get("jobs")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let mut kw_kept = 0usize;
-        for mut item in jobs {
-            item["matched_query"] = json!(kw);
-            item["source_profile_id"] = json!(profile_id);
-            if let Ok(saved) = score_and_store_job(state, &item, false, false).await {
-                total_scanned += 1;
-                total_new += 1;
-                if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
-                    total_kept += 1;
-                    kw_kept += 1;
+            async move {
+                let (script, scope, label, searches): (&'static str, String, String, Vec<Value>) = if plat == "zhaopin" {
+                    let s: Vec<Value> = keywords
+                        .iter()
+                        .map(|kw| json!({ "keyword": kw, "searchUrl": build_zhaopin_search_url(kw, &target_city_name) }))
+                        .collect();
+                    (
+                        SCRAPE_ZHAOPIN_JS,
+                        format!("zhaopin:{prof}"),
+                        format!("智联多词巡检（{} 词 · {prof}）", keywords.len()),
+                        s,
+                    )
                 } else {
-                    total_filtered += 1;
+                    let s: Vec<Value> = keywords
+                        .iter()
+                        .map(|kw| json!({ "keyword": kw, "searchUrl": build_boss_search_url(kw, &city, &job_type, &experience, &salary) }))
+                        .collect();
+                    (
+                        SCRAPE_BOSS_JS,
+                        prof.clone(),
+                        format!("Boss 多词巡检（{} 词 · {prof}）", keywords.len()),
+                        s,
+                    )
+                };
+
+                let args = json!({
+                    "profileId": prof,
+                    "searches": searches,
+                    "searchUrl": searches.first().and_then(|s| s.get("searchUrl")).cloned().unwrap_or(json!("")),
+                    "existingIds": known_ids,
+                    "skipExisting": true,
+                    "filterMinSalaryK": filter_min_k,
+                    "excludeIntern": exclude_intern,
+                    "excludeNonQa": exclude_non_qa,
+                    "jobProfilePreset": preset,
+                    "customExcludeKeywords": custom_exclude,
+                    "targetCityName": target_city_name.trim_end_matches('市'),
+                    "safeMax": max_per_kw,
+                    "safeMinDelay": 4500,
+                    "safeMaxDelay": 8500,
+                    "maxClickBudget": (max_per_kw + 5).min(45),
+                    "earlyStopKnownStreak": 15,
+                    "minHrActive": min_hr_active,
+                });
+
+                let run_res = run_ego_script_in_slot(
+                    &state_ev.slots,
+                    &scope,
+                    &label,
+                    "PATROL",
+                    custom_bin,
+                    script,
+                    args,
+                    timeout_secs,
+                    |line| {
+                        let trimmed = line.trim_start();
+                        if let Some(prog) = parse_patrol_progress_line(trimmed) {
+                            state_ev.emit_event(
+                                "patrol-progress",
+                                json!({
+                                    "step": prog.get("step").cloned().unwrap_or(json!(1)),
+                                    "total": prog.get("total").cloned().unwrap_or(json!(total_kw_len)),
+                                    "keyword": prog.get("keyword").cloned().unwrap_or(json!("")),
+                                    "platform": plat,
+                                    "profileId": prof,
+                                    "savedCount": prog.get("savedCount").cloned().unwrap_or(json!(0)),
+                                }),
+                            );
+                        } else if !trimmed.starts_with("ITEM_JSON:") {
+                            let _ = tx.send(line.to_string());
+                        }
+                    },
+                )
+                .await;
+                (plat, run_res)
+            }
+        });
+        let res = futures_util::future::join_all(futs).await;
+        drop(log_tx);
+        res
+    };
+    let drain_fut = async {
+        while let Some(line) = log_rx.recv().await {
+            state.log_event(&line, "info");
+        }
+    };
+    let (outcomes, ()) = futures_util::join!(work_fut, drain_fut);
+
+    let mut kw_kept_map: HashMap<String, usize> = HashMap::new();
+    let mut seen_external: HashSet<String> = HashSet::new();
+
+    for (plat, run_res) in outcomes {
+        match run_res {
+            Ok((combined, timed_out, aborted)) => {
+                let parsed_opt = parse_marked_json(&combined).ok();
+                let st = parsed_opt
+                    .as_ref()
+                    .and_then(|p| p.get("status"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("OK")
+                    .to_string();
+                let mut jobs: Vec<Value> = parsed_opt
+                    .as_ref()
+                    .and_then(|p| p.get("jobs"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if jobs.is_empty() {
+                    jobs = extract_streamed_items(&combined);
+                }
+                if timed_out && !aborted {
+                    state.log_event(&format!("⏰ 【{plat}】巡检达到超时上限，已保存当前已采集到的岗位"), "warn");
+                }
+
+                for mut item in jobs {
+                    let ext = item
+                        .get("external_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !ext.is_empty() && !seen_external.insert(ext) {
+                        continue;
+                    }
+                    let kw = item
+                        .get("matched_query")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| default_kw.clone());
+                    item["matched_query"] = json!(kw.clone());
+                    item["source_profile_id"] = json!(profile_id);
+                    if item.get("platform").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
+                        item["platform"] = json!(plat);
+                    }
+                    if let Ok(saved) = score_and_store_job(state, &item, false, false).await {
+                        total_scanned += 1;
+                        total_new += 1;
+                        if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
+                            total_kept += 1;
+                            *kw_kept_map.entry(kw).or_insert(0) += 1;
+                        } else {
+                            total_filtered += 1;
+                        }
+                    }
+                }
+
+                if st == "VERIFICATION_REQUIRED" || st == "AUTH_EXPIRED" {
+                    if let Some(parsed) = parsed_opt {
+                        if plat == "boss" {
+                            state.db.set_track_breaker(&profile_id, "巡检采集过程中触发安全验证");
+                        } else {
+                            let _ = state.db.update_platform_sync_state(
+                                &plat,
+                                &json!({
+                                    "status": st,
+                                    "breaker_date": today_date_str(),
+                                    "breaker_reason": format!("{plat} 巡检触发登录或安全验证"),
+                                }),
+                            );
+                        }
+                        if verification_hit.is_none() {
+                            verification_hit = Some(parsed.clone());
+                        }
+                        state.emit_event("verification", parsed);
+                    }
                 }
             }
+            Err(err_msg) => {
+                state.log_event(&format!("【{plat}】巡检采集失败: {err_msg}"), "warn");
+            }
         }
-        details.push(json!({ "keyword": kw, "kept": kw_kept }));
+    }
 
-        if st == "VERIFICATION_REQUIRED" {
-            state.db.set_track_breaker(&profile_id, "巡检采集过程中触发安全验证");
-            verification_hit = Some(parsed.clone());
-            state.emit_event("verification", parsed);
-            break;
-        }
-        if aborted {
-            break;
-        }
+    for kw in &keywords {
+        details.push(json!({
+            "keyword": kw,
+            "kept": kw_kept_map.get(kw).copied().unwrap_or(0),
+        }));
     }
 
     let status_str = if verification_hit.is_some() { "VERIFICATION_REQUIRED" } else { "OK" };
@@ -3337,14 +3520,60 @@ pub async fn dispatch(
                     return ApiResponse::err(403, format!("黑名单拦截：公司「{cname}」在避坑黑名单中（{reason}）。"));
                 }
             }
+            let manual_mark = body.get("manualMark").and_then(|v| v.as_bool()).unwrap_or(false);
+            let cur_plat = job.get("platform").and_then(|v| v.as_str()).unwrap_or("boss");
+            let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             let tracks = state.db.get_tracks();
             let active_tr = tracks.first().cloned().unwrap_or_else(|| json!({ "track_key": "A", "profile_id": DEFAULT_PROFILE_ID, "daily_limit": DEFAULT_DAILY_LIMIT }));
             let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from)
                 .unwrap_or_else(|| active_tr.get("profile_id").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROFILE_ID).to_string());
             let daily_limit = active_tr.get("daily_limit").and_then(|v| v.as_i64()).unwrap_or(DEFAULT_DAILY_LIMIT);
-            let breaker_active = active_tr.get("breaker_active").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            if manual_mark {
+                let mut patch = Map::new();
+                patch.insert("assigned_profile_id".into(), json!(pid));
+                if !matches!(jstatus, "REPLIED" | "INTERVIEW") {
+                    patch.insert("status".into(), json!("DELIVERED"));
+                }
+                let stage_label = body.get("platformStage").and_then(|v| v.as_str()).unwrap_or(if cur_plat == "official" { "已网申" } else { "已投递" });
+                patch.insert("platform_stage".into(), json!(stage_label));
+                let _ = state.db.update_job_fields(id, &patch);
+                let _ = state.db.insert_delivery_log(&json!({
+                    "job_id": id,
+                    "company_name": cname,
+                    "job_title": jtitle,
+                    "track_key": "A",
+                    "profile_id": pid,
+                    "platform": cur_plat,
+                    "action": "MANUAL_DELIVER",
+                    "greeting_text": body.get("greetingText").and_then(|v| v.as_str()).unwrap_or(""),
+                    "text_sent": true,
+                    "image_sent": false,
+                    "image_status": "NONE",
+                    "status": "DELIVERED",
+                    "detail": format!("已在【{}】手动标记为{}", platform_label(cur_plat), stage_label),
+                }));
+                state.log_event(&format!("✅ 已标记「{cname} · {jtitle}」为{stage_label}"), "info");
+                return ApiResponse::ok(json!({
+                    "ok": true,
+                    "delivery": { "status": "SENT", "manualMark": true },
+                    "job": state.db.get_job_by_id(id),
+                    "state": build_state_payload(&state),
+                }));
+            }
+
+            let breaker_active = if cur_plat == "boss" {
+                active_tr.get("breaker_active").and_then(|v| v.as_bool()).unwrap_or(false)
+            } else {
+                state.db.get_platform_sync_states()
+                    .iter()
+                    .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some(cur_plat))
+                    .and_then(|s| s.get("breaker_active"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+            };
             if breaker_active && !body.get("overrideBreaker").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return ApiResponse::err(429, format!("🛡️ 当日防封熔断生效中：{pid} 今日曾触发验证，今日暂停发送！"));
+                return ApiResponse::err(429, format!("🛡️ 当日防封熔断生效中：{} 今日曾触发验证，今日暂停发送！", platform_label(cur_plat)));
             }
 
             let only_send_image = body.get("onlySendImage").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -3354,8 +3583,6 @@ pub async fn dispatch(
                 .iter()
                 .filter(|h| h.get("status").and_then(|v| v.as_str()) != Some("DRAFT"))
                 .collect();
-            let cur_plat = job.get("platform").and_then(|v| v.as_str()).unwrap_or("boss");
-            let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             let same_account_hit = active_history
                 .iter()
                 .find(|h| {
@@ -3387,9 +3614,83 @@ pub async fn dispatch(
                 }));
             }
 
-            let today_count = state.db.count_today_deliveries(&pid);
-            if !only_send_image && today_count >= daily_limit && !body.get("ignoreLimit").and_then(|v| v.as_bool()).unwrap_or(false) {
-                return ApiResponse::err(429, format!("防封号保护：{pid} 今日已投递 {today_count}/{daily_limit} 次，已达上限。"));
+            let today_by_plat = state.db.count_today_deliveries_by_platform(&pid);
+            let plat_limits = state.db.get_platform_daily_limits();
+            let plat_used = today_by_plat.get(cur_plat).copied().unwrap_or(0);
+            let plat_limit = if cur_plat == "boss" {
+                daily_limit
+            } else {
+                plat_limits.get(cur_plat).copied().unwrap_or_else(|| Database::default_platform_daily_limit(cur_plat))
+            };
+            if !only_send_image && plat_limit > 0 && plat_used >= plat_limit && !body.get("ignoreLimit").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return ApiResponse::err(429, format!("防封号保护：【{}】今日已投递 {plat_used}/{plat_limit} 次，已达安全上限。", platform_label(cur_plat)));
+            }
+
+            if cur_plat == "zhaopin" {
+                let settings = state.db.get_settings();
+                let auto_send = body.get("autoSend").and_then(|v| v.as_bool()).unwrap_or_else(|| settings.get("deliver_auto_send").map(|s| s.as_str()) != Some("false"));
+                let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
+                let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+                let run_res = run_ego_script_in_slot(
+                    &state.slots,
+                    &format!("zhaopin:{pid}"),
+                    &format!("智联投递「{cname} · {jtitle}」"),
+                    "INTERACTIVE",
+                    custom_bin,
+                    DELIVER_ZHAOPIN_JS,
+                    json!({
+                        "profileId": pid,
+                        "targetUrl": jurl,
+                        "autoSend": auto_send,
+                    }),
+                    80,
+                    |l| state.log_event(l, "info"),
+                ).await;
+
+                let Ok((combined, _, _)) = run_res else {
+                    let err_msg = run_res.unwrap_err();
+                    let _ = state.db.insert_delivery_log(&json!({
+                        "job_id": id, "company_name": cname, "job_title": jtitle, "profile_id": pid,
+                        "platform": "zhaopin", "action": "ZHAOPIN_APPLY", "status": "FAILED", "detail": err_msg.clone(),
+                    }));
+                    return ApiResponse::err(500, err_msg);
+                };
+                let d_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "PREPARED_HANDOFF" }));
+                let d_status = d_res.get("status").and_then(|v| v.as_str()).unwrap_or("PREPARED_HANDOFF");
+                if d_status == "VERIFICATION_REQUIRED" {
+                    let _ = state.db.update_platform_sync_state("zhaopin", &json!({
+                        "status": "VERIFICATION_REQUIRED",
+                        "breaker_date": today_date_str(),
+                        "breaker_reason": "智联投递时触发登录或安全验证",
+                    }));
+                    state.emit_event("verification", d_res.clone());
+                    let mut out = d_res;
+                    out["state"] = build_state_payload(&state);
+                    return ApiResponse::accepted(out);
+                }
+                let is_sent = matches!(d_status, "SENT" | "ALREADY_CONTACTED");
+                let mut patch = Map::new();
+                patch.insert("assigned_profile_id".into(), json!(pid));
+                if is_sent {
+                    if !matches!(jstatus, "REPLIED" | "INTERVIEW") {
+                        patch.insert("status".into(), json!("DELIVERED"));
+                    }
+                    patch.insert("platform_stage".into(), json!("已投递"));
+                } else if !matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW") {
+                    patch.insert("status".into(), json!("PREPARED"));
+                }
+                let _ = state.db.update_job_fields(id, &patch);
+                let _ = state.db.insert_delivery_log(&json!({
+                    "job_id": id, "company_name": cname, "job_title": jtitle, "track_key": "A", "profile_id": pid,
+                    "platform": "zhaopin",
+                    "action": if is_sent { "ZHAOPIN_APPLY" } else { "PREFILL_HANDOFF" },
+                    "text_sent": is_sent, "image_sent": false, "image_status": "NONE",
+                    "status": if is_sent { "DELIVERED" } else { "PREPARED" },
+                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("智联投递"),
+                }));
+                return ApiResponse::ok(json!({
+                    "ok": true, "delivery": d_res, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state),
+                }));
             }
 
             let settings = state.db.get_settings();

@@ -5,6 +5,9 @@ const task = await taskSpace("job51-sync-" + Date.now(), { profileId });
 let handedOff = false;
 try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+  if (typeof __orEnableResourceBlock === "function") {
+    await __orEnableResourceBlock(page);
+  }
   await page.goto("https://i.51job.com/userset/my_apply.php", { waitUntil: "domcontentloaded", timeout: 25000 });
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.waitForTimeout(randDelay(1800, 2600));
@@ -20,6 +23,10 @@ try {
   if (authCheck.isLogin || authCheck.isVerify) {
     const status = authCheck.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED";
     if (handOffOnVerify) {
+      if (typeof __orDisableResourceBlock === "function") {
+        await __orDisableResourceBlock(page);
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+      }
       handedOff = true;
       await task.handOff();
     } else {

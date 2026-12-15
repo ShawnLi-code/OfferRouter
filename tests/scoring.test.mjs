@@ -887,8 +887,8 @@ test("投递脚本构建与下线职位检测：避免 onlySendImage ReferenceEr
   }
 });
 
-test("单账号配置与每日180上限：单轨配置、daily_limit上限180且单号巡检", () => {
-  assert.equal(DEFAULT_DAILY_LIMIT, 180);
+test("单账号配置与每日150上限：单轨配置、daily_limit上限150且单号巡检", () => {
+  assert.equal(DEFAULT_DAILY_LIMIT, 150);
   assert.ok(typeof DEFAULT_PROFILE_ID === "string" && DEFAULT_PROFILE_ID.length > 0);
   const tracks = getAccountTracks();
   assert.equal(tracks.length, 1);

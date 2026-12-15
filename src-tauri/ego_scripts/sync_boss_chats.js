@@ -8,6 +8,9 @@ const task = await taskSpace("boss-sync-chats-" + Date.now(), { profileId });
 let handedOff = false;
 try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+  if (typeof __orEnableResourceBlock === "function") {
+    await __orEnableResourceBlock(page);
+  }
   await page.goto("https://www.zhipin.com/web/geek/chat", { waitUntil: "domcontentloaded", timeout: 25000 });
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.waitForTimeout(randDelay(2200, 3200));
@@ -20,6 +23,10 @@ try {
   if (verify) {
     const url = await page.url().catch(() => "");
     if (handOffOnVerify) {
+      if (typeof __orDisableResourceBlock === "function") {
+        await __orDisableResourceBlock(page);
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+      }
       handedOff = true;
       await task.handOff();
     } else {

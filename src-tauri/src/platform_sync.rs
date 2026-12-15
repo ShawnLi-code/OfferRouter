@@ -14,12 +14,16 @@ pub fn normalize_platform(raw: &str) -> String {
         "job51" | "51job" | "前程无忧" => "job51".to_string(),
         "nowcoder" | "牛客" | "牛客网" => "nowcoder".to_string(),
         "email163" | "email_163" | "163" | "163邮箱" => "email163".to_string(),
+        "official" | "官网" | "ats" | "网申" | "内推" => "official".to_string(),
         _ => "boss".to_string(),
     }
 }
 
 pub fn platform_label(plat: &str) -> &'static str {
     let norm = normalize_platform(plat);
+    if norm == "official" {
+        return "官网 / ATS";
+    }
     for d in PLATFORM_DEFS {
         if d.platform == norm {
             return d.label;
@@ -578,6 +582,16 @@ where
     let mut all_new_events: Vec<Value> = Vec::new();
     let mut all_updated_job_ids: Vec<i64> = Vec::new();
 
+    struct PlatformSyncJob {
+        plat: String,
+        prof: String,
+        scope: String,
+        label: String,
+        script: &'static str,
+        args: Value,
+    }
+
+    let mut pending_jobs: Vec<PlatformSyncJob> = Vec::new();
     for plat in target_list {
         let state_row = states
             .iter()
@@ -635,28 +649,73 @@ where
             _ => continue,
         };
 
+        // Keep Boss bound to the account scope (serial with Boss patrol/deliver), while allowing
+        // independent platforms to run concurrently under SlotManager's global Semaphore(2).
+        let scope = if plat == "boss" {
+            prof.clone()
+        } else {
+            format!("{plat}:{prof}")
+        };
         let label = format!("只读同步 {}", platform_label(&plat));
-        on_log(&format!("正在同步【{}】...", platform_label(&plat)));
-        let sync_start = now_iso();
-
-        let run_res = run_ego_script_in_slot(
-            slots,
-            &prof,
-            &label,
-            kind,
-            custom_bin,
+        pending_jobs.push(PlatformSyncJob {
+            plat,
+            prof,
+            scope,
+            label,
             script,
             args,
-            75,
-            |l| on_log(l),
-        )
-        .await;
+        });
+    }
 
-        let parsed = match run_res {
-            Ok((combined, _, _)) => parse_marked_json(&combined),
-            Err(e) => Err(e),
-        };
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let work_fut = async {
+        let futs = pending_jobs.into_iter().map(|job| {
+            let tx = log_tx.clone();
+            async move {
+                let _ = tx.send(format!("正在同步【{}】...", platform_label(&job.plat)));
+                let sync_start = now_iso();
+                let run_res = run_ego_script_in_slot(
+                    slots,
+                    &job.scope,
+                    &job.label,
+                    kind,
+                    custom_bin,
+                    job.script,
+                    job.args,
+                    75,
+                    |l| {
+                        let _ = tx.send(l.to_string());
+                    },
+                )
+                .await;
 
+                let (parsed, aborted) = match run_res {
+                    Ok((_combined, _, true)) => (Err("任务已取消".to_string()), true),
+                    Ok((combined, _, false)) => (parse_marked_json(&combined), false),
+                    Err(e) => (Err(e), false),
+                };
+                (job.plat, job.prof, sync_start, parsed, aborted)
+            }
+        });
+        let outcomes = futures_util::future::join_all(futs).await;
+        drop(log_tx);
+        outcomes
+    };
+    let drain_fut = async {
+        while let Some(line) = log_rx.recv().await {
+            on_log(&line);
+        }
+    };
+    let (outcomes, ()) = futures_util::join!(work_fut, drain_fut);
+
+    for (plat, prof, sync_start, parsed, aborted) in outcomes {
+        if aborted {
+            platform_results.insert(
+                plat.clone(),
+                json!({ "status": "ABORTED", "message": "同步已取消" }),
+            );
+            continue;
+        }
         match parsed {
             Ok(res) => {
                 let status = res.get("status").and_then(|v| v.as_str()).unwrap_or("ERROR");

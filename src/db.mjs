@@ -60,7 +60,7 @@ db.exec(`
     profile_id TEXT NOT NULL,
     profile_name TEXT NOT NULL,
     resume_strategy TEXT NOT NULL,
-    daily_limit INTEGER NOT NULL DEFAULT 180,
+    daily_limit INTEGER NOT NULL DEFAULT 150,
     breaker_date TEXT DEFAULT '',
     breaker_reason TEXT DEFAULT '',
     updated_at TEXT NOT NULL
@@ -263,7 +263,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_sync_events_notified ON sync_events(notified, created_at);
 `);
 
-export const DEFAULT_DAILY_LIMIT = 180;
+export const DEFAULT_DAILY_LIMIT = 150;
 export const DEFAULT_PROFILE_ID = "Profile 1";
 export const PLATFORM_DEFS = [
   { platform: "boss", label: "Boss直聘", short_label: "Boss" },
@@ -272,13 +272,15 @@ export const PLATFORM_DEFS = [
   { platform: "nowcoder", label: "牛客网", short_label: "牛客" },
   { platform: "email163", label: "163邮箱 / ATS", short_label: "163邮箱" },
 ];
-export const VALID_PLATFORMS = new Set(PLATFORM_DEFS.map((p) => p.platform));
+export const VALID_PLATFORMS = new Set([...PLATFORM_DEFS.map((p) => p.platform), "official"]);
 export function normalizePlatform(platform = "boss") {
   const p = String(platform || "boss").trim().toLowerCase();
+  if (p === "official" || p === "官网" || p === "ats" || p === "网申" || p === "内推") return "official";
   return VALID_PLATFORMS.has(p) ? p : "boss";
 }
 export function platformLabel(platform = "boss") {
   const p = normalizePlatform(platform);
+  if (p === "official") return "官网 / ATS";
   return PLATFORM_DEFS.find((d) => d.platform === p)?.label || p;
 }
 const now = () => new Date().toISOString();

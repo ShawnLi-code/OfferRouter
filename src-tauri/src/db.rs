@@ -9,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::matcher::is_voice_outbound_job;
 
-pub const DEFAULT_DAILY_LIMIT: i64 = 180;
+pub const DEFAULT_DAILY_LIMIT: i64 = 150;
 pub const DEFAULT_PROFILE_ID: &str = "Profile 1";
 
 pub const DEFAULT_FOLLOWUP_PROMPT: &str = "\
@@ -317,7 +317,7 @@ impl Database {
               profile_id TEXT NOT NULL,
               profile_name TEXT NOT NULL,
               resume_strategy TEXT NOT NULL,
-              daily_limit INTEGER NOT NULL DEFAULT 180,
+              daily_limit INTEGER NOT NULL DEFAULT 150,
               breaker_date TEXT DEFAULT '',
               breaker_reason TEXT DEFAULT '',
               updated_at TEXT NOT NULL
@@ -691,6 +691,26 @@ impl Database {
             }
         }
         if done.as_deref() == Some("done") {
+            let cap_migrated: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'boss_limit_150_v1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap_or(None);
+            if cap_migrated.as_deref() != Some("done") {
+                conn.execute(
+                    "UPDATE account_tracks SET daily_limit = 150, updated_at = ?1 WHERE daily_limit > 150",
+                    params![now],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('boss_limit_150_v1', 'done', ?1)",
+                    params![now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
             return Ok(());
         }
         // Never overwrite manual_track with recommended_track routing advice strings;
@@ -962,6 +982,7 @@ impl Database {
         conn.query_row(
             "SELECT COUNT(*) FROM delivery_logs
              WHERE profile_id = ?1
+               AND COALESCE(NULLIF(platform, ''), 'boss') = 'boss'
                AND status IN ('DELIVERED', 'SENT')
                AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED')
                AND substr(created_at, 1, 10) = ?2",
@@ -969,6 +990,81 @@ impl Database {
             |r| r.get(0),
         )
         .unwrap_or(0)
+    }
+
+    pub fn count_today_deliveries_by_platform(&self, profile_id: &str) -> HashMap<String, i64> {
+        let conn = self.conn.lock().unwrap();
+        let today = today_date_str();
+        let mut out = HashMap::new();
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT COALESCE(NULLIF(platform, ''), 'boss') AS plat, COUNT(*)
+             FROM delivery_logs
+             WHERE profile_id = ?1
+               AND status IN ('DELIVERED', 'SENT')
+               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED')
+               AND substr(created_at, 1, 10) = ?2
+             GROUP BY plat",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![profile_id, today], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            }) {
+                for (plat, cnt) in rows.flatten() {
+                    out.insert(plat, cnt);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn default_platform_daily_limit(platform: &str) -> i64 {
+        match platform {
+            "boss" => DEFAULT_DAILY_LIMIT,
+            "zhaopin" => 50,
+            "job51" => 40,
+            "nowcoder" => 30,
+            "official" => 0,
+            _ => 50,
+        }
+    }
+
+    pub fn max_safe_platform_daily_limit(platform: &str) -> i64 {
+        match platform {
+            "boss" => DEFAULT_DAILY_LIMIT,
+            "zhaopin" => 100,
+            "job51" => 80,
+            "nowcoder" => 60,
+            "official" => 0,
+            _ => 100,
+        }
+    }
+
+    pub fn get_platform_daily_limits(&self) -> HashMap<String, i64> {
+        let settings = self.get_settings();
+        let tracks = self.get_tracks();
+        let boss_track_limit = tracks
+            .first()
+            .and_then(|t| t.get("daily_limit"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(DEFAULT_DAILY_LIMIT);
+
+        let mut limits = HashMap::new();
+        for p in ["boss", "zhaopin", "job51", "nowcoder", "official"] {
+            limits.insert(p.to_string(), Self::default_platform_daily_limit(p));
+        }
+        limits.insert("boss".to_string(), boss_track_limit.clamp(1, DEFAULT_DAILY_LIMIT));
+
+        if let Some(raw) = settings.get("platform_daily_limits") {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+                for (k, v) in obj {
+                    if let Some(n) = v.as_i64() {
+                        let max_cap = Self::max_safe_platform_daily_limit(&k);
+                        let val = if max_cap == 0 { 0 } else { n.clamp(1, max_cap) };
+                        limits.insert(k, val);
+                    }
+                }
+            }
+        }
+        limits
     }
 
     pub fn get_resume(&self, track_key: &str) -> Option<Value> {

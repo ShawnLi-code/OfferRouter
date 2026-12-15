@@ -4,10 +4,12 @@ use sha1::{Digest, Sha1};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::commute::calculate_commute_metrics;
 use crate::commute::CommuteInput;
@@ -29,11 +31,53 @@ pub const RENDER_RESUME_IMAGE_JS: &str = include_str!("../ego_scripts/render_res
 pub const RENDER_RESUME_PDF_JS: &str = include_str!("../ego_scripts/render_resume_pdf.js");
 pub const ENRICH_COMMUTE_JS: &str = include_str!("../ego_scripts/enrich_commute.js");
 pub const SYNC_ZHAOPIN_JS: &str = include_str!("../ego_scripts/sync_zhaopin.js");
+pub const SCRAPE_ZHAOPIN_JS: &str = include_str!("../ego_scripts/scrape_zhaopin.js");
+pub const DELIVER_ZHAOPIN_JS: &str = include_str!("../ego_scripts/deliver_zhaopin.js");
 pub const SYNC_JOB51_JS: &str = include_str!("../ego_scripts/sync_job51.js");
 pub const SYNC_NOWCODER_JS: &str = include_str!("../ego_scripts/sync_nowcoder.js");
 pub const SYNC_EMAIL163_JS: &str = include_str!("../ego_scripts/sync_email163.js");
 
 pub const RESUME_PRINT_HTML: &str = include_str!("../../public/resume-print.html");
+
+pub const DEFAULT_BROWSER_CONCURRENCY: usize = 2;
+
+pub const DEFAULT_BLOCKED_RESOURCE_PATTERNS: &[&str] = &[
+    "*.png",
+    "*.png?*",
+    "*.jpg",
+    "*.jpg?*",
+    "*.jpeg",
+    "*.jpeg?*",
+    "*.gif",
+    "*.gif?*",
+    "*.webp",
+    "*.webp?*",
+    "*.svg",
+    "*.svg?*",
+    "*.ico",
+    "*.ico?*",
+    "*.woff",
+    "*.woff?*",
+    "*.woff2",
+    "*.woff2?*",
+    "*.ttf",
+    "*.ttf?*",
+    "*.otf",
+    "*.otf?*",
+    "*.mp4",
+    "*.mp4?*",
+    "*.webm",
+    "*.webm?*",
+    "*.mp3",
+    "*.mp3?*",
+    "*hm.baidu.com*",
+    "*cnzz.com*",
+    "*google-analytics.com*",
+    "*doubleclick.net*",
+    "*sensorsdata*",
+    "*growingio*",
+    "*sentry.io*",
+];
 
 #[derive(Debug, Clone)]
 pub struct ActiveSlotInfo {
@@ -45,23 +89,64 @@ pub struct ActiveSlotInfo {
     pub aborted: bool,
 }
 
+pub struct SlotLease<'a> {
+    slots: &'a SlotManager,
+    scope: String,
+    _scope_guard: OwnedMutexGuard<()>,
+    _browser_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for SlotLease<'_> {
+    fn drop(&mut self) {
+        let mut map = self.slots.active_by_scope.lock().unwrap();
+        map.remove(&self.scope);
+    }
+}
+
 pub struct SlotManager {
     active_by_scope: Mutex<HashMap<String, ActiveSlotInfo>>,
-    scope_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    scope_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    browser_semaphore: Arc<Semaphore>,
+    max_browser_concurrency: usize,
+    cancel_epoch: AtomicU64,
 }
 
 impl SlotManager {
     pub fn new() -> Self {
+        Self::with_concurrency(DEFAULT_BROWSER_CONCURRENCY)
+    }
+
+    pub fn with_concurrency(max_browsers: usize) -> Self {
+        let cap = max_browsers.max(1);
         Self {
             active_by_scope: Mutex::new(HashMap::new()),
             scope_locks: Mutex::new(HashMap::new()),
+            browser_semaphore: Arc::new(Semaphore::new(cap)),
+            max_browser_concurrency: cap,
+            cancel_epoch: AtomicU64::new(0),
         }
     }
 
-    fn get_scope_lock(&self, scope: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub fn max_browser_concurrency(&self) -> usize {
+        self.max_browser_concurrency
+    }
+
+    pub fn browser_permits_available(&self) -> usize {
+        self.browser_semaphore.available_permits()
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active_by_scope.lock().unwrap().len()
+    }
+
+    pub fn cancel_epoch(&self) -> u64 {
+        self.cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    fn get_scope_lock(&self, scope: &str) -> Arc<AsyncMutex<()>> {
         let mut map = self.scope_locks.lock().unwrap();
         map.entry(scope.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
     }
 
@@ -70,12 +155,31 @@ impl SlotManager {
         if map.is_empty() {
             return Value::Null;
         }
-        if let Some(t) = map.values().next() {
+        let scopes: Vec<Value> = map
+            .values()
+            .map(|t| {
+                json!({
+                    "scope": t.scope,
+                    "label": t.label,
+                    "kind": t.kind,
+                    "startedAt": t.started_at,
+                })
+            })
+            .collect();
+        if let Some(t) = map
+            .values()
+            .find(|t| t.kind == "INTERACTIVE")
+            .or_else(|| map.values().next())
+        {
             return json!({
+                "busy": true,
+                "activeCount": map.len(),
+                "maxConcurrency": self.max_browser_concurrency,
                 "scope": t.scope,
                 "label": t.label,
                 "kind": t.kind,
                 "startedAt": t.started_at,
+                "scopes": scopes,
             });
         }
         Value::Null
@@ -112,6 +216,7 @@ impl SlotManager {
     }
 
     pub fn abort_all(&self) -> (usize, Option<String>) {
+        self.cancel_epoch.fetch_add(1, Ordering::SeqCst);
         let (pids, first_label): (Vec<u32>, Option<String>) = {
             let mut map = self.active_by_scope.lock().unwrap();
             let mut out = Vec::new();
@@ -159,6 +264,95 @@ impl SlotManager {
         } else {
             None
         }
+    }
+
+    pub fn preempt_any_patrol_if_needed(&self) -> Option<String> {
+        let (should_abort, label, pid) = {
+            let mut map = self.active_by_scope.lock().unwrap();
+            if let Some(info) = map
+                .values_mut()
+                .find(|info| info.kind == "PATROL" && !info.aborted)
+            {
+                info.aborted = true;
+                (true, info.label.clone(), info.pid)
+            } else {
+                (false, String::new(), None)
+            }
+        };
+        if should_abort {
+            if let Some(p) = pid {
+                kill_pid_tree(p);
+            }
+            Some(label)
+        } else {
+            None
+        }
+    }
+
+    /// Acquires the per-scope mutex (serializing tasks in the same account/platform scope)
+    /// and a permit from the global browser `Semaphore(N)` (capping concurrent browser processes).
+    pub async fn acquire_slot(
+        &self,
+        scope: &str,
+        label: &str,
+        kind: &str,
+    ) -> Result<(Option<SlotLease<'_>>, Vec<String>, bool), String> {
+        let mut notices = Vec::new();
+        let start_epoch = self.cancel_epoch.load(Ordering::SeqCst);
+
+        if let Some(preempted_label) = self.preempt_patrol_if_needed(scope, kind) {
+            notices.push(format!("⚡ 前台交互优先：已暂停后台任务「{preempted_label}」"));
+        }
+
+        let lock = self.get_scope_lock(scope);
+        let scope_guard = lock.lock_owned().await;
+
+        if self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            return Ok((None, notices, true));
+        }
+
+        if kind == "INTERACTIVE" && self.browser_semaphore.available_permits() == 0 {
+            if let Some(preempted_label) = self.preempt_any_patrol_if_needed() {
+                notices.push(format!("⚡ 浏览器并发满额，优先释放后台任务「{preempted_label}」"));
+            }
+        }
+
+        let browser_permit = self
+            .browser_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "浏览器并发槽位信号量已关闭".to_string())?;
+
+        if self.cancel_epoch.load(Ordering::SeqCst) != start_epoch {
+            return Ok((None, notices, true));
+        }
+
+        {
+            let mut map = self.active_by_scope.lock().unwrap();
+            map.insert(
+                scope.to_string(),
+                ActiveSlotInfo {
+                    scope: scope.to_string(),
+                    label: label.to_string(),
+                    kind: kind.to_string(),
+                    started_at: crate::db::now_iso(),
+                    pid: None,
+                    aborted: false,
+                },
+            );
+        }
+
+        Ok((
+            Some(SlotLease {
+                slots: self,
+                scope: scope.to_string(),
+                _scope_guard: scope_guard,
+                _browser_permit: browser_permit,
+            }),
+            notices,
+            false,
+        ))
     }
 }
 
@@ -323,6 +517,47 @@ pub fn parse_marked_json(combined: &str) -> Result<Value, String> {
     serde_json::from_str(first_line).map_err(|e| format!("RESULT_JSON 解析失败: {e}"))
 }
 
+pub fn extract_streamed_items(combined: &str) -> Vec<Value> {
+    let mut items = Vec::new();
+    for line in combined.lines() {
+        let trimmed = line.trim_start();
+        if let Some(raw) = trimmed.strip_prefix("ITEM_JSON:") {
+            if let Ok(val) = serde_json::from_str::<Value>(raw.trim()) {
+                items.push(val);
+            }
+        }
+    }
+    items
+}
+
+pub fn parse_patrol_progress_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim_start();
+    let raw = trimmed.strip_prefix("PATROL_PROGRESS:")?;
+    serde_json::from_str::<Value>(raw.trim()).ok()
+}
+
+pub fn wrap_ego_script(script_body: &str, args: &Value) -> String {
+    let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+    let blocked_json =
+        serde_json::to_string(DEFAULT_BLOCKED_RESOURCE_PATTERNS).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "const __ARGS__ = {args_json};\n\
+         const __OR_BLOCKED_RESOURCE_URLS = {blocked_json};\n\
+         async function __orEnableResourceBlock(page, extraUrls = []) {{\n\
+           try {{\n\
+             const urls = [...__OR_BLOCKED_RESOURCE_URLS, ...(Array.isArray(extraUrls) ? extraUrls : [])];\n\
+             await page.cdp(\"Network.enable\", {{}});\n\
+             await page.cdp(\"Network.setBlockedURLs\", {{ urls }});\n\
+           }} catch (_) {{}}\n\
+         }}\n\
+         async function __orDisableResourceBlock(page) {{\n\
+           try {{ await page.cdp(\"Network.setBlockedURLs\", {{ urls: [] }}); }} catch (_) {{}}\n\
+         }}\n\
+         async function main() {{\n{script_body}\n}}\n\
+         main().catch((e) => {{ console.error(e?.stack || String(e)); process.exit(1); }});\n"
+    )
+}
+
 pub async fn run_ego_script_in_slot<F>(
     slots: &SlotManager,
     scope: &str,
@@ -337,29 +572,16 @@ pub async fn run_ego_script_in_slot<F>(
 where
     F: FnMut(&str),
 {
-    if let Some(preempted_label) = slots.preempt_patrol_if_needed(scope, kind) {
-        on_line(&format!("⚡ 前台交互优先：已暂停后台任务「{preempted_label}」"));
+    let (lease_opt, notices, cancelled) = slots.acquire_slot(scope, label, kind).await?;
+    for n in notices {
+        on_line(&n);
     }
-
-    let lock = slots.get_scope_lock(scope);
-    let _guard = lock.lock().await;
-
-    {
-        let mut map = slots.active_by_scope.lock().unwrap();
-        map.insert(
-            scope.to_string(),
-            ActiveSlotInfo {
-                scope: scope.to_string(),
-                label: label.to_string(),
-                kind: kind.to_string(),
-                started_at: crate::db::now_iso(),
-                pid: None,
-                aborted: false,
-            },
-        );
+    if cancelled || lease_opt.is_none() {
+        return Ok((String::new(), false, true));
     }
+    let _lease = lease_opt.unwrap();
 
-    let res = run_ego_script_raw(
+    run_ego_script_raw(
         slots,
         scope,
         custom_bin,
@@ -368,14 +590,7 @@ where
         timeout_secs,
         &mut on_line,
     )
-    .await;
-
-    {
-        let mut map = slots.active_by_scope.lock().unwrap();
-        map.remove(scope);
-    }
-
-    res
+    .await
 }
 
 async fn run_ego_script_raw<F>(
@@ -395,10 +610,7 @@ where
         return Err(get_ego_install_hint().to_string());
     }
 
-    let args_json = serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string());
-    let wrapped = format!(
-        "const __ARGS__ = {args_json};\nasync function main() {{\n{script_body}\n}}\nmain().catch((e) => {{ console.error(e?.stack || String(e)); process.exit(1); }});\n"
-    );
+    let wrapped = wrap_ego_script(script_body, &args);
 
     let mut cmd = Command::new(&resolved.bin);
     cmd.args(["nodejs", "-e", &wrapped])
@@ -609,6 +821,32 @@ pub fn build_boss_search_url(
         }
         if !salary.trim().is_empty() {
             qp.append_pair("salary", salary.trim());
+        }
+    }
+    url.to_string()
+}
+
+pub fn build_zhaopin_search_url(query: &str, city_name: &str) -> String {
+    // 489 = 全国, 常用城市映射，其余通过关键词/默认城市检索
+    let jl = match city_name.trim().trim_end_matches('市') {
+        "北京" => "530",
+        "上海" => "538",
+        "广州" => "763",
+        "深圳" => "765",
+        "杭州" => "653",
+        "成都" => "801",
+        "南京" => "635",
+        "武汉" => "736",
+        "西安" => "854",
+        "苏州" => "639",
+        _ => "489",
+    };
+    let mut url = url::Url::parse("https://sou.zhaopin.com/").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("jl", jl);
+        if !query.trim().is_empty() {
+            qp.append_pair("kw", query.trim());
         }
     }
     url.to_string()
