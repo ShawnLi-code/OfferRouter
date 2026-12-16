@@ -1278,6 +1278,8 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.20": `### Fixed
+- **Fixed Windows patrol launch failure on large job histories (os error 206)**: switched \`ego-browser nodejs\` invocation from \`-e <script>\` CLI arguments to piped \`stdin\`, eliminating the Windows 32KB command-line length limit when \`existingIds\` grows large.`,
   "1.1.19": `### Fixed
 - **Discover quick channel strip & sidebar quotas**: split \`51/NC\` into individual \`51job\`, \`Nowcoder\`, \`Liepin\`, and \`Official\` pills in both the job list filter bar and the left sidebar quota summary.
 - **Boss quota in multi-channel settings**: added \`Boss Zhipin\` (150/day) directly to section \`1.5 Multi-channel daily limits\` and synced it with track A limits.`,

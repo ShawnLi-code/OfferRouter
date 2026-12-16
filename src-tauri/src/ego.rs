@@ -7,7 +7,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
@@ -620,7 +620,8 @@ where
     let wrapped = wrap_ego_script(script_body, &args);
 
     let mut cmd = Command::new(&resolved.bin);
-    cmd.args(["nodejs", "-e", &wrapped])
+    cmd.arg("nodejs")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -639,6 +640,14 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 ego-browser 失败: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let script_bytes = wrapped.into_bytes();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&script_bytes).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
 
     let pid = child.id();
     slots.set_pid(scope, pid);

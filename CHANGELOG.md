@@ -4,6 +4,11 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.20] - 2026-12-16
+
+### Fixed
+- **修复 Windows 巡检启动 `ego-browser` 命令行超长失败（os error 206）**：当本地历史已抓岗位较多（`existingIds` 叠加多关键词脚本超过 Windows `CreateProcess` 32KB 命令行上限）时，旧版 `ego-browser nodejs -e <script>` 会直接报错 `启动 ego-browser 失败`。现改为通过标准输入管道（`stdin`）向 `ego-browser nodejs` 传入脚本，彻底解除长度限制。
+
 ## [1.1.19] - 2026-12-16
 
 ### Fixed
