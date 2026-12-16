@@ -1,0 +1,247 @@
+const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
+const knownSet = new Set(__ARGS__.existingIds || []);
+const skipExisting = Boolean(__ARGS__.skipExisting !== false);
+const filterMinSalaryK = Number(__ARGS__.filterMinSalaryK ?? 0);
+const excludeIntern = Boolean(__ARGS__.excludeIntern !== false);
+const customExcludeKeywords = Array.isArray(__ARGS__.customExcludeKeywords)
+  ? __ARGS__.customExcludeKeywords.map((s) => String(s || "").toLowerCase()).filter(Boolean)
+  : [];
+const targetCityName = String(__ARGS__.targetCityName || "");
+const totalTarget = Number(__ARGS__.safeMax || 10);
+const earlyStopKnownStreak = Number(__ARGS__.earlyStopKnownStreak || 15);
+const profileId = __ARGS__.profileId || "Profile 1";
+
+const rawSearches = Array.isArray(__ARGS__.searches) && __ARGS__.searches.length > 0
+  ? __ARGS__.searches
+  : [{ keyword: String(__ARGS__.keyword || ""), searchUrl: String(__ARGS__.searchUrl || "") }];
+const searches = rawSearches
+  .map((s) => ({
+    keyword: String(s?.keyword || ""),
+    searchUrl: String(s?.searchUrl || ""),
+  }))
+  .filter((s) => s.searchUrl);
+
+function parseSalaryMinK(sal) {
+  const s = String(sal || "");
+  if (!s || /面议/.test(s)) return null;
+  const kM = s.match(/(\d+(?:\.\d+)?)\s*[-~到至]\s*\d+(?:\.\d+)?\s*[kK千]/);
+  if (kM) return Number(kM[1]);
+  const wM = s.match(/(\d+(?:\.\d+)?)\s*[-~到至]\s*\d+(?:\.\d+)?\s*万/);
+  if (wM) return Number((Number(wM[1]) * 10).toFixed(1));
+  const sM = s.match(/(\d+(?:\.\d+)?)\s*[kK千]/);
+  return sM ? Number(sM[1]) : null;
+}
+
+const task = await taskSpace("nowcoder-scrape-jobs-" + Date.now(), { profileId });
+let handedOff = false;
+const collected = [];
+const seenIds = new Set();
+const keywordStats = [];
+let skippedExisting = 0;
+let skippedPreFilter = 0;
+let scannedCards = 0;
+let verifyUrl = "";
+let authStatus = "";
+
+try {
+  const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
+  if (typeof __orEnableResourceBlock === "function") {
+    await __orEnableResourceBlock(page);
+  }
+
+  async function checkAuth() {
+    return await page.evaluate(() => {
+      const url = location.href;
+      const body = (document.body?.innerText || "").slice(0, 800);
+      const isLogin = /\/login|passport/i.test(url) || (/扫码登录|短信登录|立即登录/.test(body) && !document.querySelector("a[href*='/jobs/detail/']"));
+      const isVerify = /滑动验证|安全验证|拖动滑块|人机验证/.test(body);
+      return { isLogin, isVerify, url };
+    });
+  }
+
+  async function handOffAuth(status, urlFallback) {
+    if (typeof __orDisableResourceBlock === "function") {
+      await __orDisableResourceBlock(page);
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+    }
+    handedOff = true;
+    authStatus = status;
+    verifyUrl = await page.url().catch(() => urlFallback || "");
+    await task.handOff();
+  }
+
+  for (let sIdx = 0; sIdx < searches.length; sIdx++) {
+    const { keyword, searchUrl } = searches[sIdx];
+    console.log("PATROL_PROGRESS:" + JSON.stringify({
+      step: sIdx + 1,
+      total: searches.length,
+      keyword,
+      platform: "nowcoder",
+      savedCount: collected.length,
+    }));
+    console.error(`[牛客 PATROL ${sIdx + 1}/${searches.length}] 切换关键词「${keyword || "默认"}」...`);
+
+    await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector("a[href*='/jobs/detail/']", { timeout: 12000 }).catch(() => {});
+    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
+    await page.waitForTimeout(randDelay(1400, 2200));
+
+    const auth = await checkAuth();
+    if (auth.isVerify || auth.isLogin) {
+      await handOffAuth(auth.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED", searchUrl);
+      break;
+    }
+
+    for (let r = 0; r < 2; r++) {
+      await page.mouse.wheel(0, 680, { label: "scroll nowcoder list" }).catch(() => {});
+      await page.waitForTimeout(randDelay(800, 1300));
+    }
+
+    const cards = await page.evaluate(() => {
+      const links = [...document.querySelectorAll("a[href*='/jobs/detail/']")];
+      const out = [];
+      const seen = new Set();
+      for (const a of links) {
+        if (out.length >= 40) break;
+        const rawHref = a.getAttribute("href") || "";
+        const cleanHref = rawHref.split("?")[0];
+        const idM = cleanHref.match(/\/jobs\/detail\/(\d+)/);
+        const jobId = idM ? idM[1] : "";
+        if (!jobId || seen.has(jobId)) continue;
+        seen.add(jobId);
+
+        const jobTitle = (a.querySelector(".job-name")?.innerText || "").trim();
+        const salaryRange = (a.querySelector(".job-salary")?.innerText || "").trim();
+        const infoItems = [...a.querySelectorAll(".job-info-item")].map((n) => (n.innerText || "").trim()).filter(Boolean);
+        const city = infoItems[0] || "";
+        const expReq = infoItems.find((x) => /年|经验|不限|应届|在校/.test(x)) || "";
+        const eduReq = infoItems.find((x) => /大专|专科|本科|硕士|博士|学历/.test(x)) || "";
+        const tags = infoItems.slice(1).slice(0, 10);
+
+        const row = a.parentElement?.parentElement || a.parentElement;
+        const compText = (row?.querySelector("[class*='company-name'], a[href*='/company/']")?.innerText || "").trim();
+        const companyName = compText || "牛客企业";
+        const jobUrl = cleanHref.startsWith("http") ? cleanHref : "https://www.nowcoder.com" + cleanHref;
+
+        if (!jobTitle) continue;
+        out.push({
+          external_id: `nowcoder:${jobId}`,
+          job_title: jobTitle,
+          company_name: companyName,
+          salary_range: salaryRange,
+          city,
+          experience_req: expReq,
+          education_req: eduReq,
+          scale: "",
+          financing: "",
+          recruiter_title: "牛客 HR",
+          welfare_tags: tags,
+          jd_text: `${jobTitle} ${tags.join(" ")}`.trim(),
+          job_url: jobUrl,
+        });
+      }
+      return out;
+    });
+
+    let kwCollected = 0;
+    let consecutiveKnown = 0;
+    let earlyStopped = false;
+
+    for (const c of cards) {
+      if (kwCollected >= totalTarget) break;
+      scannedCards++;
+      const extId = c.external_id;
+      if (skipExisting && (knownSet.has(extId) || seenIds.has(extId))) {
+        skippedExisting++;
+        consecutiveKnown++;
+        if (consecutiveKnown >= earlyStopKnownStreak) {
+          earlyStopped = true;
+          break;
+        }
+        continue;
+      }
+      consecutiveKnown = 0;
+
+      const tLow = c.job_title.toLowerCase();
+      let preSkip = false;
+      if (excludeIntern && (/实习|兼职|暑期/.test(c.job_title) || /在校/.test(c.experience_req))) preSkip = true;
+      if (!preSkip && customExcludeKeywords.some((kw) => tLow.includes(kw))) preSkip = true;
+      if (!preSkip && filterMinSalaryK > 0) {
+        const sMin = parseSalaryMinK(c.salary_range);
+        if (sMin !== null && sMin < filterMinSalaryK) preSkip = true;
+      }
+      if (!preSkip && targetCityName && c.city && !c.city.includes(targetCityName)) preSkip = true;
+      if (preSkip) {
+        skippedPreFilter++;
+        continue;
+      }
+
+      let jdText = c.jd_text;
+      let companyName = c.company_name;
+      let recruiterTitle = c.recruiter_title;
+      if (c.job_url && kwCollected < totalTarget) {
+        try {
+          await page.waitForTimeout(randDelay(1000, 1700));
+          await page.goto(c.job_url, { waitUntil: "domcontentloaded", timeout: 20000 });
+          await page.waitForTimeout(randDelay(900, 1400));
+          const detail = await page.evaluate(() => {
+            const box = document.querySelector(".job-detail-infos, [class*='job-detail'], main");
+            const rawTxt = (box?.innerText || "").trim();
+            const txt = rawTxt.split(/牛客安全提示|看过该职位的人还在看|为你推荐/)[0].trim();
+            const recLine = txt.split(/\n+/).find((l) => /·/.test(l) && /面试官|HR|招聘|经理|总监/.test(l)) || "";
+            const compFromRec = recLine.split("·")[0]?.trim() || "";
+            return { txt, recLine, compFromRec };
+          });
+          if (detail.txt) jdText = detail.txt.slice(0, 4000);
+          if (detail.recLine) recruiterTitle = detail.recLine;
+          if (companyName === "牛客企业" && detail.compFromRec) companyName = detail.compFromRec;
+        } catch (_) {}
+      }
+
+      const item = {
+        ...c,
+        company_name: companyName,
+        recruiter_title: recruiterTitle,
+        platform: "nowcoder",
+        jd_text: jdText,
+        matched_query: keyword,
+      };
+      seenIds.add(extId);
+      collected.push(item);
+      kwCollected++;
+      console.log("ITEM_JSON:" + JSON.stringify(item));
+      console.error(`[牛客 SCRAPED ${collected.length}] (${keyword || "默认"} ${kwCollected}/${totalTarget}) ${item.company_name} | ${item.job_title} | ${item.salary_range || "薪资面议"}`);
+    }
+
+    keywordStats.push({ keyword, scanned: cards.length, collected: kwCollected, earlyStopped });
+    if (handedOff) break;
+    if (sIdx < searches.length - 1) {
+      await page.waitForTimeout(randDelay(1200, 2000));
+    }
+  }
+} finally {
+  if (!handedOff) {
+    await task.finish({ keep: [] }).catch(() => {});
+  }
+}
+
+if (handedOff) {
+  console.log("RESULT_JSON:" + JSON.stringify({
+    status: authStatus || "VERIFICATION_REQUIRED",
+    platform: "nowcoder",
+    taskSpaceId: task.spaceId,
+    url: verifyUrl,
+    jobs: collected,
+    keywordStats,
+    stats: { scannedCards, skippedExisting, skippedPreFilter },
+  }));
+} else {
+  console.log("RESULT_JSON:" + JSON.stringify({
+    status: "OK",
+    platform: "nowcoder",
+    taskSpaceId: task.spaceId,
+    jobs: collected,
+    keywordStats,
+    stats: { scannedCards, skippedExisting, skippedPreFilter },
+  }));
+}

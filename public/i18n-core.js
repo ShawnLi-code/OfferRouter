@@ -1063,15 +1063,31 @@ export const I18N_EN = {
   "plat.job51.short": "51job",
   "plat.nowcoder": "Nowcoder",
   "plat.nowcoder.short": "Nowcoder",
+  "plat.liepin": "Liepin",
+  "plat.liepin.short": "Liepin",
   "plat.official": "Official / ATS",
   "plat.official.short": "Official",
   "plat.email163": "163 Mail / ATS",
   "plat.email163.short": "163 Mail",
   "greet.titleZhaopin": "Zhaopin apply",
+  "greet.titleJob51": "51job apply",
+  "greet.titleNowcoder": "Nowcoder apply",
+  "greet.titleLiepin": "Liepin apply",
   "greet.titleExternal": "Official / external apply",
   "greet.markDelivered": "Mark applied",
+  "greet.findOfficial": "Find official / email",
+  "greet.findingOfficial": "Searching...",
+  "greet.officialEmpty": "No direct official link/email found; try web search.",
+  "greet.copyMail": "Copy email draft",
+  "greet.openMailClient": "Open email client",
   "greet.deliverZhaopin": "Apply on Zhaopin",
   "greet.deliverZhaopinPrefill": "Open Zhaopin to review & apply",
+  "greet.deliverJob51": "Apply on 51job",
+  "greet.deliverJob51Prefill": "Open 51job to review & apply",
+  "greet.deliverNowcoder": "Apply on Nowcoder",
+  "greet.deliverNowcoderPrefill": "Open Nowcoder to review & apply",
+  "greet.deliverLiepin": "Apply on Liepin",
+  "greet.deliverLiepinPrefill": "Open Liepin to review & apply",
   "greet.openApply": "Open page to apply",
   "greet.openedExternalToast": "Opened job page and copied your intro; click \"Mark applied\" when done",
   "greet.markedToast": "Marked as applied and added to cross-platform dedupe",
@@ -1081,6 +1097,7 @@ export const I18N_EN = {
   "settings.platLimits.zhaopinHint": "Official cap ~100/day, safe default 50",
   "settings.platLimits.job51Hint": "Triggers captcha easily, safe default 40",
   "settings.platLimits.nowcoderHint": "Strict per-company limits, safe default 30",
+  "settings.platLimits.liepinHint": "Recommended daily cap 40 for Liepin apply & outreach",
   "settings.platLimits.todayUsed": "Today {used} / {limit}",
   "settings.platLimits.save": "Save channel limits",
   "settings.platLimits.saved": "Saved per-channel daily safety limits",
@@ -1261,6 +1278,12 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.18": `### Added
+- **51job, Nowcoder & Liepin scrape/apply**: added full multi-keyword patrol & apply support for 51job, Nowcoder, and Liepin (live-verified on real job pages), with per-channel daily safety caps and UI filters.
+- **Official careers & HR email lookup**: added \`Find official / email\` in the job inspector to search official career portals and HR email addresses, generate an email draft, and open your mail client via \`mailto:\`.
+
+### Changed
+- **Faster CI releases**: merged both macOS targets (\`aarch64\` and \`x86_64\`) onto a single \`macos-latest\` runner to avoid double queue timeouts.`,
   "1.1.17": `### Fixed
 - **Patrol channel chip active state**: switched the patrol channel chips to \`.watch-chip\` with a \`✓\` indicator so selected vs unselected channels are visually unmistakable.
 - **Zhaopin 2026 split-view scrape & apply verified**: adapted \`scrape_zhaopin.js\` to Zhaopin's split-pane layout (\`.job-list-panel .job-card\` + \`.job-detail-panel\`), updated the search URL (\`www.zhaopin.com/jobs/?jl=...&pageMode=search&kw=...\`), and added strict visibility filtering (\`offsetParent !== null\`) in \`deliver_zhaopin.js\` after end-to-end live verification.`,

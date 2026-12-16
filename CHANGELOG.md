@@ -4,6 +4,16 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.18] - 2026-12-16
+
+### Added
+- **前程无忧 51job 抓投全闭环**：新增 `scrape_job51.js` 与 `deliver_job51.js`（适配 `sensorsdata` 结构化卡片、`job_msg` 全文 JD 与简历选择/投递弹窗），已在登录态真机实测抓岗与真实投递成功。
+- **牛客网与猎聘抓投接入**：新增 `scrape_nowcoder.js` / `deliver_nowcoder.js` 与 `scrape_liepin.js` / `deliver_liepin.js`，牛客网已完成登录态抓岗与「立即申请 → 投递简历」二次弹窗真实投递闭环验证；猎聘已完成真机抓岗与登录态详情页「聊一聊」触发验证。
+- **官网招聘入口与 HR 邮箱检索**：详情页新增「搜官网/邮箱」按钮（`POST /api/jobs/:id/official-contact`），通过 `ego-browser` 检索目标公司官网招聘门户与 `hr@` 投递邮箱，自动生成主题与正文并支持 `mailto:` 一键拉起邮件客户端。
+
+### Changed
+- **GitHub Actions 打包提速**：将 `.github/workflows/release.yml` 中的双路 `macos-latest` 构建合并为单台 macOS runner 串行出双架构包（`aarch64` + `x86_64`），消除并发排队超时风险。
+
 ## [1.1.17] - 2026-12-15
 
 ### Fixed

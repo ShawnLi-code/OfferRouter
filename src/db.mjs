@@ -276,11 +276,13 @@ export const VALID_PLATFORMS = new Set([...PLATFORM_DEFS.map((p) => p.platform),
 export function normalizePlatform(platform = "boss") {
   const p = String(platform || "boss").trim().toLowerCase();
   if (p === "official" || p === "官网" || p === "ats" || p === "网申" || p === "内推") return "official";
+  if (p === "liepin" || p === "猎聘" || p === "猎聘网") return "liepin";
   return VALID_PLATFORMS.has(p) ? p : "boss";
 }
 export function platformLabel(platform = "boss") {
   const p = normalizePlatform(platform);
   if (p === "official") return "官网 / ATS";
+  if (p === "liepin") return "猎聘";
   return PLATFORM_DEFS.find((d) => d.platform === p)?.label || p;
 }
 const now = () => new Date().toISOString();

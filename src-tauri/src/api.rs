@@ -14,13 +14,16 @@ use crate::db::{
     DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
 };
 use crate::ego::{
-    build_boss_search_url, build_zhaopin_search_url, check_ego_environment,
+    build_boss_search_url, build_job51_search_url, build_liepin_search_url,
+    build_nowcoder_search_url, build_zhaopin_search_url, check_ego_environment,
     extract_boss_encrypt_job_id, extract_streamed_items, make_search_intel_placeholder,
     normalize_parsed_resume, parse_marked_json, parse_patrol_progress_line,
     run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager, DELIVER_BOSS_JS,
-    DELIVER_ZHAOPIN_JS, FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS, OPEN_BOSS_JOB_JS,
+    DELIVER_JOB51_JS, DELIVER_LIEPIN_JS, DELIVER_NOWCODER_JS, DELIVER_ZHAOPIN_JS,
+    FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS, OPEN_BOSS_JOB_JS,
     RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML, SCRAPE_BOSS_JS,
-    SCRAPE_ZHAOPIN_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
+    SCRAPE_JOB51_JS, SCRAPE_LIEPIN_JS, SCRAPE_NOWCODER_JS, SCRAPE_ZHAOPIN_JS,
+    SEARCH_OFFICIAL_CONTACT_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
 };
 use crate::llm::{
     analyze_job_with_llm, enrich_job_with_llm, fetch_models, generate_greeting_with_llm,
@@ -1395,7 +1398,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
         let mut out: Vec<String> = arr
             .iter()
             .filter_map(|v| v.as_str().map(normalize_platform))
-            .filter(|p| p == "boss" || p == "zhaopin")
+            .filter(|p| matches!(p.as_str(), "boss" | "zhaopin" | "job51" | "nowcoder" | "liepin"))
             .collect();
         out.dedup();
         if out.is_empty() { vec!["boss".to_string()] } else { out }
@@ -1416,6 +1419,18 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
         .and_then(|s| s.get("breaker_active"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let job51_breaker = plat_states
+        .iter()
+        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("job51"))
+        .and_then(|s| s.get("breaker_active"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let nowcoder_breaker = plat_states
+        .iter()
+        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("nowcoder"))
+        .and_then(|s| s.get("breaker_active"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut runnable_platforms: Vec<String> = Vec::new();
     for p in &target_platforms {
@@ -1425,6 +1440,14 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
         }
         if p == "zhaopin" && zhaopin_breaker {
             state.log_event("⚠️ 智联招聘今日已熔断，跳过智联巡检", "warn");
+            continue;
+        }
+        if p == "job51" && job51_breaker {
+            state.log_event("⚠️ 前程无忧 51job 今日已熔断，跳过 51job 巡检", "warn");
+            continue;
+        }
+        if p == "nowcoder" && nowcoder_breaker {
+            state.log_event("⚠️ 牛客网今日已熔断，跳过牛客巡检", "warn");
             continue;
         }
         runnable_platforms.push(p.clone());
@@ -1533,6 +1556,39 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                         SCRAPE_ZHAOPIN_JS,
                         format!("zhaopin:{prof}"),
                         format!("智联多词巡检（{} 词 · {prof}）", keywords.len()),
+                        s,
+                    )
+                } else if plat == "job51" {
+                    let s: Vec<Value> = keywords
+                        .iter()
+                        .map(|kw| json!({ "keyword": kw, "searchUrl": build_job51_search_url(kw, &target_city_name) }))
+                        .collect();
+                    (
+                        SCRAPE_JOB51_JS,
+                        format!("job51:{prof}"),
+                        format!("51job 多词巡检（{} 词 · {prof}）", keywords.len()),
+                        s,
+                    )
+                } else if plat == "nowcoder" {
+                    let s: Vec<Value> = keywords
+                        .iter()
+                        .map(|kw| json!({ "keyword": kw, "searchUrl": build_nowcoder_search_url(kw, &target_city_name) }))
+                        .collect();
+                    (
+                        SCRAPE_NOWCODER_JS,
+                        format!("nowcoder:{prof}"),
+                        format!("牛客多词巡检（{} 词 · {prof}）", keywords.len()),
+                        s,
+                    )
+                } else if plat == "liepin" {
+                    let s: Vec<Value> = keywords
+                        .iter()
+                        .map(|kw| json!({ "keyword": kw, "searchUrl": build_liepin_search_url(kw, &target_city_name) }))
+                        .collect();
+                    (
+                        SCRAPE_LIEPIN_JS,
+                        format!("liepin:{prof}"),
+                        format!("猎聘多词巡检（{} 词 · {prof}）", keywords.len()),
                         s,
                     )
                 } else {
@@ -3507,6 +3563,76 @@ pub async fn dispatch(
             }));
         }
 
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/official-contact$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let cname = job.get("company_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let jtitle = job.get("job_title").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let pid = get_active_profile_id(&state.db);
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &format!("official-search:{id}"),
+                &format!("检索「{cname}」官网招聘与邮箱"),
+                "INTERACTIVE",
+                custom_bin,
+                SEARCH_OFFICIAL_CONTACT_JS,
+                json!({
+                    "profileId": pid,
+                    "companyName": cname,
+                    "jobTitle": jtitle,
+                }),
+                45,
+                |l| state.log_event(l, "info"),
+            ).await;
+            let Ok((combined, _, _)) = run_res else {
+                return ApiResponse::err(500, run_res.unwrap_err());
+            };
+            let res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "officialUrls": [], "emails": [] }));
+            let emails = res.get("emails").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let official_urls = res.get("officialUrls").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let primary_email = emails.first().and_then(|v| v.as_str()).unwrap_or("");
+            let resume = state.db.get_primary_resume();
+            let cand_name = resume.get("candidate_name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let greeting = job.get("custom_greeting").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let subject = if cand_name.is_empty() {
+                format!("应聘【{jtitle}】")
+            } else {
+                format!("应聘【{jtitle}】-{cand_name}")
+            };
+            let mail_body = if greeting.is_empty() {
+                format!("您好，我在招聘渠道看到贵司「{jtitle}」岗位非常匹配，随信附上简历，期待沟通。")
+            } else {
+                greeting.to_string()
+            };
+            let mailto_url = if primary_email.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "mailto:{}?subject={}&body={}",
+                    primary_email,
+                    url::form_urlencoded::byte_serialize(subject.as_bytes()).collect::<String>(),
+                    url::form_urlencoded::byte_serialize(mail_body.as_bytes()).collect::<String>()
+                )
+            };
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "companyName": cname,
+                "jobTitle": jtitle,
+                "officialUrls": official_urls,
+                "emails": emails,
+                "primaryEmail": primary_email,
+                "searchUrl": res.get("searchUrl").and_then(|v| v.as_str()).unwrap_or(""),
+                "subject": subject,
+                "mailBody": mail_body,
+                "mailtoUrl": mailto_url,
+                "blocked": res.get("blocked").and_then(|v| v.as_bool()).unwrap_or(false),
+            }));
+        }
+
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/deliver$").unwrap().captures(&pathname) {
             let id: i64 = caps[1].parse().unwrap_or(0);
             let Some(job) = state.db.get_job_by_id(id) else {
@@ -3626,18 +3752,24 @@ pub async fn dispatch(
                 return ApiResponse::err(429, format!("防封号保护：【{}】今日已投递 {plat_used}/{plat_limit} 次，已达安全上限。", platform_label(cur_plat)));
             }
 
-            if cur_plat == "zhaopin" {
+            if matches!(cur_plat, "zhaopin" | "job51" | "nowcoder" | "liepin") {
+                let (deliver_script, action_code, plat_cn) = match cur_plat {
+                    "job51" => (DELIVER_JOB51_JS, "JOB51_APPLY", "51job"),
+                    "nowcoder" => (DELIVER_NOWCODER_JS, "NOWCODER_APPLY", "牛客"),
+                    "liepin" => (DELIVER_LIEPIN_JS, "LIEPIN_APPLY", "猎聘"),
+                    _ => (DELIVER_ZHAOPIN_JS, "ZHAOPIN_APPLY", "智联"),
+                };
                 let settings = state.db.get_settings();
                 let auto_send = body.get("autoSend").and_then(|v| v.as_bool()).unwrap_or_else(|| settings.get("deliver_auto_send").map(|s| s.as_str()) != Some("false"));
                 let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
                 let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
                 let run_res = run_ego_script_in_slot(
                     &state.slots,
-                    &format!("zhaopin:{pid}"),
-                    &format!("智联投递「{cname} · {jtitle}」"),
+                    &format!("{cur_plat}:{pid}"),
+                    &format!("{plat_cn}投递「{cname} · {jtitle}」"),
                     "INTERACTIVE",
                     custom_bin,
-                    DELIVER_ZHAOPIN_JS,
+                    deliver_script,
                     json!({
                         "profileId": pid,
                         "targetUrl": jurl,
@@ -3651,17 +3783,17 @@ pub async fn dispatch(
                     let err_msg = run_res.unwrap_err();
                     let _ = state.db.insert_delivery_log(&json!({
                         "job_id": id, "company_name": cname, "job_title": jtitle, "profile_id": pid,
-                        "platform": "zhaopin", "action": "ZHAOPIN_APPLY", "status": "FAILED", "detail": err_msg.clone(),
+                        "platform": cur_plat, "action": action_code, "status": "FAILED", "detail": err_msg.clone(),
                     }));
                     return ApiResponse::err(500, err_msg);
                 };
                 let d_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "PREPARED_HANDOFF" }));
                 let d_status = d_res.get("status").and_then(|v| v.as_str()).unwrap_or("PREPARED_HANDOFF");
                 if d_status == "VERIFICATION_REQUIRED" {
-                    let _ = state.db.update_platform_sync_state("zhaopin", &json!({
+                    let _ = state.db.update_platform_sync_state(cur_plat, &json!({
                         "status": "VERIFICATION_REQUIRED",
                         "breaker_date": today_date_str(),
-                        "breaker_reason": "智联投递时触发登录或安全验证",
+                        "breaker_reason": format!("{plat_cn}投递时触发登录或安全验证"),
                     }));
                     state.emit_event("verification", d_res.clone());
                     let mut out = d_res;
@@ -3682,11 +3814,11 @@ pub async fn dispatch(
                 let _ = state.db.update_job_fields(id, &patch);
                 let _ = state.db.insert_delivery_log(&json!({
                     "job_id": id, "company_name": cname, "job_title": jtitle, "track_key": "A", "profile_id": pid,
-                    "platform": "zhaopin",
-                    "action": if is_sent { "ZHAOPIN_APPLY" } else { "PREFILL_HANDOFF" },
+                    "platform": cur_plat,
+                    "action": if is_sent { action_code } else { "PREFILL_HANDOFF" },
                     "text_sent": is_sent, "image_sent": false, "image_status": "NONE",
                     "status": if is_sent { "DELIVERED" } else { "PREPARED" },
-                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("智联投递"),
+                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("渠道投递"),
                 }));
                 return ApiResponse::ok(json!({
                     "ok": true, "delivery": d_res, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state),

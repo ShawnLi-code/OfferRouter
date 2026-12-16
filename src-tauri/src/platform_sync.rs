@@ -13,6 +13,7 @@ pub fn normalize_platform(raw: &str) -> String {
         "zhaopin" | "智联" | "智联招聘" => "zhaopin".to_string(),
         "job51" | "51job" | "前程无忧" => "job51".to_string(),
         "nowcoder" | "牛客" | "牛客网" => "nowcoder".to_string(),
+        "liepin" | "猎聘" | "猎聘网" => "liepin".to_string(),
         "email163" | "email_163" | "163" | "163邮箱" => "email163".to_string(),
         "official" | "官网" | "ats" | "网申" | "内推" => "official".to_string(),
         _ => "boss".to_string(),
@@ -23,6 +24,9 @@ pub fn platform_label(plat: &str) -> &'static str {
     let norm = normalize_platform(plat);
     if norm == "official" {
         return "官网 / ATS";
+    }
+    if norm == "liepin" {
+        return "猎聘";
     }
     for d in PLATFORM_DEFS {
         if d.platform == norm {

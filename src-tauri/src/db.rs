@@ -1022,6 +1022,7 @@ impl Database {
             "zhaopin" => 50,
             "job51" => 40,
             "nowcoder" => 30,
+            "liepin" => 40,
             "official" => 0,
             _ => 50,
         }
@@ -1033,6 +1034,7 @@ impl Database {
             "zhaopin" => 100,
             "job51" => 80,
             "nowcoder" => 60,
+            "liepin" => 80,
             "official" => 0,
             _ => 100,
         }
@@ -1048,7 +1050,7 @@ impl Database {
             .unwrap_or(DEFAULT_DAILY_LIMIT);
 
         let mut limits = HashMap::new();
-        for p in ["boss", "zhaopin", "job51", "nowcoder", "official"] {
+        for p in ["boss", "zhaopin", "job51", "nowcoder", "liepin", "official"] {
             limits.insert(p.to_string(), Self::default_platform_daily_limit(p));
         }
         limits.insert("boss".to_string(), boss_track_limit.clamp(1, DEFAULT_DAILY_LIMIT));

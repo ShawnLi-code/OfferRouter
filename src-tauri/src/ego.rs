@@ -34,7 +34,14 @@ pub const SYNC_ZHAOPIN_JS: &str = include_str!("../ego_scripts/sync_zhaopin.js")
 pub const SCRAPE_ZHAOPIN_JS: &str = include_str!("../ego_scripts/scrape_zhaopin.js");
 pub const DELIVER_ZHAOPIN_JS: &str = include_str!("../ego_scripts/deliver_zhaopin.js");
 pub const SYNC_JOB51_JS: &str = include_str!("../ego_scripts/sync_job51.js");
+pub const SCRAPE_JOB51_JS: &str = include_str!("../ego_scripts/scrape_job51.js");
+pub const DELIVER_JOB51_JS: &str = include_str!("../ego_scripts/deliver_job51.js");
 pub const SYNC_NOWCODER_JS: &str = include_str!("../ego_scripts/sync_nowcoder.js");
+pub const SCRAPE_NOWCODER_JS: &str = include_str!("../ego_scripts/scrape_nowcoder.js");
+pub const DELIVER_NOWCODER_JS: &str = include_str!("../ego_scripts/deliver_nowcoder.js");
+pub const SCRAPE_LIEPIN_JS: &str = include_str!("../ego_scripts/scrape_liepin.js");
+pub const DELIVER_LIEPIN_JS: &str = include_str!("../ego_scripts/deliver_liepin.js");
+pub const SEARCH_OFFICIAL_CONTACT_JS: &str = include_str!("../ego_scripts/search_official_contact.js");
 pub const SYNC_EMAIL163_JS: &str = include_str!("../ego_scripts/sync_email163.js");
 
 pub const RESUME_PRINT_HTML: &str = include_str!("../../public/resume-print.html");
@@ -821,6 +828,74 @@ pub fn build_boss_search_url(
         }
         if !salary.trim().is_empty() {
             qp.append_pair("salary", salary.trim());
+        }
+    }
+    url.to_string()
+}
+
+pub fn build_job51_search_url(query: &str, city_name: &str) -> String {
+    let job_area = match city_name.trim().trim_end_matches('市') {
+        "北京" => "010000",
+        "上海" => "020000",
+        "广州" => "030200",
+        "深圳" => "040000",
+        "杭州" => "080200",
+        "成都" => "090200",
+        "南京" => "070200",
+        "武汉" => "180200",
+        "西安" => "200200",
+        "苏州" => "070300",
+        _ => "000000",
+    };
+    let mut url = url::Url::parse("https://we.51job.com/pc/search").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("jobArea", job_area);
+        qp.append_pair("searchType", "2");
+        if !query.trim().is_empty() {
+            qp.append_pair("keyword", query.trim());
+        }
+    }
+    url.to_string()
+}
+
+pub fn build_nowcoder_search_url(query: &str, city_name: &str) -> String {
+    let clean_city = city_name.trim().trim_end_matches('市');
+    let mut url = url::Url::parse("https://www.nowcoder.com/jobs/fulltime/center").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("recruitType", "3");
+        if !clean_city.is_empty() && clean_city != "全国" {
+            qp.append_pair("city", clean_city);
+        }
+        let q_low = query.to_lowercase();
+        if q_low.contains("测试") || q_low.contains("测开") || q_low.contains("qa") || q_low.contains("quality") {
+            qp.append_pair("careerJob", "11025");
+        }
+    }
+    url.to_string()
+}
+
+pub fn build_liepin_search_url(query: &str, city_name: &str) -> String {
+    let dq = match city_name.trim().trim_end_matches('市') {
+        "北京" => "010",
+        "上海" => "020",
+        "广州" => "050020",
+        "深圳" => "050090",
+        "杭州" => "070020",
+        "成都" => "280020",
+        "南京" => "060020",
+        "武汉" => "170020",
+        "西安" => "270020",
+        "苏州" => "060080",
+        _ => "410",
+    };
+    let mut url = url::Url::parse("https://www.liepin.com/zhaopin/").unwrap();
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("dq", dq);
+        if !query.trim().is_empty() {
+            qp.append_pair("key", query.trim());
         }
     }
     url.to_string()

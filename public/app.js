@@ -247,6 +247,7 @@ const PLATFORM_META = {
   zhaopin: { label: "智联招聘", short: "智联", cls: "plat-zhaopin" },
   job51: { label: "前程无忧 51job", short: "51job", cls: "plat-job51" },
   nowcoder: { label: "牛客网", short: "牛客", cls: "plat-nowcoder" },
+  liepin: { label: "猎聘", short: "猎聘", cls: "plat-liepin" },
   official: { label: "官网 / ATS", short: "官网", cls: "plat-official" },
   email163: { label: "163邮箱 / ATS", short: "163邮箱", cls: "plat-email163" },
 };
@@ -1525,7 +1526,7 @@ function jobMatchesSecondaryFilters(j, todayStr, tokens) {
   if (state.platformFilter && state.platformFilter !== "all") {
     const jp = j.platform || "boss";
     if (state.platformFilter === "other") {
-      if (jp !== "job51" && jp !== "nowcoder") return false;
+      if (jp !== "job51" && jp !== "nowcoder" && jp !== "liepin") return false;
     } else if (jp !== state.platformFilter) {
       return false;
     }
@@ -2757,7 +2758,7 @@ async function renderInspector(fetchFresh = false) {
         <section id="insp-greet-card" class="greet-action-card ${updatedSet.has("greeting") ? "ai-just-updated" : ""}">
           <div class="greet-card-head">
             <span class="greet-card-title">
-              <span>${currentPlat === "boss" ? t("greet.title", "打招呼") : (currentPlat === "zhaopin" ? t("greet.titleZhaopin", "智联投递") : t("greet.titleExternal", "官网 / 外渠投递"))}</span>
+              <span>${currentPlat === "boss" ? t("greet.title", "打招呼") : (currentPlat === "zhaopin" ? t("greet.titleZhaopin", "智联投递") : (currentPlat === "job51" ? t("greet.titleJob51", "51job 投递") : (currentPlat === "nowcoder" ? t("greet.titleNowcoder", "牛客投递") : (currentPlat === "liepin" ? t("greet.titleLiepin", "猎聘投递") : t("greet.titleExternal", "官网 / 外渠投递")))))}</span>
               <span class="muted" style="font-weight:500;">${t("greet.len", `(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)`, { n: greetingText.length })}</span>
               ${greetingSourceTag}
             </span>
@@ -2800,7 +2801,7 @@ async function renderInspector(fetchFresh = false) {
                 : `<button type="button" class="btn-text" id="insp-goto-resume-upload">${t("greet.uploadResume", "上传简历图")}</button>`}
               ` : `<input type="checkbox" id="insp-send-img-chk" hidden>`}
 
-              ${(currentPlat === "boss" || currentPlat === "zhaopin") ? `
+              ${(currentPlat === "boss" || currentPlat === "zhaopin" || currentPlat === "job51" || currentPlat === "nowcoder" || currentPlat === "liepin") ? `
               <label class="check-label" for="insp-auto-send-chk" title="${esc(t("greet.autoSendTitle", "取消勾选则只填好内容停在聊天页，由你亲自发送"))}">
                 <input type="checkbox" id="insp-auto-send-chk" ${defaultAutoSend ? "checked" : ""}>
                 <span>${t("greet.autoSend", "自动发送")}</span>
@@ -2815,11 +2816,13 @@ async function renderInspector(fetchFresh = false) {
               ${currentPlat !== "boss"
                 ? `<button type="button" class="btn btn-secondary btn-sm" id="insp-mark-delivered" ${job.blacklisted ? "disabled" : ""}>${t("greet.markDelivered", "标记已投递")}</button>`
                 : ""}
-              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>${currentPlat === "boss" ? t("greet.deliver", "一键打招呼") : (currentPlat === "zhaopin" ? t("greet.deliverZhaopin", "智联一键投递") : t("greet.openApply", "打开原页去投递"))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="insp-find-official">${t("greet.findOfficial", "搜官网/邮箱")}</button>
+              <button type="button" class="btn btn-primary btn-sm greet-main-btn" id="insp-deliver-main" ${job.blacklisted ? "disabled" : ""}>${currentPlat === "boss" ? t("greet.deliver", "一键打招呼") : (currentPlat === "zhaopin" ? t("greet.deliverZhaopin", "智联一键投递") : (currentPlat === "job51" ? t("greet.deliverJob51", "51job 一键投递") : (currentPlat === "nowcoder" ? t("greet.deliverNowcoder", "牛客一键申请") : (currentPlat === "liepin" ? t("greet.deliverLiepin", "猎聘一键投递") : t("greet.openApply", "打开原页去投递")))))}</button>
             </div>
           </div>
 
           ${currentPlat === "boss" && imgDeliveryState === "PENDING_REPLY" ? `<p class="muted" style="margin:0;">${t("greet.imgPending", "上次已成功发出招呼语；对方回复前 Boss 暂锁首图，待 HR 回复后点「补发图片简历」。")}</p>` : ""}
+          <div id="insp-official-result" class="inline-note" style="display:none;flex-direction:column;align-items:stretch;gap:6px;margin-top:8px;" hidden></div>
         </section>
 
         <!-- 卡片 4：结构化岗位 JD 与备注 -->
@@ -2887,6 +2890,18 @@ async function renderInspector(fetchFresh = false) {
         mainDeliverBtn.textContent = autoSendChk.checked
           ? t("greet.deliverZhaopin", "智联一键投递")
           : t("greet.deliverZhaopinPrefill", "打开智联核对后投递");
+      } else if (currentPlat === "job51") {
+        mainDeliverBtn.textContent = autoSendChk.checked
+          ? t("greet.deliverJob51", "51job 一键投递")
+          : t("greet.deliverJob51Prefill", "打开 51job 核对后投递");
+      } else if (currentPlat === "nowcoder") {
+        mainDeliverBtn.textContent = autoSendChk.checked
+          ? t("greet.deliverNowcoder", "牛客一键申请")
+          : t("greet.deliverNowcoderPrefill", "打开牛客核对后申请");
+      } else if (currentPlat === "liepin") {
+        mainDeliverBtn.textContent = autoSendChk.checked
+          ? t("greet.deliverLiepin", "猎聘一键投递")
+          : t("greet.deliverLiepinPrefill", "打开猎聘核对后投递");
       } else {
         mainDeliverBtn.textContent = t("greet.openApply", "打开原页去投递");
       }
@@ -3421,6 +3436,50 @@ async function renderInspector(fetchFresh = false) {
   mainDeliverBtn.addEventListener("click", () => executeDelivery({ onlySendImage: false }));
   document.getElementById("insp-mark-delivered")?.addEventListener("click", () => executeDelivery({ manualMark: true }));
   document.getElementById("insp-send-img-only")?.addEventListener("click", () => executeDelivery({ onlySendImage: true }));
+  document.getElementById("insp-find-official")?.addEventListener("click", async () => {
+    const btn = document.getElementById("insp-find-official");
+    const box = document.getElementById("insp-official-result");
+    if (!btn || !box) return;
+    btn.disabled = true;
+    btn.textContent = t("greet.findingOfficial", "搜索中...");
+    try {
+      const res = await api(`/api/jobs/${job.id}/official-contact`, { method: "POST" });
+      const urls = res.officialUrls || [];
+      const emails = res.emails || [];
+      const parts = [];
+      if (emails.length) {
+        parts.push(`<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;"><strong>HR 邮箱：</strong>${emails.map((em) => `<button type="button" class="btn btn-secondary btn-xs" data-copy-email="${esc(em)}">${esc(em)}</button>`).join("")}${res.mailtoUrl ? `<button type="button" class="btn btn-primary btn-xs" id="insp-open-mailto">${t("greet.openMailClient", "拉起邮件客户端")}</button>` : ""}<button type="button" class="btn btn-ghost btn-xs" id="insp-copy-mail-draft">${t("greet.copyMail", "复制主题与正文")}</button></div>`);
+      }
+      if (urls.length) {
+        parts.push(`<div style="display:flex;flex-direction:column;gap:4px;"><strong>官网/招聘入口：</strong>${urls.slice(0, 3).map((u) => `<button type="button" class="btn-text" style="text-align:left;" data-open-official-url="${esc(u.url)}">↗ ${esc(u.title || u.url)}</button>`).join("")}</div>`);
+      }
+      if (!emails.length && !urls.length) {
+        parts.push(`<div>${t("greet.officialEmpty", "未直接匹配到官网或邮箱，可打开搜索页人工核对。")} ${res.searchUrl ? `<button type="button" class="btn-text" data-open-official-url="${esc(res.searchUrl)}">↗ 百度搜索官网</button>` : ""}</div>`);
+      }
+      box.innerHTML = parts.join("");
+      box.hidden = false;
+      box.style.display = "flex";
+      box.querySelectorAll("[data-copy-email]").forEach((b) => {
+        b.addEventListener("click", async () => {
+          await navigator.clipboard.writeText(b.dataset.copyEmail || "").catch(() => {});
+          showToast(`已复制邮箱 ${b.dataset.copyEmail}`, { type: "ok" });
+        });
+      });
+      box.querySelectorAll("[data-open-official-url]").forEach((b) => {
+        b.addEventListener("click", () => openExternalUrl(b.dataset.openOfficialUrl));
+      });
+      document.getElementById("insp-open-mailto")?.addEventListener("click", () => openExternalUrl(res.mailtoUrl));
+      document.getElementById("insp-copy-mail-draft")?.addEventListener("click", async () => {
+        await navigator.clipboard.writeText(`${res.subject}\n\n${res.mailBody}`).catch(() => {});
+        showToast("已复制邮件主题与正文", { type: "ok" });
+      });
+    } catch (err) {
+      showToast(err.message || "检索官网失败", { type: "err" });
+    } finally {
+      btn.disabled = false;
+      btn.textContent = t("greet.findOfficial", "搜官网/邮箱");
+    }
+  });
 }
 
 // ============================================================================
@@ -4240,6 +4299,7 @@ function renderSettings() {
       { key: "zhaopin", name: t("plat.zhaopin", "智联招聘"), def: 50, max: 100, hint: t("settings.platLimits.zhaopinHint", "官方日投约 100 份，默认安全上限 50") },
       { key: "job51", name: "51job", def: 40, max: 80, hint: t("settings.platLimits.job51Hint", "前程无忧易触发滑块，默认安全上限 40") },
       { key: "nowcoder", name: t("plat.nowcoder", "牛客网"), def: 30, max: 60, hint: t("settings.platLimits.nowcoderHint", "大厂校招/社招频控较严，默认安全上限 30") },
+      { key: "liepin", name: t("plat.liepin.short", "猎聘"), def: 40, max: 80, hint: t("settings.platLimits.liepinHint", "猎聘日常投递/沟通建议控制在 40 次内，默认安全上限 40") },
     ];
     els.platformLimitsGrid.innerHTML = cfgRows.map((r) => {
       const q = pq[r.key] || { used: 0, limit: r.def };
@@ -4680,6 +4740,7 @@ function renderDeliveries() {
   setCount("pcnt-zhaopin", profConvs.filter((c) => c.platform === "zhaopin").length);
   setCount("pcnt-job51", profConvs.filter((c) => c.platform === "job51").length);
   setCount("pcnt-nowcoder", profConvs.filter((c) => c.platform === "nowcoder").length);
+  setCount("pcnt-liepin", profConvs.filter((c) => c.platform === "liepin").length);
   setCount("pcnt-official", profConvs.filter((c) => c.platform === "official").length);
   setCount("pcnt-email163", profConvs.filter((c) => c.platform === "email163").length);
 
