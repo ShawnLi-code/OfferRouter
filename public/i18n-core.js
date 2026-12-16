@@ -1278,6 +1278,9 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.21": `### Fixed
+- **Liepin**: patrols now read job titles, companies, salaries and links from \`.search-job-card\` results when signed in.
+- **Patrol keywords**: switching pages or calling \`refreshState()\` preserves your selection and drops removed keywords.`,
   "1.1.20": `### Fixed
 - **Fixed Windows patrol launch failure on large job histories (os error 206)**: switched \`ego-browser nodejs\` invocation from \`-e <script>\` CLI arguments to piped \`stdin\`, eliminating the Windows 32KB command-line length limit when \`existingIds\` grows large.`,
   "1.1.19": `### Fixed

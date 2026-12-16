@@ -84,7 +84,7 @@ try {
     console.error(`[猎聘 PATROL ${sIdx + 1}/${searches.length}] 切换关键词「${keyword || "默认"}」...`);
 
     await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await page.waitForSelector("a[data-nick='job-detail-job-info'], a[href*='/job/']", { timeout: 12000 }).catch(() => {});
+    await page.waitForSelector(".search-job-card, a[data-nick='job-detail-job-info'], a[href*='/job/']", { timeout: 12000 }).catch(() => {});
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
     await page.waitForTimeout(randDelay(1400, 2200));
 
@@ -100,6 +100,50 @@ try {
     }
 
     const cards = await page.evaluate(() => {
+      const splitCards = [...document.querySelectorAll(".job-list-item .search-job-card, .search-job-card")];
+      if (splitCards.length > 0) {
+        const out = [];
+        const seen = new Set();
+        for (const card of splitCards) {
+          if (out.length >= 45) break;
+          let ext = {};
+          try {
+            const rawExt = card.getAttribute("data-tlg-ext") || "";
+            if (rawExt) ext = JSON.parse(decodeURIComponent(rawExt));
+          } catch (_) {}
+          const rawJobId = String(ext.jobId || "").trim();
+          const scmM = (card.getAttribute("data-tlg-scm") || "").match(/cid=\d+_(\d+)/);
+          const idNum = rawJobId || (scmM ? scmM[1] : "");
+          const fullId = idNum ? (idNum.length <= 8 ? `19${idNum}` : idNum) : "";
+          const jobTitle = (card.querySelector(".search-job-card-name-text")?.innerText || card.querySelector(".search-job-card-name")?.innerText || "").trim();
+          const salaryRange = (card.querySelector(".search-job-card-salary")?.innerText || "").trim();
+          const tags = [...card.querySelectorAll(".search-job-card-tag")].map((n) => (n.innerText || "").trim()).filter(Boolean);
+          const expReq = tags.find((t) => /年|经验|不限|应届/.test(t) && !/[kK万]/.test(t)) || "";
+          const eduReq = tags.find((t) => /大专|本科|硕士|博士|学历|统招/.test(t)) || "";
+          const companyName = (card.querySelector(".search-job-card-comp-name")?.innerText || "").trim();
+          const city = (card.querySelector(".search-job-card-location")?.innerText || "").replace(/-/g, " ").trim();
+          const keyId = fullId || `${companyName}::${jobTitle}`;
+          if (!jobTitle || !companyName || seen.has(keyId)) continue;
+          seen.add(keyId);
+          out.push({
+            external_id: fullId ? `liepin:${fullId}` : "",
+            job_title: jobTitle,
+            company_name: companyName,
+            salary_range: salaryRange,
+            city,
+            experience_req: expReq,
+            education_req: eduReq,
+            scale: "",
+            financing: "",
+            recruiter_title: "猎聘招聘方",
+            welfare_tags: tags.slice(0, 10),
+            jd_text: `${jobTitle} ${tags.join(" ")}`.trim(),
+            job_url: fullId ? `https://www.liepin.com/job/${fullId}.shtml` : "",
+          });
+        }
+        return out;
+      }
+
       const boxes = [...document.querySelectorAll(".jobDetailBox, [data-nick='job-detail-job-info']")];
       const out = [];
       const seen = new Set();

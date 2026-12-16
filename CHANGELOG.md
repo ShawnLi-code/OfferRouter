@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.21] - 2026-12-16
+
+### Fixed
+- **猎聘巡检**：支持登录后的 `.search-job-card` 岗位卡片，提取职位、公司、薪资和岗位链接。
+- **巡检关键词**：切换页面或调用 `refreshState()` 后保留当前勾选，已删除的关键词会从选择中移除。
+
 ## [1.1.20] - 2026-12-16
 
 ### Fixed

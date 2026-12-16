@@ -28,6 +28,7 @@ const state = {
   latestUpdate: null,
   watchlist: [...DEFAULT_ROLES],
   selectedWatchlist: new Set(DEFAULT_ROLES),
+  watchlistInitialized: false,
   editingResumeCtx: null,
   deliveryPlatform: "ALL",
   deliveryFilter: "ALL",
@@ -967,7 +968,13 @@ function syncWatchlistFromSettings(settings = {}) {
     if (Array.isArray(arr)) {
       const cleaned = [...new Set(arr.map((s) => String(s).trim()).filter(Boolean))];
       state.watchlist = cleaned;
-      state.selectedWatchlist = new Set(cleaned);
+      if (!state.watchlistInitialized) {
+        state.selectedWatchlist = new Set(cleaned);
+        state.watchlistInitialized = true;
+      } else {
+        const kept = [...state.selectedWatchlist].filter((kw) => cleaned.includes(kw));
+        state.selectedWatchlist = new Set(kept);
+      }
     }
   } catch {
     state.watchlist = [];
