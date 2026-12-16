@@ -114,7 +114,6 @@ export const I18N_EN = {
   "filters.aria.platform": "Filter by channel",
   "filters.allPlatforms": "All channels",
   "filters.platShortAll": "All",
-  "filters.platShortOther": "51/NC",
   "filters.exp": "Experience",
   "filters.aria.exp": "Filter by experience",
   "filters.exp13": "1-3 yrs",
@@ -1094,6 +1093,7 @@ export const I18N_EN = {
   "deliv.todoTitle": "Upcoming tests & interviews: ",
   "settings.platLimits.title": "1.5 Multi-channel daily limits & concurrency",
   "settings.platLimits.desc": "Each platform tracks its own daily quota and breaker independently; browser pool caps at 2 concurrent tabs with image blocking during patrol.",
+  "settings.platLimits.bossHint": "Recommended 100-150 greetings/day for regular Boss accounts, max 150",
   "settings.platLimits.zhaopinHint": "Official cap ~100/day, safe default 50",
   "settings.platLimits.job51Hint": "Triggers captcha easily, safe default 40",
   "settings.platLimits.nowcoderHint": "Strict per-company limits, safe default 30",
@@ -1278,6 +1278,9 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.1.19": `### Fixed
+- **Discover quick channel strip & sidebar quotas**: split \`51/NC\` into individual \`51job\`, \`Nowcoder\`, \`Liepin\`, and \`Official\` pills in both the job list filter bar and the left sidebar quota summary.
+- **Boss quota in multi-channel settings**: added \`Boss Zhipin\` (150/day) directly to section \`1.5 Multi-channel daily limits\` and synced it with track A limits.`,
   "1.1.18": `### Added
 - **51job, Nowcoder & Liepin scrape/apply**: added full multi-keyword patrol & apply support for 51job, Nowcoder, and Liepin (live-verified on real job pages), with per-channel daily safety caps and UI filters.
 - **Official careers & HR email lookup**: added \`Find official / email\` in the job inspector to search official career portals and HR email addresses, generate an email draft, and open your mail client via \`mailto:\`.

@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.19] - 2026-12-16
+
+### Fixed
+- **发现页与左栏全渠道独立展示**：将列表顶部的渠道快捷筛选与左栏额度拆分为独立的 `Boss | 智联 | 51job | 牛客 | 猎聘 | 官网`，不再合并为 `51/牛客`。
+- **1.5 多渠道安全额度补齐 Boss直聘**：在设置页「1.5 多渠道每日投递安全额度与并发调度」首行补入 `Boss直聘`（上限 150），保存时同步关联主账号轨额度。
+
 ## [1.1.18] - 2026-12-16
 
 ### Added

@@ -1306,10 +1306,13 @@ function renderSidebarSummary() {
     const zl = pq.zhaopin || { used: 0, limit: 50 };
     const j51 = pq.job51 || { used: 0, limit: 40 };
     const nc = pq.nowcoder || { used: 0, limit: 30 };
+    const lp = pq.liepin || { used: 0, limit: 40 };
     const off = pq.official || { used: 0, limit: 0 };
     els.sideMultiQuotas.innerHTML = `
       <div class="side-mini-quota-row"><span>${esc(t("plat.zhaopin.short", "智联"))}</span><strong>${zl.used} / ${zl.limit}</strong></div>
-      <div class="side-mini-quota-row"><span>${esc(t("filters.platShortOther", "51/牛客"))}</span><strong>${Number(j51.used || 0) + Number(nc.used || 0)} / ${Number(j51.limit || 40) + Number(nc.limit || 30)}</strong></div>
+      <div class="side-mini-quota-row"><span>51job</span><strong>${j51.used || 0} / ${j51.limit || 40}</strong></div>
+      <div class="side-mini-quota-row"><span>${esc(t("plat.nowcoder.short", "牛客"))}</span><strong>${nc.used || 0} / ${nc.limit || 30}</strong></div>
+      <div class="side-mini-quota-row"><span>${esc(t("plat.liepin.short", "猎聘"))}</span><strong>${lp.used || 0} / ${lp.limit || 40}</strong></div>
       <div class="side-mini-quota-row"><span>${esc(t("plat.official.short", "官网"))}</span><strong>${off.used || 0}</strong></div>
     `;
   }
@@ -4296,6 +4299,7 @@ function renderSettings() {
     const pq = state.data?.platform_quotas || {};
     const pStates = state.data?.platforms_status || [];
     const cfgRows = [
+      { key: "boss", name: t("plat.boss", "Boss直聘"), def: 150, max: 150, hint: t("settings.platLimits.bossHint", "常规账号每日打招呼建议 100–150 次，默认安全上限 150") },
       { key: "zhaopin", name: t("plat.zhaopin", "智联招聘"), def: 50, max: 100, hint: t("settings.platLimits.zhaopinHint", "官方日投约 100 份，默认安全上限 50") },
       { key: "job51", name: "51job", def: 40, max: 80, hint: t("settings.platLimits.job51Hint", "前程无忧易触发滑块，默认安全上限 40") },
       { key: "nowcoder", name: t("plat.nowcoder", "牛客网"), def: 30, max: 60, hint: t("settings.platLimits.nowcoderHint", "大厂校招/社招频控较严，默认安全上限 30") },
@@ -4333,6 +4337,16 @@ function renderSettings() {
         limits[k] = Math.max(1, Math.min(max, Number(inp.value) || 30));
       });
       await api("/api/settings", { method: "POST", body: JSON.stringify({ platform_daily_limits: JSON.stringify(limits) }) });
+      if (limits.boss && tracks[0]) {
+        await api(`/api/tracks/${tracks[0].track_key || "A"}`, {
+          method: "POST",
+          body: JSON.stringify({
+            profile_id: tracks[0].profile_id,
+            profile_name: tracks[0].profile_name,
+            daily_limit: limits.boss,
+          }),
+        }).catch(() => {});
+      }
       await refreshState();
       showToast(t("settings.platLimits.saved", "已更新各渠道每日投递安全上限"), { type: "success" });
     });
