@@ -1,5 +1,7 @@
 > Chinese version: [README.md](README.md)
 
+> **AI integration** · Download the separate `OfferRouter-AI-*.tar.gz` for your platform from [Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest). Extract it and run `offerrouter list` for all 55 operations or `offerrouter mcp` for stdio. Set `OFFERROUTER_DATA_DIR` to an absolute directory. MCP exposes health by default. Enable individual tools with `OFFERROUTER_TOOLS=jobs,job,search`. Sending messages and applying require interactive confirmation in the new CLI. [Configuration examples](AI.md)
+
 <div align="center">
 
 <img src="assets/logo.png" width="96" alt="OfferRouter Logo" />

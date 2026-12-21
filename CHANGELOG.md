@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **AI CLI 与 MCP**：下载对应系统的 `OfferRouter-AI-*.tar.gz`，解压后执行 `offerrouter list` 查看 55 个操作。MCP 默认只开放健康检查，新入口中的投递和发送需要终端逐次确认。[接入指南](https://github.com/ShawnLi-code/OfferRouter/blob/v1.2.0/AI.md)
+- **五平台搜岗**：按平台返回执行状态与已保存的岗位 ID。部分渠道失败时，AI 入口会报告未完成。
+
+### Fixed
+- 猎聘触发验证后可记录并检查当日熔断状态。重复指定同一平台只执行一次。
+
 ## [1.1.21] - 2026-12-16
 
 ### Fixed

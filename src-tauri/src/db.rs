@@ -2592,6 +2592,14 @@ impl Database {
     pub fn update_platform_sync_state(&self, platform: &str, patch: &Value) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        // Liepin supports search but has no delivery-sync adapter to seed this row.
+        if platform == "liepin" && patch.get("breaker_date").is_some() {
+            conn.execute(
+                "INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
+                 VALUES ('liepin', '猎聘', ?1, 0, 'IDLE', ?2)",
+                params![patch["profile_id"].as_str().unwrap_or(DEFAULT_PROFILE_ID), now],
+            ).map_err(|e| e.to_string())?;
+        }
         let mut sets = vec!["updated_at = ?".to_string()];
         let mut vals: Vec<SqlValue> = vec![SqlValue::Text(now)];
 

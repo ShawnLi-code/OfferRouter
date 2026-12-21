@@ -44,6 +44,7 @@ jobs:
           npm test
           node --check public/app.js
           cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --example offerrouter
 
   build-desktop:
     strategy:
@@ -182,6 +183,29 @@ jobs:
             chmod +x OfferRouter-linux-x64
             gh release upload "$TAG" OfferRouter-linux-x64 --clobber
           fi
+
+      - name: Package AI CLI and MCP server
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="v$(node -p "require('./package.json').version")"
+          targets=("${{ matrix.target }}")
+          if [[ "${{ matrix.is_macos }}" == "true" ]]; then targets+=(x86_64-apple-darwin); fi
+          for target in "${targets[@]}"; do
+            cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target "$target" --example offerrouter
+            ext=""
+            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
+            stage="OfferRouter-AI-$target"
+            mkdir -p "$stage"
+            cp "src-tauri/target/$target/release/examples/offerrouter$ext" AI.md LICENSE "$stage/"
+            if [[ "$target" != x86_64-apple-darwin ]]; then
+              node scripts/test-ai.mjs "./$stage/offerrouter$ext"
+            fi
+            tar -czf "$stage.tar.gz" "$stage"
+            gh release upload "$tag" "$stage.tar.gz" --clobber
+          done
 
   publish-manifest:
     needs: [test, build-desktop]

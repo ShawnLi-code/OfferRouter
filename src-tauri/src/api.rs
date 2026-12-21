@@ -1400,7 +1400,8 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
             .filter_map(|v| v.as_str().map(normalize_platform))
             .filter(|p| matches!(p.as_str(), "boss" | "zhaopin" | "job51" | "nowcoder" | "liepin"))
             .collect();
-        out.dedup();
+        let mut seen = HashSet::new();
+        out.retain(|p| seen.insert(p.clone()));
         if out.is_empty() { vec!["boss".to_string()] } else { out }
     } else {
         vec!["boss".to_string()]
@@ -1434,6 +1435,10 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
 
     let mut runnable_platforms: Vec<String> = Vec::new();
     for p in &target_platforms {
+        if p == "liepin" && plat_states.iter().any(|s| s["platform"] == "liepin" && s["breaker_active"] == true) {
+            state.log_event("猎聘今日已熔断，跳过猎聘巡检", "warn");
+            continue;
+        }
         if p == "boss" && boss_breaker {
             state.log_event(&format!("⚠️ Boss 账号 {profile_id} 今日已熔断，跳过 Boss 巡检"), "warn");
             continue;
@@ -1670,7 +1675,13 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
     let mut kw_kept_map: HashMap<String, usize> = HashMap::new();
     let mut seen_external: HashSet<String> = HashSet::new();
 
+    let mut platform_results = json!({});
+    for platform in &target_platforms {
+        platform_results[platform] = json!({"status":"SKIPPED_BREAKER","jobIds":[]});
+    }
     for (plat, run_res) in outcomes {
+        let mut job_ids = Vec::new();
+        let mut save_failed = false;
         match run_res {
             Ok((combined, timed_out, aborted)) => {
                 let parsed_opt = parse_marked_json(&combined).ok();
@@ -1714,6 +1725,9 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                         item["platform"] = json!(plat);
                     }
                     if let Ok(saved) = score_and_store_job(state, &item, false, false).await {
+                        if let Some(id) = saved["id"].as_i64() {
+                            job_ids.push(id);
+                        }
                         total_scanned += 1;
                         total_new += 1;
                         if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
@@ -1722,9 +1736,18 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                         } else {
                             total_filtered += 1;
                         }
+                    } else {
+                        save_failed = true;
                     }
                 }
 
+                let outcome = if st != "OK" { st.as_str() }
+                    else if aborted { "CANCELLED" }
+                    else if timed_out { "TIMEOUT" }
+                    else if parsed_opt.as_ref().and_then(|p| p["status"].as_str()).is_none() { "INVALID_RESULT" }
+                    else if save_failed { "SAVE_FAILED" }
+                    else { "OK" };
+                platform_results[&plat] = json!({"status": outcome, "jobIds":job_ids});
                 if st == "VERIFICATION_REQUIRED" || st == "AUTH_EXPIRED" {
                     if let Some(parsed) = parsed_opt {
                         if plat == "boss" {
@@ -1733,6 +1756,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                             let _ = state.db.update_platform_sync_state(
                                 &plat,
                                 &json!({
+                                    "profile_id": profile_id,
                                     "status": st,
                                     "breaker_date": today_date_str(),
                                     "breaker_reason": format!("{plat} 巡检触发登录或安全验证"),
@@ -1747,6 +1771,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                 }
             }
             Err(err_msg) => {
+                platform_results[&plat] = json!({"status":"FAILED","jobIds":[]});
                 state.log_event(&format!("【{plat}】巡检采集失败: {err_msg}"), "warn");
             }
         }
@@ -1784,7 +1809,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
             "status": "VERIFICATION_REQUIRED",
             "taskSpaceId": vh.get("taskSpaceId").cloned().unwrap_or(Value::Null),
             "url": vh.get("url").cloned().unwrap_or(json!("")),
-            "scanned": total_scanned,
+            "platformResults": platform_results, "scanned": total_scanned,
             "savedCount": total_scanned,
             "kept": total_kept,
             "summary": summary_text,
@@ -1793,7 +1818,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
 
     Ok(json!({
         "status": "OK",
-        "scanned": total_scanned,
+        "platformResults": platform_results, "scanned": total_scanned,
         "savedCount": total_scanned,
         "kept": total_kept,
         "filtered": total_filtered,

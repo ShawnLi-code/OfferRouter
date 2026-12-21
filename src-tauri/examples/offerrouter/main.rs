@@ -1,0 +1,500 @@
+use boss_ai_router_lib::{
+    api::{dispatch, AppState, NoopEventSink},
+    db::Database,
+};
+use serde_json::{json, Value};
+use std::{
+    env,
+    io::{self, BufRead, IsTerminal},
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Clone)]
+struct Tool {
+    name: &'static str,
+    method: &'static str,
+    route: &'static str,
+    mode: &'static str,
+    info: Value,
+}
+
+fn schema(name: &str, key: &str) -> Value {
+    match key {
+        "page" | "id" | "limit" => json!({"type":"integer","minimum":1}),
+        "maxJobs" => json!({"type":"integer","minimum":1,"maximum":50}),
+        "maxPerKeyword" => json!({"type":"integer","minimum":1,"maximum":25}),
+        "city" => {
+            json!({"type":"string","description":"城市代码，如深圳 101280600，广州 101280100"})
+        }
+        "track" => json!({"type":"string","enum":["A","B"]}),
+        "filter_status" => json!({"type":"string","enum":["PASS","FILTERED"]}),
+        "keywords" => json!({"type":"array","minItems":1,"items":{"type":"string"}}),
+        "platforms" => {
+            let mut options = vec!["boss", "job51", "zhaopin", "liepin", "nowcoder"];
+            if name == "sync" {
+                options.retain(|x| *x != "liepin");
+                options.push("email163");
+            }
+            json!({"type":"array","minItems":1,"items":{"type":"string","enum":options}})
+        }
+        "jobs" | "messages" => json!({"type":"array","minItems":1,"items":{"type":"object"}}),
+        "eventIds" | "jobIds" => {
+            json!({"type":"array","minItems":1,"items":{"type":"integer","minimum":1}})
+        }
+        "unnotified"
+        | "force"
+        | "fetchMissingAddress"
+        | "forceAddress"
+        | "forceIntelRefresh"
+        | "runWebSearch"
+        | "useLlm"
+        | "skipExisting"
+        | "is_favorite"
+        | "autoSend"
+        | "sendImageResume"
+        | "onlySendImage" => json!({"type":"boolean"}),
+        _ => json!({"type":"string"}),
+    }
+}
+fn catalog() -> Vec<Tool> {
+    include_str!("tools.txt")
+        .lines()
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            let [name, method, route, mode, desc] = std::array::from_fn(|_| words.next().unwrap());
+            let mut props = json!({});
+            let mut required = vec![];
+            let mut extra = false;
+            for field in words {
+                if field == "*" {
+                    extra = true;
+                    continue;
+                }
+                let key = field.trim_end_matches('!');
+                if key != field {
+                    required.push(key)
+                }
+                props[key] = schema(name, key);
+            }
+            let info = json!({
+                "name": name,
+                "description": format!("{desc} [{mode}] {method} /api/{route}"),
+                "inputSchema": {
+                    "type":"object", "properties":props,
+                    "required":required, "additionalProperties":extra
+                }
+            });
+            Tool {
+                name,
+                method,
+                route,
+                mode,
+                info,
+            }
+        })
+        .collect()
+}
+fn valid(s: &Value, v: &Value) -> bool {
+    if let Some(opts) = s["enum"].as_array() {
+        return opts.contains(v);
+    }
+    match s["type"].as_str() {
+        Some("integer") => v
+            .as_i64()
+            .is_some_and(|n| n >= 1 && n <= s["maximum"].as_i64().unwrap_or(i64::MAX)),
+        Some("array") => v
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|x| valid(&s["items"], x))),
+        Some("string") => v.as_str().is_some_and(|x| !x.trim().is_empty()),
+        Some("boolean") => v.is_boolean(),
+        Some("object") => v.is_object(),
+        _ => false,
+    }
+}
+fn sensitive(key: &str) -> bool {
+    let k = key.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "apikey",
+        "secret",
+        "password",
+        "cookie",
+        "token",
+        "authorization",
+        "privatekey",
+    ]
+    .iter()
+    .any(|x| k.contains(x))
+}
+fn sanitize(v: &mut Value) -> bool {
+    let mut removed = false;
+    match v {
+        Value::Object(m) => m.retain(|k, x| {
+            if sensitive(k) {
+                removed = true;
+                false
+            } else {
+                removed |= sanitize(x);
+                true
+            }
+        }),
+        Value::Array(a) => {
+            for x in a {
+                removed |= sanitize(x)
+            }
+        }
+        _ => {}
+    }
+    removed
+}
+
+impl Tool {
+    fn prepare(&self, mut body: Value) -> Result<(String, Value), String> {
+        if sanitize(&mut body) {
+            return Err("请在桌面端配置凭据".into());
+        }
+        let args = body.as_object_mut().ok_or("需要 JSON 对象")?;
+        let s = &self.info["inputSchema"];
+        for k in s["required"].as_array().unwrap() {
+            if !args.contains_key(k.as_str().unwrap()) {
+                return Err(format!("缺少 {k}"));
+            }
+        }
+        let mut path = format!("/api/{}", self.route);
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (k, v) in args.iter() {
+            let spec = &s["properties"][k];
+            if !(spec.is_null() && s["additionalProperties"] == true || valid(spec, v)) {
+                return Err(format!("参数无效 {k}"));
+            }
+            let val = v
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| v.to_string());
+            let slot = format!(":{k}");
+            if self.route.split('/').any(|x| x == slot) {
+                if !val
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    return Err("路径参数无效".into());
+                }
+                path = path.replace(&slot, &val);
+            } else if self.method == "GET" {
+                query.append_pair(k, &val);
+            }
+        }
+        for part in self.route.split('/') {
+            if let Some(k) = part.strip_prefix(':') {
+                args.remove(k);
+            }
+        }
+        let q = query.finish();
+        if !q.is_empty() {
+            path.push('?');
+            path.push_str(&q)
+        }
+        if self.name == "import_jobs" {
+            args.entry("runWebSearch").or_insert(json!(false));
+        }
+        if self.name == "deliver" {
+            args.entry("autoSend").or_insert(json!(false));
+            args.entry("sendImageResume").or_insert(json!(false));
+        }
+        Ok((path, body))
+    }
+}
+
+#[derive(Clone)]
+struct Router {
+    tools: Vec<Tool>,
+    state: Arc<std::sync::OnceLock<Arc<AppState>>>,
+}
+impl Router {
+    async fn call(&mut self, name: &str, args: Value, manual: bool) -> Result<Value, String> {
+        let t = self
+            .tools
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or("未知或未启用的操作")?;
+        let (path, body) = t.prepare(args)?;
+        if t.mode == "manual" {
+            if !manual || !io::stdin().is_terminal() {
+                return Err("仅限本人在终端使用 --confirm 并逐次确认".into());
+            }
+            eprintln!("{} {} {} 输入操作名确认", t.name, path, body);
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .map_err(|e| e.to_string())?;
+            if answer.trim() != name {
+                return Err("已取消".into());
+            }
+        }
+        if self.state.get().is_none() {
+            if name == "cancel" {
+                return Err("当前进程没有正在执行的任务".into());
+            }
+            let dir = env::var_os("OFFERROUTER_DATA_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .ok_or("请显式设置绝对路径 OFFERROUTER_DATA_DIR")?;
+            let db = Database::open_in_dir(&dir)?;
+            let _ = self.state.set(Arc::new(AppState::new(
+                Arc::new(db),
+                Arc::new(NoopEventSink),
+            )));
+        }
+        let res = dispatch(
+            self.state.get().unwrap().clone(),
+            t.method,
+            &path,
+            &body.to_string(),
+        )
+        .await;
+        let mut data = res.body;
+        if name == "search" && data["status"] == "OK" && !all_completed(&data) {
+            data["status"] = json!("INCOMPLETE");
+            data["ok"] = json!(false);
+        }
+        if let Some(obj) = data.as_object_mut() {
+            obj.remove("state");
+            obj.remove("logs");
+        }
+        if name == "jobs" && res.status == 200 {
+            let page = body["page"].as_u64().unwrap_or(1);
+            let limit = body["limit"].as_u64().unwrap_or(50).min(200);
+            let rows = data["jobs"].as_array().ok_or("未获得岗位列表")?;
+            let items: Vec<_> = rows
+                .iter()
+                .skip((page - 1).saturating_mul(limit) as usize)
+                .take(limit as usize)
+                .collect();
+            data = json!({"page":page,"limit":limit,"total":rows.len(),"jobs":items});
+        }
+        sanitize(&mut data);
+        Ok(
+            json!({"ok":res.status<400 && res.status!=202 && data["ok"]!=false,"status":res.status,"data":data}),
+        )
+    }
+    fn list(&self) -> Value {
+        Value::Array(self.tools.iter().map(|t| t.info.clone()).collect())
+    }
+}
+
+fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+async fn rpc(r: &mut Router, req: Value) -> Option<Value> {
+    let id = &req["id"];
+    if req["jsonrpc"] != "2.0" || !req["method"].is_string() {
+        return Some(error(id, -32600, "Invalid request"));
+    }
+    req.get("id")?;
+    let p = &req["params"];
+    let result = match req["method"].as_str()? {
+        "initialize" => {
+            let version = match p["protocolVersion"].as_str() {
+                Some(v @ ("2024-11-05" | "2025-03-26" | "2025-06-18")) => v,
+                _ => "2025-11-25",
+            };
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"offerrouter","version":env!("CARGO_PKG_VERSION")}})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":r.list()}),
+        "tools/call" => {
+            let name = p["name"].as_str().unwrap_or("");
+            let args = p.get("arguments").cloned().unwrap_or(json!({}));
+            let v = r
+                .call(name, args, false)
+                .await
+                .unwrap_or_else(|e| json!({"ok":false,"error":e}));
+            json!({"isError":v["ok"]!=true,"content":[{"type":"text","text":v.to_string()}]})
+        }
+        _ => return Some(error(id, -32601, "Method not found")),
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+fn all_completed(data: &Value) -> bool {
+    data["platformResults"].as_object().is_some_and(|results| {
+        !results.is_empty() && results.values().all(|item| item["status"] == "OK")
+    })
+}
+
+fn is_cancel(req: &Value) -> bool {
+    req["method"] == "tools/call" && req["params"]["name"] == "cancel"
+}
+#[tokio::main]
+async fn main() {
+    const HELP: &str = "offerrouter list | describe NAME | NAME [JSON|-] [--confirm] | mcp
+Set OFFERROUTER_DATA_DIR to an absolute directory.
+MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
+    let mut a = env::args().skip(1);
+    let cmd = a.next().unwrap_or_else(|| "help".into());
+    let mut r = Router {
+        tools: catalog(),
+        state: Arc::default(),
+    };
+    match cmd.as_str() {
+        "mcp" => {
+            let allowed = env::var("OFFERROUTER_TOOLS").unwrap_or_default();
+            r.tools.retain(|t| {
+                let selected = allowed.split(',').any(|n| n.trim() == t.name);
+                t.mode != "manual" && (t.name == "health" || selected)
+            });
+            // Keep browser actions serial while letting cancellation reach the active slot.
+            let (tx, rx) = std::sync::mpsc::channel::<Value>();
+            let mut worker = r.clone();
+            let handle = tokio::runtime::Handle::current();
+            let thread = std::thread::spawn(move || {
+                for req in rx {
+                    if let Some(v) = handle.block_on(rpc(&mut worker, req)) {
+                        println!("{v}")
+                    }
+                }
+            });
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let result =
+                    match serde_json::from_str::<Value>(line.trim_start_matches('\u{feff}')) {
+                        Ok(req) if is_cancel(&req) => rpc(&mut r, req).await,
+                        Ok(req) => {
+                            if tx.send(req).is_err() {
+                                break;
+                            }
+                            None
+                        }
+                        Err(_) => Some(error(&Value::Null, -32700, "Parse error")),
+                    };
+                if let Some(v) = result {
+                    println!("{v}")
+                }
+            }
+            drop(tx);
+            thread.join().unwrap();
+        }
+        "list" => println!("{}", r.list()),
+        "help" | "--help" | "-h" => println!("{HELP}"),
+        _ => {
+            let result = if cmd == "describe" {
+                let name = a.next().unwrap_or_default();
+                r.tools
+                    .iter()
+                    .find(|t| t.name == name)
+                    .map(|t| t.info.clone())
+                    .ok_or("未知操作".to_string())
+            } else {
+                let mut rest: Vec<_> = a.collect();
+                let confirm = rest.last().is_some_and(|s| s == "--confirm");
+                if confirm {
+                    rest.pop();
+                }
+                let input = rest.first().map(String::as_str).unwrap_or("{}");
+                let mut buf = String::new();
+                let raw = if input == "-" {
+                    io::Read::read_to_string(&mut io::stdin(), &mut buf).expect("stdin");
+                    buf.trim_start_matches('\u{feff}')
+                } else {
+                    input
+                };
+                let parsed = serde_json::from_str(raw);
+                match parsed {
+                    Ok(args) if rest.len() <= 1 => r.call(&cmd, args, confirm).await,
+                    _ => Err("需要单个 JSON 参数或 - 从标准输入读取".to_string()),
+                }
+            };
+            let out = result.unwrap_or_else(|e| json!({"ok":false,"error":e}));
+            println!("{out}");
+            if out["ok"] == false {
+                std::process::exit(1)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tool(name: &str) -> Tool {
+        catalog().into_iter().find(|t| t.name == name).unwrap()
+    }
+    #[test]
+    fn registry() {
+        let mut names = std::collections::HashSet::new();
+        for t in catalog() {
+            assert!(names.insert(t.name));
+            assert!(matches!(t.mode, "read" | "act" | "manual"));
+            for part in t.route.split('/').filter_map(|x| x.strip_prefix(':')) {
+                assert!(t.info["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(part)));
+            }
+        }
+        for name in ["deliver", "send", "purge", "settings", "platform_reset"] {
+            assert_eq!(tool(name).mode, "manual");
+        }
+    }
+    #[test]
+    fn platform_outcomes() {
+        assert!(!all_completed(
+            &json!({"platformResults":{"boss":{"status":"OK"},"job51":{"status":"FAILED"}}})
+        ));
+        assert!(all_completed(
+            &json!({"platformResults":{"boss":{"status":"OK","jobIds":[]}}})
+        ));
+    }
+    #[tokio::test]
+    async fn liepin_breaker_blocks_before_search() {
+        use boss_ai_router_lib::db::today_date_str;
+        let dir = env::temp_dir().join(format!("or-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let db = Database::open_in_dir(&dir).unwrap();
+        db.update_platform_sync_state(
+            "liepin",
+            &json!({
+                "breaker_date":today_date_str(), "breaker_reason":"test"
+            }),
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new(Arc::new(db), Arc::new(NoopEventSink)));
+        let result = dispatch(
+            state,
+            "POST",
+            "/api/jobs/patrol",
+            r#"{"platforms":["liepin"],"keywords":[]}"#,
+        )
+        .await;
+        assert!(result.body.to_string().contains("熔断"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn validate_search() {
+        let mut input = json!({"keywords":["测试"],"platforms":["boss","job51","nowcoder","liepin","zhaopin"],"city":"101280600","maxPerKeyword":25});
+        let t = tool("search");
+        assert_eq!(t.prepare(input.clone()).unwrap().0, "/api/jobs/patrol");
+        input["maxPerKeyword"] = json!(26);
+        assert!(t.prepare(input.clone()).is_err());
+        input["maxPerKeyword"] = json!(10);
+        input["platforms"] = json!(["unknown"]);
+        assert!(t.prepare(input).is_err());
+        assert!(tool("scrape")
+            .prepare(json!({"query":"QA","overrideBreaker":true}))
+            .is_err());
+    }
+    #[test]
+    fn paths_and_private_fields() {
+        assert_eq!(
+            tool("job").prepare(json!({"id":5})).unwrap(),
+            ("/api/jobs/5".to_string(), json!({}))
+        );
+        assert!(tool("job").prepare(json!({"id":"../settings"})).is_err());
+        assert!(tool("settings")
+            .prepare(json!({"nested":[{"api_key":"dummy"}]}))
+            .is_err());
+        assert_eq!(
+            tool("events").prepare(json!({"limit":5})).unwrap().0,
+            "/api/sync-events?limit=5"
+        );
+    }
+}

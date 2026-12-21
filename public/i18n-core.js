@@ -1278,6 +1278,9 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.2.0": `### Added
+- **AI CLI and MCP**: separate downloads provide 55 named operations. MCP only exposes explicitly enabled tools plus health checks. Sending and applying require manual confirmation in the new CLI.
+- **Search**: see per-platform results and saved job IDs. Liepin verification now pauses subsequent patrols.`,
   "1.1.21": `### Fixed
 - **Liepin**: patrols now read job titles, companies, salaries and links from \`.search-job-card\` results when signed in.
 - **Patrol keywords**: switching pages or calling \`refreshState()\` preserves your selection and drops removed keywords.`,

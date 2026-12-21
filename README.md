@@ -1,5 +1,7 @@
 > English version: [README.en.md](README.en.md)
 
+> [AI 接入指南](AI.md) · 从 [GitHub Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest) 单独下载对应系统的 `OfferRouter-AI-*.tar.gz`。解压后运行 `offerrouter list` 查看 55 个操作，或用 `offerrouter mcp` 接入 AI 客户端。新入口的投递和消息发送需要手动确认。
+
 <div align="center">
 
 <img src="assets/logo.png" width="96" alt="OfferRouter Logo" />
