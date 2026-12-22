@@ -1147,7 +1147,8 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 "match": {
                     "apply_advice": j.pointer("/match/apply_advice").cloned().unwrap_or_else(|| j.get("apply_advice").cloned().unwrap_or(json!("REVISE_FIRST"))),
                     "advice_label": j.pointer("/match/advice_label").cloned().unwrap_or(json!("")),
-                    "salary_fit": j.pointer("/match/salary_fit").cloned().unwrap_or(Value::Null),
+                    // Historical jobs may have been scored against an older salary range.
+                    "salary_fit": crate::matcher::evaluate_salary_fit(j["salary_range"].as_str().unwrap_or(""), &settings),
                     "matched_keywords": matched_kws,
                     "ai_enriched": ai_enriched,
                     "score_scope": j.pointer("/match/score_scope"),

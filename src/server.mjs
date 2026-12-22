@@ -66,7 +66,7 @@ import {
 } from "./db.mjs";
 import { syncPlatforms } from "./platform-sync.mjs";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "./scoring.mjs";
-import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
+import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
 import { searchCompaniesBatchIntel, searchCompanyBackgroundIntel } from "./websearch.mjs";
 import { buildChatCompletionsUrl, isLlmConfigured, refineMatchWithLlm } from "./llm.mjs";
 import {
@@ -606,7 +606,7 @@ function openUrlInGoogleChrome(targetUrl) {
   return { browser: "系统默认浏览器", url: safeUrl };
 }
 
-function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags = []) {
+function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags, settings) {
   const comm = j.commute || {};
   return {
     id: j.id,
@@ -666,7 +666,7 @@ function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags = []) {
     match: {
       apply_advice: j.match?.apply_advice || j.apply_advice,
       advice_label: j.match?.advice_label || "",
-      salary_fit: j.match?.salary_fit || null,
+      salary_fit: evaluateSalaryFit(j.salary_range, settings),
       matched_keywords: Array.isArray(j.match?.matched_keywords) ? j.match.matched_keywords.slice(0, 8) : [],
     },
     tailored_resume: {
@@ -696,7 +696,7 @@ function buildStatePayload() {
   const smartTags = parseSmartTags(settings.custom_smart_tags);
   const lookupHistory = createCompanyHistoryLookup();
   const lookupBlacklist = createBlacklistLookup();
-  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags));
+  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags, settings));
   return {
     version: getCurrentVersion(),
     settings: maskedSettings,

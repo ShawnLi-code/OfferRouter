@@ -152,31 +152,31 @@ pub fn parse_salary_range_k(salary_text: &str) -> ParsedSalary {
     if raw.is_empty() || raw.contains("面议") {
         return ParsedSalary { min: None, max: None, mid: None, raw, unit: "UNKNOWN" };
     }
-    let day_range_re = Regex::new(r"(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*元?\s*/\s*天").unwrap();
-    if let Some(c) = day_range_re.captures(&raw) {
+    static DAY_RANGE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*元?\s*/\s*天").unwrap());
+    if let Some(c) = DAY_RANGE_RE.captures(&raw) {
         let min = round1((c[1].parse::<f64>().unwrap_or(0.0) * 21.75) / 1000.0);
         let max = round1((c[2].parse::<f64>().unwrap_or(0.0) * 21.75) / 1000.0);
         return ParsedSalary { min: Some(min), max: Some(max), mid: Some(round1((min + max) / 2.0)), raw, unit: "DAY" };
     }
-    let day_single_re = Regex::new(r"(\d+(?:\.\d+)?)\s*元\s*/\s*天").unwrap();
-    if let Some(c) = day_single_re.captures(&raw) {
+    static DAY_SINGLE_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*元\s*/\s*天").unwrap());
+    if let Some(c) = DAY_SINGLE_RE.captures(&raw) {
         let k = round1((c[1].parse::<f64>().unwrap_or(0.0) * 21.75) / 1000.0);
         return ParsedSalary { min: Some(k), max: Some(k), mid: Some(k), raw, unit: "DAY" };
     }
-    let range_k_re = Regex::new(r"(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*[kK千]").unwrap();
-    if let Some(c) = range_k_re.captures(&raw) {
+    static RANGE_K_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*[-~到至]\s*(\d+(?:\.\d+)?)\s*[kK千]").unwrap());
+    if let Some(c) = RANGE_K_RE.captures(&raw) {
         let min = c[1].parse::<f64>().unwrap_or(0.0);
         let max = c[2].parse::<f64>().unwrap_or(0.0);
         return ParsedSalary { min: Some(min), max: Some(max), mid: Some(round1((min + max) / 2.0)), raw, unit: "K" };
     }
-    let range_yuan_re = Regex::new(r"(\d{4,5})\s*[-~到至]\s*(\d{4,5})").unwrap();
-    if let Some(c) = range_yuan_re.captures(&raw) {
+    static RANGE_YUAN_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(\d{4,5})\s*[-~到至]\s*(\d{4,5})").unwrap());
+    if let Some(c) = RANGE_YUAN_RE.captures(&raw) {
         let min = round1(c[1].parse::<f64>().unwrap_or(0.0) / 1000.0);
         let max = round1(c[2].parse::<f64>().unwrap_or(0.0) / 1000.0);
         return ParsedSalary { min: Some(min), max: Some(max), mid: Some(round1((min + max) / 2.0)), raw, unit: "YUAN" };
     }
-    let single_k_re = Regex::new(r"(\d+(?:\.\d+)?)\s*[kK千]").unwrap();
-    if let Some(c) = single_k_re.captures(&raw) {
+    static SINGLE_K_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| Regex::new(r"(\d+(?:\.\d+)?)\s*[kK千]").unwrap());
+    if let Some(c) = SINGLE_K_RE.captures(&raw) {
         let k = c[1].parse::<f64>().unwrap_or(0.0);
         return ParsedSalary { min: Some(k), max: Some(k), mid: Some(k), raw, unit: "K" };
     }

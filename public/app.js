@@ -699,7 +699,6 @@ window.addEventListener("offerrouter:locale", () => {
   if (!state.data) return;
   applyTheme(document.documentElement.getAttribute("data-theme") || resolveTheme(readStoredTheme()), { persist: false });
   syncSearchScopeBtn();
-  syncQuickSliceUi();
   renderAll();
   const sel = document.getElementById("ui-locale-select");
   if (sel && state.data.ui_locale) sel.value = state.data.ui_locale;
@@ -848,9 +847,26 @@ for (const input of [dateMode, dateFrom, dateTo]) {
   });
 }
 
+function quickPreferences(settings = {}) {
+  const score = Number(settings.quick_score_min);
+  const min = Number(settings.target_salary_min_k);
+  const max = Number(settings.target_salary_max_k);
+  return {
+    customer: settings.quick_customer === "true",
+    high: Number.isInteger(score) && score >= 1 && score <= 100 ? score : 0,
+    salary: settings.quick_salary !== "false" && min > 0 && Number.isFinite(max) && max >= min,
+  };
+}
+
 function syncQuickSliceUi() {
+  const prefs = quickPreferences(state.data?.settings);
+  if (!prefs.customer) state.quickCustomer = false;
+  if (!prefs.high) state.quickHighScore = false;
+  if (!prefs.salary) state.quickIdealSalary = false;
   document.querySelectorAll(".slice-pill[data-quick-slice]").forEach((btn) => {
     const kind = btn.dataset.quickSlice;
+    btn.hidden = !prefs[kind];
+    if (kind === "high") btn.textContent = t("slice.high", `高分 ≥${prefs.high}`, { n: prefs.high });
     const on = kind === "customer" ? state.quickCustomer : kind === "high" ? state.quickHighScore : state.quickIdealSalary;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-pressed", String(on));
@@ -977,7 +993,8 @@ els.jobSortSelect.addEventListener("change", () => {
 
 function updateFilterIndicator() {
   if (!els.filterCountDot) return;
-  const active = state.dateMode !== "all" || (state.cityFilter && state.cityFilter !== "all")
+  const active = state.quickCustomer || state.quickHighScore || state.quickIdealSalary
+    || state.dateMode !== "all" || (state.cityFilter && state.cityFilter !== "all")
     || (state.platformFilter && state.platformFilter !== "all")
     || (state.expFilter && state.expFilter !== "all")
     || (state.aiFilter && state.aiFilter !== "all")
@@ -1157,6 +1174,7 @@ function updateBatchBarUi() {
 
 function renderAll() {
   if (!state.data) return;
+  syncQuickSliceUi();
   renderSidebarSummary();
   renderActiveView();
 }
@@ -1600,10 +1618,8 @@ function jobMatchesSecondaryFilters(j, todayStr, tokens) {
   }
   if (state.aiFilter && state.aiFilter !== "all") {
     const isAi = Boolean(j.ai_enriched || j.match?.ai_enriched);
-    const scoreVal = isAi ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0);
     if (state.aiFilter === "ai_done" && !isAi) return false;
     if (state.aiFilter === "ai_pending" && isAi) return false;
-    if (state.aiFilter === "score80" && scoreVal < 80) return false;
   }
   if (state.riskFilter && state.riskFilter !== "all") {
     const zone = String(j.risk_zone || j.intel?.risk?.zone || "YELLOW").toUpperCase();
@@ -1624,7 +1640,7 @@ function jobMatchesSecondaryFilters(j, todayStr, tokens) {
   if (state.quickHighScore) {
     const isAi = Boolean(j.ai_enriched || j.match?.ai_enriched);
     const scoreVal = isAi ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0);
-    if (scoreVal < 85) return false;
+    if (scoreVal < quickPreferences(state.data?.settings).high) return false;
   }
   if (state.quickIdealSalary) {
     if (!j.match?.salary_fit?.highlighted) return false;
@@ -4572,6 +4588,10 @@ function renderSettings() {
     form.filter_exclude_off_domain.value = settings.filter_exclude_off_domain ?? (settings.filter_exclude_non_qa === "false" ? "false" : "true");
   }
   if (form.filter_min_salary_k) form.filter_min_salary_k.value = settings.filter_min_salary_k ?? "0";
+  const quick = quickPreferences(settings);
+  form.quick_customer.value = String(quick.customer);
+  form.quick_score_min.value = quick.high;
+  form.quick_salary.value = settings.quick_salary === "false" ? "false" : "auto";
   if (form.target_salary_min_k) form.target_salary_min_k.value = settings.target_salary_min_k ?? "0";
   if (form.target_salary_max_k) form.target_salary_max_k.value = settings.target_salary_max_k ?? "0";
   if (form.filter_exclude_remote) form.filter_exclude_remote.value = settings.filter_exclude_remote || "false";
