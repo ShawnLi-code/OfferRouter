@@ -1315,6 +1315,12 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.2.2": `### Changed
+- Choose whether to show Has client and Ideal salary in Preferences. Existing salary ranges are preserved. All three shortcuts are hidden for new users.
+- Set one minimum score from 1 to 100 in place of the previous 80 and 85 filters. Set it to 0 to disable the shortcut.
+
+### Fixed
+- Hiding a shortcut clears its active filter. Older jobs now use the current salary range.`,
   "1.2.1": `### Added
 - Filter jobs by date or a custom range in Beijing time. Search full descriptions, companies, clients and addresses.
 - Company and client details appear separately. The filter bar and Reset button now share a consistent style.

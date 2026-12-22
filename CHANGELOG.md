@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-22
+
+### Changed
+- 在「偏好设置 → 巡检目标、筛选与通勤偏好」选择是否显示「有客户公司」和「理想薪资」。未设置有效薪资区间时隐藏薪资按钮，升级保留已有区间。
+- 合并原先的 80 分和 85 分筛选。高分下限可设为 1–100 分，填 0 关闭。新用户默认隐藏三项快捷筛选。
+
+### Fixed
+- 隐藏快捷筛选时同步取消对应条件。历史岗位按当前理想薪资区间判断，改完设置即可查看结果。
+
 ## [1.2.1] - 2026-12-22
 
 ### Added
