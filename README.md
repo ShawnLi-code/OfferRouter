@@ -1,6 +1,6 @@
 > English version: [README.en.md](README.en.md)
 
-> [AI 接入指南](AI.md) · 从 [GitHub Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest) 单独下载对应系统的 `OfferRouter-AI-*.tar.gz`。解压后运行 `offerrouter list` 查看 56 个操作，或用 `offerrouter mcp` 接入 AI 客户端。普通投递和消息发送仍需手动确认。Windows 可选用 chat_batch，通过本人聊天授权执行限定范围的投递。
+> [AI 接入指南](AI.md) · 从 [GitHub Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest) 单独下载对应系统的 `OfferRouter-AI-*.tar.gz`。解压后运行 `offerrouter list` 查看 61 个操作。CLI 和 MCP 共用本地操作权限。指定数据目录后，受信客户端可直接执行发送、清理等操作，不再弹窗。可用 OFFERROUTER_TOOLS 限定范围。
 
 <div align="center">
 

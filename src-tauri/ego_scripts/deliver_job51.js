@@ -76,12 +76,13 @@ try {
   }
 
   if (__ARGS__.strictBatch) {
-    const status = await nativeBatch(page, targetUrl, __ARGS__.chatGuard);
+    const delivery = await nativeDelivery(page, __ARGS__);
+    const { status } = delivery;
     if (status !== "SENT") {
       handedOff = true;
       await task.handOff();
     }
-    console.log("RESULT_JSON:" + JSON.stringify({status, taskSpaceId: task.spaceId}));
+    console.log("RESULT_JSON:" + JSON.stringify({...delivery, taskSpaceId: task.spaceId}));
     return;
   }
   const clicked = await page.evaluate(() => {
@@ -156,8 +157,9 @@ try {
   }
 
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: "SENT",
-    textSent: true,
+    status: after.successOpen ? "SENT" : "UNKNOWN",
+    applied: after.successOpen,
+    textSent: false,
     imageSent: false,
     taskSpaceId: task.spaceId,
     message: after.successOpen ? "51job 简历投递成功" : "已触发 51job 投递动作",

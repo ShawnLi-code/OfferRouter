@@ -83,12 +83,13 @@ try {
   }
 
   if (__ARGS__.strictBatch) {
-    const status = await nativeBatch(page, targetUrl, __ARGS__.chatGuard);
+    const delivery = await nativeDelivery(page, __ARGS__);
+    const { status } = delivery;
     if (status !== "SENT") {
       handedOff = true;
       await task.handOff();
     }
-    console.log("RESULT_JSON:" + JSON.stringify({status, taskSpaceId: task.spaceId}));
+    console.log("RESULT_JSON:" + JSON.stringify({...delivery, taskSpaceId: task.spaceId}));
     return;
   }
   const clicked = await page.evaluate(() => {
@@ -152,7 +153,7 @@ try {
     const body = (document.body?.innerText || "").slice(0, 1200);
     const isVerify = /请完成安全验证|滑动验证|拖动滑块|安全校验/.test(body);
     const greetingModalOpen = [...document.querySelectorAll(".deliver-greeting-modal__btn, button.a-button")]
-      .some((el) => isVisible(el) && /^(?:继续沟通|留在此页|已投递|已申请)$/.test((el.innerText || "").replace(/\s+/g, "").trim()));
+      .some((el) => isVisible(el) && /^(?:已投递|已申请)$/.test((el.innerText || "").replace(/\s+/g, "").trim()));
     const ok = greetingModalOpen || /投递成功|已投递|已申请|简历已发送/.test(body);
     return { isVerify, ok };
   });
@@ -170,8 +171,9 @@ try {
   }
 
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: "SENT",
-    textSent: true,
+    status: after.ok ? "SENT" : "UNKNOWN",
+    applied: after.ok,
+    textSent: false,
     imageSent: false,
     taskSpaceId: task.spaceId,
     message: after.ok ? "智联简历投递成功" : "已触发智联投递动作",

@@ -36,26 +36,14 @@ try {
   }
 
   const pickIdx = await page.evaluate((meta) => {
-    const nodes = [...document.querySelectorAll(".user-list .friend-content, .chat-user .friend-content, li.friend-content, .geek-item, [class*='friend-item']")];
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      const li = el.closest("li") || el.parentElement;
-      const vue = li?.__vue__ || el.__vue__ || {};
-      const src = vue._props?.source || vue.data || vue.source || vue.friend || {};
-      if (meta.externalId && src.encryptJobId === meta.externalId) return i;
-    }
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      const li = el.closest("li") || el.parentElement;
-      const vue = li?.__vue__ || el.__vue__ || {};
-      const src = vue._props?.source || vue.data || vue.source || vue.friend || {};
-      const brand = String(src.brandName || src.companyName || el.innerText || "");
-      const pos = String(src.positionName || src.jobName || "");
-      if (meta.companyName && brand.includes(meta.companyName)) {
-        if (!meta.jobTitle || !pos || pos.includes(meta.jobTitle) || meta.jobTitle.includes(pos)) return i;
-      }
-    }
-    return -1;
+    const nodes = [...document.querySelectorAll(".user-list .friend-content")];
+    const matches=nodes.filter(el=>{
+      const li=el.closest("li")||el.parentElement;
+      const v=li?.__vue__||el.__vue__;
+      const src=v?._props?.source||v?.source;
+      return meta.externalId && src?.encryptJobId===meta.externalId && src.brandName===meta.companyName;
+    });
+    return matches.length===1?nodes.indexOf(matches[0]):-1;
   }, targetMeta);
 
   if (pickIdx < 0) {
@@ -72,12 +60,40 @@ try {
   await page.click(".user-list .friend-content >> nth=" + pickIdx, { label: "open chat thread for reply" });
   await page.waitForTimeout(randDelay(1400, 2000));
 
+  const validThread=await page.evaluate(({meta,text})=>{
+    const active=document.querySelectorAll(".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
+    const row=active[0];
+    const src=row?.__vue__?._props?.source||row?.__vue__?.source;
+    const list=document.querySelectorAll(".chat-conversation .chat-message .im-list");
+    return location.origin==="https://www.zhipin.com" && active.length===1 && src?.encryptJobId===meta.externalId &&
+      src.brandName===meta.companyName && document.querySelector(".chat-conversation .position-name")?.innerText.trim()===meta.jobTitle &&
+      list.length===1 && !list[0].querySelector(".sending,.failed,.send-fail") &&
+      ![...list[0].children].some(e=>text && e.classList.contains("item-myself") && (e.__vue__?._props?.message?.text??e.innerText.trim())===text);
+  },{meta:targetMeta,text:replyText});
+  if(!validThread){await task.handOff();console.log('RESULT_JSON:'+JSON.stringify({status:"CHECK_TARGET",textSent:false,imageSent:false}));process.exit(0)}
+  const snapshot=async()=>page.evaluate(meta=>{
+    const active=document.querySelectorAll(".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
+    const row=active[0],src=row?.__vue__?._props?.source||row?.__vue__?.source;
+    const lists=document.querySelectorAll(".chat-conversation .chat-message .im-list");
+    if(location.origin!=="https://www.zhipin.com" || active.length!==1 || src?.encryptJobId!==meta.externalId ||
+      src.brandName!==meta.companyName || document.querySelector(".chat-conversation .position-name")?.innerText.trim()!==meta.jobTitle ||
+      lists.length!==1 || lists[0].querySelector(".sending,.failed,.send-fail") ||
+      /安全验证|验证码|滑块|操作频繁|达到上限/.test(document.body.innerText) ||
+      [...document.querySelectorAll(".dialog-wrap,.boss-popup__wrapper,[role=dialog]")].some(e=>e.offsetHeight))return null;
+    return [...lists[0].children].map(el=>{
+      const m=el.__vue__?._props?.message;
+      return {id:String(m?.mid||m?.messageId||""),self:el.classList.contains("item-myself"),image:m?.messageType==="image"||!!el.querySelector(".message-image,.message-image-content img"),text:m?.text??el.innerText.trim()};
+    });
+  },targetMeta);
+  let history=await snapshot();
+  const stopUnknown=async()=>{handedOff=true;await task.handOff();console.log("RESULT_JSON:"+JSON.stringify({status:"UNKNOWN",textSent:false,imageSent,taskSpaceId:task.spaceId}));process.exit(0)};
   const inputSelector = "div.chat-input[contenteditable='true'], textarea.input-area, .chat-conversation [contenteditable='true']";
   const hasInput = await page.waitForSelector(inputSelector, { state: "visible", timeout: 6000 }).then(() => true).catch(() => false);
   let textSent = false;
   let imageSent = false;
   let imageBlockedReason = "";
 
+  if(!history?.length || (hasImage && history.some(m=>m.self&&m.image)))await stopUnknown();
   if (hasImage) {
     const imgBtnState = await page.evaluate(() => {
       const wrap = document.querySelector(".btn-sendimg, [aria-label='发送图片']");
@@ -105,9 +121,10 @@ try {
           const s = getComputedStyle(el);
           return s.display !== "none" && s.visibility !== "hidden" && el.offsetHeight > 40;
         });
+        if(wraps.length && (wraps.length!==1 || !wraps[0].querySelector("img[src^='blob:'],img[src^='data:image/']")))return {blocked:true,reason:"CHECK_DIALOG"};
         for (const w of wraps) {
           const btn = [...w.querySelectorAll("button, .btn, span.btn, a.btn")].find((b) =>
-            /^(?:发送|确定|确认发送|确认)$/.test((b.innerText || "").trim())
+            /^(?:发送|确认发送)$/.test((b.innerText || "").trim())
           );
           if (btn) {
             btn.setAttribute("data-ego-confirm-reply-img", "1");
@@ -123,6 +140,9 @@ try {
           await page.click("[data-ego-confirm-reply-img='1'] >> nth=0", { label: "confirm send reply image" }).catch(() => {});
         }
         await page.waitForTimeout(1600);
+        const now=await snapshot();
+        if(!now || now.length!==history.length+1 || JSON.stringify(now.slice(0,-1))!==JSON.stringify(history) || !now.at(-1).self || !now.at(-1).image)await stopUnknown();
+        history=now;
         imageSent = true;
       }
     } else {
@@ -130,6 +150,7 @@ try {
     }
   }
 
+  if(hasImage && !imageSent)await stopUnknown();
   if (hasInput && replyText) {
     await page.click(inputSelector, { label: "focus reply input" });
     await page.waitForTimeout(400);
@@ -144,15 +165,22 @@ try {
       btn.setAttribute("data-ego-reply-send", "1");
       return true;
     }).catch(() => false);
+    if(JSON.stringify(await snapshot())!==JSON.stringify(history))await stopUnknown();
     if (hasReplySendBtn) {
-      await page.click("[data-ego-reply-send='1']", { label: "click send reply" }).catch(async () => {
-        await page.press(inputSelector, "Enter");
-      });
+      await page.click("[data-ego-reply-send='1']", { label: "click send reply" });
     } else {
       await page.press(inputSelector, "Enter");
     }
-    textSent = true;
     await page.waitForTimeout(randDelay(1200, 1900));
+    textSent = await page.evaluate(text=>{
+      const last=document.querySelector(".chat-conversation .chat-message .im-list")?.lastElementChild;
+      return !!last?.classList.contains("item-myself") && !last.querySelector(".sending,.failed,.send-fail") &&
+        (last.__vue__?._props?.message?.text??last.innerText.trim())===text;
+    },replyText);
+    const after=await snapshot();
+    if(!after || after.length!==history.length+1 || JSON.stringify(after.slice(0,-1))!==JSON.stringify(history))await stopUnknown();
+    if(!textSent){await task.handOff();console.log("RESULT_JSON:"+JSON.stringify({status:"UNKNOWN",textSent:false,imageSent}));process.exit(0)}
+
   }
 
   await task.finish({ keep: [] });

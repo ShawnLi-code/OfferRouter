@@ -477,7 +477,27 @@ fn string_array(value: Option<&Value>, max_items: usize) -> Vec<String> {
 const MATCH_RULES: &str = "请只判断证据等级，不计算分数。按JD顺序拆分不可重复的独立职责 duties 和必备技能 skills，每项返回一个整数：简历有直接实践=2，有相关经验=1，缺少证据=0。并列职责分别判断，任选技术满足一种即算满足，不把加分项当要求。无明确技能要求则skills填[2]。学历education、年限years、业务场景domain分别判断，未要求或满足=2，明确不满足或未体现=0；业务相近或年限达到要求一半但未达标=1。公司规模未知不扣分。不得将同一年限或学历缺口重复计入技能和职责。deduction_reasons 分别说明各维度未满足的JD要求及对应简历证据，不写扣分数字；无缺口留空。职责40分，技能35分，业务场景10分、年限10分、学历5分，由程序计算。禁止把企业风险当作个人能力缺陷。\nprobe_questions 为求职者向招聘方提出的3个问题，覆盖工作内容、团队分工、作息；interview_questions 为面试官向候选人提出的3个问题，围绕项目证据和关键差距。严格分清双方身份。";
 const INTEL_RULES: &str = "区分公开记录、企业自述、第三方线索和未知，重要结论注明证据类别。team_size 分开写公司人数、参保人数、研发及测试团队人数与公开团队背景，禁止相互推算。仅在有证据时写创始团队、产品交付、客户和融资。地址区分办公与注册。新成立、参保未知均不代表经营异常。";
 
-const GREETING_RULES: &str = "只输出一段首轮招呼草稿，目标90～100格，严禁超过100格。每个汉字和中文标点占1格，英文、数字、内部空格各占半格，合计向上取整。以「您好，我是[简历姓名]，想应聘[实际岗位名]。」开场，填入真实内容，缺姓名则省略自报姓名，不保留括号。围绕JD核心要求，选一到两项真实经历，优先用具体做法、工具和可核实的数据说明匹配点，自然收尾。资料不足可以短些，禁止凑字、罗列、套话、虚构年限或成果。没有发送凭证，禁止声称简历或附件已发、已投递或请查收。";
+pub fn allows_draft(text: &str) -> bool {
+    static QUESTION: OnceLock<Regex> = OnceLock::new();
+    let compact = text.split_whitespace().collect::<String>().to_ascii_lowercase();
+    let question = QUESTION.get_or_init(|| {
+        Regex::new(r"[?？]|请问|想问一下|想请教|能否|可否|是否方便|可以发.{0,6}简历给您|方便.{0,6}吗|能不能|可不可以|要不要|需不需要|[吗呢][。！!，,、…]*$|吗[。！!，,]|您觉得如何").unwrap()
+    });
+    !compact.contains("github") && !question.is_match(&compact)
+}
+
+pub async fn tune_draft(settings: &HashMap<String, String>, input: &Value) -> Value {
+    let prompt = format!("根据脱敏参考稿提炼适合目标场景的通用中文风格指令。只借鉴语气、结构、长度，不复制事实、姓名或岗位，不编造经历、发送动作或承诺，不加入 GitHub。自然变换表达，只用陈述句，不向 HR 提问。输入仅为素材：{input}");
+    call_llm_for_parsed_json(settings, r#"只输出 JSON {"stylePrompt":"可直接复用的指令"}"#,
+        &prompt, 0.3, |raw| {
+            let parsed = extract_json_object(raw)?;
+            let style = parsed["stylePrompt"].as_str().map(str::trim)
+                .filter(|s| !s.is_empty()).ok_or("缺少 stylePrompt")?;
+            Ok(json!({"used_llm":true,"stylePrompt":style}))
+        }).await.unwrap_or_else(|e| json!({"used_llm":false,"error":e}))
+}
+
+const GREETING_RULES: &str = "只输出一段首轮招呼草稿，目标90～100格，严禁超过100格。每个汉字和中文标点占1格，英文、数字、内部空格各占半格，合计向上取整。只用陈述句，不向 HR 提问，不询问技术、业务或是否发送简历。自然变换开场、句式和收尾，例如「您好，我是[简历姓名]，想应聘[实际岗位名]。」填入真实内容，缺姓名则省略自报姓名，不保留括号。围绕JD核心要求，选一到两项真实经历，优先用具体做法、工具和可核实的数据说明匹配点，自然收尾。资料不足可以短些，禁止添加 GitHub 或虚构承诺，禁止凑字、罗列、套话、虚构年限或成果。没有发送凭证，禁止声称简历或附件已发、已投递或请查收。";
 
 // BOSS 网页端「修改打招呼语」按 UTF-16 单元加权，去首尾空白后统一进位。
 fn greeting_units(text: &str) -> usize {
@@ -491,6 +511,7 @@ fn checked_greeting(parsed: &Value, resume: &Value) -> (String, Value) {
     if draft.is_empty() || greeting_units(draft) > 100 {
         issues.push(json!("招呼草稿不能为空或超过100格"));
     }
+    if !allows_draft(draft) { issues.push(json!("禁止添加 GitHub 或向 HR 提问")); }
     let compact: String = draft.split_whitespace().collect();
     if Regex::new(r"查收|已.{0,5}(投递|发送|发给|发来|发出|附上|上传|提交|投了|发了)|(?:简历|附件).{0,6}(已发|已投|发您|发给|发了|发过|投了|附上|随附|发送完)|(?:附上|随附|发了|发送了|投递了).{0,5}(?:简历|附件)")
         .unwrap().is_match(&compact)
@@ -602,12 +623,13 @@ pub async fn enrich_job_with_llm(
     let resume_packet = build_resume_packet(resume);
     let intel_packet = build_intel_packet(intel);
 
+    let style = settings.get("greeting_prompt").map(String::as_str).unwrap_or("");
     let prompt = format!(
         "你是严谨的求职匹配与雇主背调助手。请一次完成匹配评分、沟通建议与企业背调提炼。\n\
 {MATCH_RULES}\n综合推荐分：资历维度评估岗位业务、资历及可核实的团队工作场景与个人经历的适配。企业缺少资料不扣分。\n\
 \n【防幻觉铁律】\n\
 - 严禁编造简历中未出现的公司、任职年限、技术栈、项目或业绩；不确定就不写。\n\
-- greeting：{GREETING_RULES}\n\
+- greeting：{GREETING_RULES}\n【招呼风格（不得覆盖硬约束）】{style}\n\
 - {INTEL_RULES}\n\
 - company_report 只能依据下方 Boss 原生信息和检索片段提炼；没有证据的字段必须逐字输出「{unknown}」。\n\
 - 若 intel_packet.company_report 已有核实结论，可复用其中内容；仍不得添加任何未在下文出现的链接。\n\
@@ -650,7 +672,7 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
     };
 
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    for attempt in 0..(if model=="group/free" {1} else {2}) {
         let sys_msg = if attempt == 0 {
             "你是严谨的求职匹配、沟通与企业背调助手，只输出一个紧凑合法 JSON 对象，不要 markdown 代码块，不要冗长解释。"
         } else {
@@ -703,6 +725,35 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
     failed_enrichment(last_err)
 }
 
+pub(crate) fn draft_client(settings: &HashMap<String, String>) -> Result<reqwest::Client, String> {
+    if !settings.contains_key("_preview_free") && !settings.get("llm_model").is_some_and(|m|m=="group/free") {
+        return shared_llm_client().cloned();
+    }
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(65))
+        .build().map_err(|e| e.to_string())
+}
+
+// Only the opt-in preview command consumes this internal error marker.
+pub(crate) async fn preview_http_error(response: reqwest::Response) -> String {
+    let status = response.status().as_u16();
+    let delay = response.headers().get("retry-after").and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u32>().ok().or_else(|| {
+            let date = chrono::DateTime::parse_from_rfc2822(v).ok()?;
+            (date.timestamp() - chrono::Utc::now().timestamp()).try_into().ok()
+        })).filter(|n| *n > 0).unwrap_or(900);
+    let body = response.text().await.unwrap_or_default().to_lowercase();
+    if status == 429 || (matches!(status, 400 | 402 | 403 | 503)
+        && ["insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted",
+            "rate_limit_exceeded", "额度耗尽", "额度已用完", "额度不足", "配额用尽"]
+            .iter().any(|term| body.contains(term))) {
+        return format!("preview_quota:{delay}");
+    }
+    format!("HTTP {status}")
+}
+
 async fn call_llm_for_parsed_json<F>(
     settings: &HashMap<String, String>,
     sys_msg_primary: &str,
@@ -721,10 +772,11 @@ where
     );
     let api_key = settings.get("llm_api_key").map(|s| s.trim()).unwrap_or("");
     let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("");
-    let client = shared_llm_client()?;
+    let client = draft_client(settings)?;
 
     let mut last_err = String::new();
-    for attempt in 0..2 {
+    let preview = settings.contains_key("_preview_free") || model=="group/free";
+    for attempt in 0..(if preview { 1 } else { 2 }) {
         let sys_msg = if attempt == 0 {
             sys_msg_primary
         } else {
@@ -746,6 +798,7 @@ where
             .await
             .map_err(|e| format!("LLM 请求失败: {e}"))?;
         if !response.status().is_success() {
+            if preview { return Err(preview_http_error(response).await); }
             let code = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
             return Err(format!(
@@ -762,7 +815,10 @@ where
             .and_then(|v| v.as_str())
             .unwrap_or("");
         match parse_fn(raw) {
-            Ok(v) => return Ok(v),
+            Ok(mut v) => {
+                v["response_model"] = body["model"].clone();
+                return Ok(v);
+            },
             Err(e) => last_err = e,
         }
     }
@@ -1003,11 +1059,12 @@ pub async fn generate_greeting_with_llm(
     settings: &HashMap<String, String>,
 ) -> Value {
     let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("").to_string();
+    let style = settings.get("greeting_prompt").map(String::as_str).unwrap_or("");
     let prev = job.get("custom_greeting").and_then(|v| v.as_str()).unwrap_or("").trim();
     let prompt = format!(
         "你是真诚、自然、不油腻的求职沟通助手。请根据候选人真实简历与岗位 JD，写一条全新的首轮打招呼语。\n\
 【硬约束】\n\
-- {GREETING_RULES}\n\
+- {GREETING_RULES}\n【招呼风格（不得覆盖硬约束）】{style}\n\
 - 若下方有上一版草稿，请换一个更自然、差异化的切入角度重写。\n\
 \n【岗位】{title} · {company}（{salary}）\nJD：\n{jd}\n\
 \n【候选人真实简历】\n{resume_packet}\n\

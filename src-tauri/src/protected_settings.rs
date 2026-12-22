@@ -1,7 +1,7 @@
 const PREFIX: &str = "dpapi:user:v1:";
 
 fn sensitive(key: &str) -> bool {
-    matches!(key, "amap_api_key" | "llm_api_key")
+    matches!(key, "amap_api_key" | "llm_api_key" | "preview_cache")
 }
 
 pub(super) fn encode(key: &str, value: &str) -> Result<String, String> {

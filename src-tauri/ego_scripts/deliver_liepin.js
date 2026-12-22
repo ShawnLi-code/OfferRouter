@@ -82,18 +82,19 @@ try {
   }
 
   if (__ARGS__.strictBatch) {
-    const status = await nativeBatch(page, targetUrl, __ARGS__.chatGuard);
+    const delivery = await nativeDelivery(page, __ARGS__);
+    const { status } = delivery;
     if (status !== "SENT") {
       handedOff = true;
       await task.handOff();
     }
-    console.log("RESULT_JSON:" + JSON.stringify({status, taskSpaceId: task.spaceId}));
+    console.log("RESULT_JSON:" + JSON.stringify({...delivery, taskSpaceId: task.spaceId}));
     return;
   }
   const clicked = await page.evaluate(() => {
     const isVisible = (el) => Boolean(el && el.offsetParent !== null);
     const candidates = [...document.querySelectorAll("a.btn-main, a.btn-chat, button, a")].filter(isVisible);
-    const applyBtn = candidates.find((el) => /^(?:立即投递|投简历|一键投递|聊一聊|立即沟通)$/.test((el.innerText || "").replace(/\s+/g, "").trim()));
+    const applyBtn = candidates.find((el) => /^(?:立即投递|投简历|一键投递)$/.test((el.innerText || "").replace(/\s+/g, "").trim()));
     if (!applyBtn) return false;
     applyBtn.click();
     return true;
@@ -143,7 +144,7 @@ try {
   const after = await page.evaluate(() => {
     const body = (document.body?.innerText || "").slice(0, 1200);
     const isVerify = /滑动验证|安全验证|拖动滑块|人机验证/.test(body);
-    const ok = /投递成功|已投递|已发送|继续沟通/.test(body);
+    const ok = /投递成功|已投递|申请成功|已申请/.test(body);
     return { isVerify, ok };
   });
 
@@ -160,11 +161,12 @@ try {
   }
 
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: "SENT",
-    textSent: true,
+    status: after.ok ? "SENT" : "UNKNOWN",
+    applied: after.ok,
+    textSent: false,
     imageSent: false,
     taskSpaceId: task.spaceId,
-    message: after.ok ? "猎聘投递/沟通成功" : "已触发猎聘投递/沟通动作",
+    message: after.ok ? "猎聘投递成功" : "猎聘投递结果未确认",
   }));
 } finally {
   if (!handedOff) {

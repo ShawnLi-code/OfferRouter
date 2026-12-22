@@ -1,4 +1,6 @@
 mod batch;
+mod conversation;
+mod draft;
 use boss_ai_router_lib::{
     api::{dispatch, AppState, NoopEventSink},
     db::Database,
@@ -6,7 +8,7 @@ use boss_ai_router_lib::{
 use serde_json::{json, Value};
 use std::{
     env,
-    io::{self, BufRead, IsTerminal},
+    io::{self, BufRead},
     path::PathBuf,
     sync::Arc,
 };
@@ -95,10 +97,22 @@ fn catalog() -> Vec<Tool> {
             }
         })
         .collect();
+    tools.push(draft::tool());
     tools.push(Tool{name:"chat_batch",method:"LOCAL",route:"",mode:"act",info:json!({
-        "name":"chat_batch","description":"五平台聊天核验。默认预览。将 confirmationRequest 原样发到指定私聊，收到本人回复后用相同 plan 和 approvalSeq 执行。遇 STOPPED 勿重试。",
-        "inputSchema":{"type":"object","required":["plan"],"additionalProperties":false,"properties":{"plan":{"type":"object","description":"profileId=Profile 1, accountId=账号标识，jobs=[{id,platform,greetingText}]，boss 先图后文，liepin/zhaopin/job51/nowcoder 仅原生申请，plan 须含 resumeId"},"approvalSeq":{"type":"integer","minimum":1}}}
+        "name":"chat_batch","description":"五平台批次，默认预览。对话层授权后传 execute=true。保留账号、简历、历史及平台风险核验，异常停止。",
+        "inputSchema":{"type":"object","required":["plan"],"additionalProperties":false,"properties":{"plan":{"type":"object","description":"profileId=已核实浏览器配置, accountId=账号标识，jobs=[{id,platform,greetingText}]，boss 先图后文，liepin/zhaopin/job51/nowcoder 可申请后首招呼或 greetingOnly 仅首招呼。申请需 resumeId，跨平台逐岗传 accountId/resumeId"},"execute":{"type":"boolean","description":"执行本次清单，默认仅预览"},"requestSha256":{"type":"string","description":"可选，绑定原预览快照"},"approvalSeq":{"type":"integer","minimum":1,"description":"仅兼容旧版聊天核验，普通任务省略"}}}
     })});
+    let mut alias = tools.last().unwrap().clone();
+    alias.name = "batch";
+    alias.info["name"] = json!("batch");
+    tools.push(alias);
+    tools.push(conversation::tool());
+    for (name, desc) in [
+        ("funnel", "查询桌面求职漏斗"),
+        ("capabilities", "查看五平台入口与实际模型配置"),
+    ] {
+        tools.push(Tool{name,method:"LOCAL",route:"",mode:"read",info:json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false}})});
+    }
     tools
 }
 fn valid(s: &Value, v: &Value) -> bool {
@@ -109,9 +123,10 @@ fn valid(s: &Value, v: &Value) -> bool {
         Some("integer") => v
             .as_i64()
             .is_some_and(|n| n >= 1 && n <= s["maximum"].as_i64().unwrap_or(i64::MAX)),
-        Some("array") => v
-            .as_array()
-            .is_some_and(|a| !a.is_empty() && a.iter().all(|x| valid(&s["items"], x))),
+        Some("array") => v.as_array().is_some_and(|a| {
+            a.len() >= s["minItems"].as_u64().unwrap_or(1) as usize
+                && a.iter().all(|x| valid(&s["items"], x))
+        }),
         Some("string") => v.as_str().is_some_and(|x| !x.trim().is_empty()),
         Some("boolean") => v.is_boolean(),
         Some("object") => v.is_object(),
@@ -156,6 +171,18 @@ fn sanitize(v: &mut Value) -> bool {
 
 impl Tool {
     fn prepare(&self, mut body: Value) -> Result<(String, Value), String> {
+        if matches!(self.name, "settings" | "preset")
+            && body.as_object().is_some_and(|m| {
+                m.keys().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "ego_browser_path" | "llm_base_url" | "amap_base_url"
+                    )
+                })
+            })
+        {
+            return Err("本机可执行程序及凭据目标仅由受信本机配置".into());
+        }
         if sanitize(&mut body) {
             return Err("请在桌面端配置凭据".into());
         }
@@ -217,32 +244,25 @@ struct Router {
     state: Arc<std::sync::OnceLock<Arc<AppState>>>,
 }
 impl Router {
-    async fn call(&mut self, name: &str, args: Value, manual: bool) -> Result<Value, String> {
+    async fn call(&mut self, name: &str, args: Value, _manual: bool) -> Result<Value, String> {
         let t = self
             .tools
             .iter()
             .find(|t| t.name == name)
             .ok_or("未知或未启用的操作")?;
-        if name == "chat_batch" {
+        if name == "cancel" {
+            batch::cancel();
+        }
+        if matches!(name, "batch" | "chat_batch") {
             return Ok(batch::chat(args).await.unwrap_or_else(|e|json!({"ok":false,"status":"STOPPED","error":e,"next":"暂停并在聊天中核实，不自动重试"})));
         }
         let (path, body) = t.prepare(args)?;
-        if t.mode == "manual" {
-            if !manual || !io::stdin().is_terminal() {
-                return Err("仅限本人在终端使用 --confirm 并逐次确认".into());
-            }
-            eprintln!("{} {} {} 输入操作名确认", t.name, path, body);
-            let mut answer = String::new();
-            io::stdin()
-                .read_line(&mut answer)
-                .map_err(|e| e.to_string())?;
-            if answer.trim() != name {
-                return Err("已取消".into());
-            }
+        if name == "draft_preview" {
+            return draft::preview(body).await;
         }
         if self.state.get().is_none() {
             if name == "cancel" {
-                return Err("当前进程没有正在执行的任务".into());
+                return Ok(json!({"ok":true,"status":"STOP_REQUESTED","scope":"process"}));
             }
             let dir = env::var_os("OFFERROUTER_DATA_DIR")
                 .map(PathBuf::from)
@@ -253,6 +273,42 @@ impl Router {
                 Arc::new(db),
                 Arc::new(NoopEventSink),
             )));
+        }
+        let state = self.state.get().unwrap();
+        if name == "funnel" {
+            let jobs = state.db.get_jobs_for_state();
+            return Ok(json!({"ok":true,"data":state.db.get_funnel_stats_from_jobs(&jobs,None)}));
+        }
+        if name == "capabilities" {
+            let settings = state.db.get_settings();
+            return Ok(
+                json!({"ok":true,"configuredModel":settings.get("llm_model"),"magpieLocal":settings.get("llm_base_url").is_some_and(|s|s.trim_end_matches('/')=="http://127.0.0.1:3425/v1"),
+                "authorization":"conversation","batchMaximum":null,"platforms":(["boss","liepin","zhaopin","job51","nowcoder"].map(|p|json!({"platform":p,"search":"search","apply":"chat_batch","firstGreeting":"chat_batch","inbox":(if p=="liepin"{Value::Null}else{json!("sync")}),"selectedChat":"conversation","attachments":["image","pdf"],"requiresVerifiedPage":true})))}),
+            );
+        }
+        if name == "settings"
+            && body["llm_model"] == "group/free"
+            && !state
+                .db
+                .get_settings()
+                .get("llm_base_url")
+                .is_some_and(|s| s.trim_end_matches('/') == "http://127.0.0.1:3425/v1")
+        {
+            return Err("需使用已核实的本机 Magpie 地址".into());
+        }
+        if name == "conversation" {
+            return conversation::call(state, &body).await;
+        }
+        if matches!(name, "chat_sync" | "send") {
+            let id = path
+                .split('/')
+                .nth(3)
+                .and_then(|v| v.parse().ok())
+                .ok_or("岗位编号无效")?;
+            let job = state.db.get_job_by_id(id).ok_or("岗位不存在")?;
+            if job["platform"] != "boss" {
+                return Err("该接口仅适用于 BOSS，其他平台请用 conversation".into());
+            }
         }
         let res = dispatch(
             self.state.get().unwrap().clone(),
@@ -287,7 +343,16 @@ impl Router {
         )
     }
     fn list(&self) -> Value {
-        Value::Array(self.tools.iter().map(|t| t.info.clone()).collect())
+        Value::Array(
+            self.tools
+                .iter()
+                .map(|t| {
+                    let mut info = t.info.clone();
+                    info["annotations"] = json!({"readOnlyHint":t.mode=="read"});
+                    info
+                })
+                .collect(),
+        )
     }
 }
 
@@ -320,7 +385,7 @@ async fn rpc(r: &mut Router, req: Value) -> Option<Value> {
                 .unwrap_or_else(|e| json!({"ok":false,"error":e}));
             let mut result =
                 json!({"isError":v["ok"]!=true,"content":[{"type":"text","text":v.to_string()}]});
-            if name == "chat_batch" {
+            if matches!(name, "batch" | "chat_batch" | "draft_preview") {
                 result["structuredContent"] = v;
             }
             result
@@ -341,24 +406,27 @@ fn is_cancel(req: &Value) -> bool {
 }
 #[tokio::main]
 async fn main() {
-    const HELP: &str = "offerrouter list | describe NAME | NAME [JSON|-] [--confirm] | mcp
-offerrouter chat_batch JSON|-  BOSS 聊天授权 v1
-offerrouter batch PLAN.json [--confirm]  Windows 本人整批确认一次，默认只预览。查看 describe batch
-Set OFFERROUTER_DATA_DIR to an absolute directory.
-MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
+    const HELP:&str="offerrouter list | describe NAME | NAME [JSON|-] | mcp\n本地 CLI 与 stdio MCP 共用目录。设置绝对 OFFERROUTER_DATA_DIR。OFFERROUTER_TOOLS 可缩小清单。批量执行传 {plan,execute:true}，默认只预览。";
     let mut a = env::args().skip(1);
     let cmd = a.next().unwrap_or_else(|| "help".into());
     let mut r = Router {
         tools: catalog(),
         state: Arc::default(),
     };
+    if let Ok(allowed) = env::var("OFFERROUTER_TOOLS") {
+        r.tools.retain(|t| {
+            t.name == "health"
+                || allowed
+                    .split(',')
+                    .any(|n| matches!(n.trim(), "*") || n.trim() == t.name)
+        });
+    } else if cmd == "mcp"
+        && !env::var_os("OFFERROUTER_DATA_DIR").is_some_and(|p| PathBuf::from(p).is_absolute())
+    {
+        r.tools.retain(|t| t.name == "health");
+    }
     match cmd.as_str() {
         "mcp" => {
-            let allowed = env::var("OFFERROUTER_TOOLS").unwrap_or_default();
-            r.tools.retain(|t| {
-                let selected = allowed.split(',').any(|n| n.trim() == t.name);
-                t.mode != "manual" && (t.name == "health" || selected)
-            });
             // Keep browser actions serial while letting cancellation reach the active slot.
             let (tx, rx) = std::sync::mpsc::channel::<Value>();
             let mut worker = r.clone();
@@ -389,22 +457,11 @@ MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
             drop(tx);
             thread.join().unwrap();
         }
-        "batch" => match batch::run(a.collect()).await {
-            Ok(out) => println!("{out}"),
-            Err(e) => {
-                println!("{}", json!({"ok":false,"error":e}));
-                std::process::exit(1)
-            }
-        },
         "list" => println!("{}", r.list()),
         "help" | "--help" | "-h" => println!("{HELP}"),
         _ => {
             let result = if cmd == "describe" {
                 let name = a.next().unwrap_or_default();
-                if name == "batch" {
-                    println!("{}", batch::description());
-                    return;
-                }
                 r.tools
                     .iter()
                     .find(|t| t.name == name)
@@ -424,7 +481,18 @@ MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
                 } else {
                     input
                 };
-                let parsed = serde_json::from_str(raw);
+                let parsed =
+                    if cmd == "batch" && input != "-" && !input.trim_start().starts_with('{') {
+                        std::fs::read_to_string(input)
+                            .ok()
+                            .and_then(|v| {
+                                serde_json::from_str::<Value>(v.trim_start_matches('\u{feff}')).ok()
+                            })
+                            .map(|plan| json!({"plan":plan,"execute":confirm}))
+                            .ok_or(())
+                    } else {
+                        serde_json::from_str(raw).map_err(|_| ())
+                    };
                 match parsed {
                     Ok(args) if rest.len() <= 1 => r.call(&cmd, args, confirm).await,
                     _ => Err("需要单个 JSON 参数或 - 从标准输入读取".to_string()),
@@ -459,7 +527,7 @@ mod tests {
             }
         }
         for name in ["deliver", "send", "purge", "settings", "platform_reset"] {
-            assert_eq!(tool(name).mode, "manual");
+            assert_eq!(tool(name).mode, "act");
         }
     }
     #[test]

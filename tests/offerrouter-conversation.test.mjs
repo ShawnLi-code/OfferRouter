@@ -1,0 +1,61 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import vm from "node:vm";
+import {webcrypto,createHash} from "node:crypto";
+
+const code=readFileSync(new URL("../src-tauri/ego_scripts/conversation.js",import.meta.url),"utf8");
+function fixture(host="www.zhipin.com"){
+  const boss=host==="www.zhipin.com";
+  const visible={offsetHeight:10};
+  const hash=s=>createHash("sha256").update(s).digest("hex");
+  const avatar="a".repeat(32);
+  const nav={...visible,querySelector:s=>s==="img"?{src:"/avatar/0/"+avatar}:{innerText:"demo"}};
+  const row={...visible,__vue__:{_props:{source:{encryptJobId:"job",brandName:"虚构",uid:"peer"}}},closest:()=>null,querySelector:()=>null};
+  const input={accept:"application/pdf,image/png",files:[],setAttribute(){},removeAttribute(){}};
+  const editor={...visible,value:"",setAttribute(){},removeAttribute(){}};
+  const messages=[];
+  function add(id,mine,text,file="",image=false){
+    messages.push({innerText:text,matches:s=>s.includes("item-myself")?mine:!mine,querySelector:s=>image&&s.includes("message-image")?{}:null,
+    dataset:{messageId:id,fileName:file},__vue__:{_props:{message:{isSelf:mine,text,mid:id,fileName:file}}}});
+  }
+  add("1",false,"请发简历");
+  let actions=0;
+  const button={...visible,getAttribute:()=>null,innerText:"发送",click(){actions++;add("2",true,editor.value)}};
+  const panel={...visible,dataset:{jobId:"job",conversationId:"peer",companyName:"虚构",jobTitle:"测试"},
+    querySelector:()=>null,querySelectorAll:s=>s.includes(".position-name")?[{...visible,innerText:"测试"}]:
+      s.includes(".im-list")?[{...visible,children:messages}]:s.startsWith("textarea")?[editor]:
+      s.startsWith("button")?[button]:s.startsWith("input")?[input]:[]};
+  const document={body:{innerText:""},querySelector:()=>null,
+    querySelectorAll:s=>s.includes(".chat-conversation")?[panel]:s.includes("nav-figure")?[nav]:s.includes("li.active")?[row]:s.includes("data-user-id")?[{...visible,dataset:{userId:"demo"}}]:[]};
+  const context=vm.createContext({document,location:{host,protocol:"https:"},crypto:webcrypto,TextEncoder,window:{_PAGE:{userId:12}},getComputedStyle:()=>({visibility:"visible"})});
+  const conversation=vm.runInContext(code.split("const task=await")[0]+";conversation",context);
+  const page={evaluate:(f,arg)=>f(arg),fill:(_,t)=>{editor.value=t},waitForTimeout:async()=>{},setInputFiles:(_,paths)=>{actions++;add("2",true,"",paths[0],paths[0]==="demo.png")}};
+  const meta={hosts:[host],company:"虚构",title:"测试",accountId:boss?hash("demo|"+avatar):"demo",conversationId:"peer",jobId:"job",kind:"read"};
+  return {call:patch=>conversation(page,{...meta,...patch}),actions:()=>actions,document,add};
+}
+for(const host of ["www.zhipin.com","i.zhaopin.com","www.liepin.com","i.51job.com","www.nowcoder.com"]){
+ for(const kind of ["text","image","pdf"])test(host+" "+kind+" verifies one outgoing item",async()=>{
+   const f=fixture(host);
+   const {messages:expected,status}=await f.call({});
+   assert.equal(status,"READ");
+   const filename=kind==="image"?"demo.png":"demo.pdf";
+   const r=await f.call({expected,kind,filename,path:filename,text:"您好，附件已发。"});
+   assert.equal(r.status,"SENT");
+   assert.equal(f.actions(),1);
+   assert.equal((await f.call({expected,kind})).status,"HISTORY_CHANGED");
+   assert.equal(f.actions(),1);
+ });
+}
+test("wrong account, changed recipient, new HR message, platform challenge stop before action",async()=>{
+ const f=fixture();
+ const {messages:expected}=await f.call({});
+ for(const patch of [{accountId:"other"},{conversationId:"wrong"},{company:"其他"},{jobId:"unknown"},{title:"其他"}]){
+  assert.match((await f.call({...patch,kind:"text",expected})).status,/CHECK_/);
+ }
+ f.add("3",false,"等一下");
+ assert.equal((await f.call({kind:"pdf",expected})).status,"HISTORY_CHANGED");
+ f.document.body.innerText="安全验证";
+ assert.equal((await f.call({kind:"text",expected})).status,"VERIFICATION_REQUIRED");
+ assert.equal(f.actions(),0);
+});

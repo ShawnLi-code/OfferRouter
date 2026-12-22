@@ -14,12 +14,19 @@ const profileId = __ARGS__.profileId || "Profile 1";
 const rawSearches = Array.isArray(__ARGS__.searches) && __ARGS__.searches.length > 0
   ? __ARGS__.searches
   : [{ keyword: String(__ARGS__.keyword || ""), searchUrl: String(__ARGS__.searchUrl || "") }];
+const minDelay = Math.max(3000, Number(__ARGS__.safeMinDelay) || 4500);
+const maxDelay = Math.max(minDelay, Number(__ARGS__.safeMaxDelay) || 8500);
+const searchUrls = new Set();
 const searches = rawSearches
   .map((s) => ({
     keyword: String(s?.keyword || ""),
     searchUrl: String(s?.searchUrl || ""),
   }))
-  .filter((s) => s.searchUrl);
+  .filter(({ searchUrl }) => {
+    if (!searchUrl || searchUrls.has(searchUrl)) return false;
+    searchUrls.add(searchUrl);
+    return true;
+  });
 
 function parseSalaryMinK(sal) {
   const s = String(sal || "");
@@ -56,20 +63,19 @@ try {
       const url = location.href;
       const body = (document.body?.innerText || "").slice(0, 800);
       const isLogin = /login\.51job\.com|passport/i.test(url) || (/密码登录|短信登录|扫码登录/.test(body) && !document.querySelector(".joblist-item"));
-      const isVerify = /滑动验证|安全验证|拖动滑块|阿里云|访问验证|点击完成验证|waf/i.test(body);
+      const isVerify = /滑动验证|安全验证|拖动滑块|访问验证|点击完成验证/i.test(body) || /^(?:阿里云.*安全验证|waf(?: challenge|拦截))/i.test(document.title);
       return { isLogin, isVerify, url };
     });
   }
 
   async function handOffAuth(status, urlFallback) {
-    if (typeof __orDisableResourceBlock === "function") {
-      await __orDisableResourceBlock(page);
-      await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
-    }
     handedOff = true;
+    if (typeof __orDisableResourceBlock === "function") {
+      await __orDisableResourceBlock(page).catch(() => {});
+    }
     authStatus = status;
     verifyUrl = await page.url().catch(() => urlFallback || "");
-    await task.handOff();
+    await task.handOff().catch(() => {});
   }
 
   for (let sIdx = 0; sIdx < searches.length; sIdx++) {
@@ -147,7 +153,7 @@ try {
       if (kwCollected >= totalTarget) break;
       scannedCards++;
       const extId = c.external_id || `job51:${c.company_name}::${c.job_title}`.toLowerCase();
-      if (skipExisting && (knownSet.has(extId) || seenIds.has(extId))) {
+      if ((skipExisting && knownSet.has(extId)) || seenIds.has(extId)) {
         skippedExisting++;
         consecutiveKnown++;
         if (consecutiveKnown >= earlyStopKnownStreak) {
@@ -175,25 +181,23 @@ try {
       let jdText = c.jd_text;
       let workAddress = "";
       if (c.job_url && kwCollected < totalTarget) {
-        try {
-          await page.waitForTimeout(randDelay(1100, 1900));
-          await page.goto(c.job_url, { waitUntil: "domcontentloaded", timeout: 20000 });
-          await page.waitForTimeout(randDelay(900, 1500));
-          const detailAuth = await checkAuth();
-          if (detailAuth.isVerify || detailAuth.isLogin) {
-            await handOffAuth(detailAuth.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED", c.job_url);
-            break;
-          }
-          const detail = await page.evaluate(() => {
-            const jd = (document.querySelector(".bmsg.job_msg.inbox, .job_msg, [class*='job_msg']")?.innerText || "").trim();
-            const addr = (document.querySelector(".bmsg.inbox p.fp, [class*='workplace']")?.innerText || "").trim();
-            const intro = (document.querySelector(".tmsg.inbox, .company-intro, .company_intro")?.innerText || "").trim();
-            return { jd, addr, intro };
-          });
-          if (detail.jd) jdText = detail.jd;
-          if (detail.intro) c.company_intro = detail.intro;
-          if (detail.addr && !/职能类别/.test(detail.addr)) workAddress = detail.addr;
-        } catch (_) {}
+        await page.waitForTimeout(randDelay(minDelay, maxDelay));
+        await page.goto(c.job_url, { waitUntil: "domcontentloaded", timeout: 20000 });
+        await page.waitForTimeout(randDelay(900, 1500));
+        const detailAuth = await checkAuth();
+        if (detailAuth.isVerify || detailAuth.isLogin) {
+          await handOffAuth(detailAuth.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED", c.job_url);
+          break;
+        }
+        const detail = await page.evaluate(() => {
+          const jd = (document.querySelector(".bmsg.job_msg.inbox, .job_msg, [class*='job_msg']")?.innerText || "").trim();
+          const addr = (document.querySelector(".bmsg.inbox p.fp, [class*='workplace']")?.innerText || "").trim();
+          const intro = (document.querySelector(".tmsg.inbox, .company-intro, .company_intro")?.innerText || "").trim();
+          return { jd, addr, intro };
+        });
+        if (detail.jd) jdText = detail.jd;
+        if (detail.intro) c.company_intro = detail.intro;
+        if (detail.addr && !/职能类别/.test(detail.addr)) workAddress = detail.addr;
       }
 
       const item = {
@@ -214,7 +218,7 @@ try {
     keywordStats.push({ keyword, scanned: cards.length, collected: kwCollected, earlyStopped });
     if (handedOff) break;
     if (sIdx < searches.length - 1) {
-      await page.waitForTimeout(randDelay(1200, 2000));
+      await page.waitForTimeout(randDelay(minDelay, maxDelay));
     }
   }
 } finally {

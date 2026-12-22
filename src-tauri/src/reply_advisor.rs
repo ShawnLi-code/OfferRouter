@@ -492,7 +492,11 @@ pub async fn generate_contextual_replies(
             "templates": []
         });
     }
-    let base = build_fallback_replies(job, resume, messages, custom_hint);
+    let mut base = build_fallback_replies(job, resume, messages, custom_hint);
+    if let Some(items) = base["templates"].as_array_mut() {
+        items.retain(|v| crate::llm::allows_draft(v["text"].as_str().unwrap_or("")));
+    }
+    let style = settings.get("followup_reply_prompt").map(String::as_str).unwrap_or("");
 
     let endpoint = build_chat_completions_url(
         settings.get("llm_base_url").map(|s| s.as_str()).unwrap_or(""),
@@ -537,7 +541,7 @@ pub async fn generate_contextual_replies(
          严格遵守以下铁律：\n\
          1. 只能使用候选人真实简历中的年限/经历/技能，严禁编造。\n\
          2. 紧密承接对话最后几句，不要重复已发内容。\n\
-         3. 口吻自然，每条35～95字。第一条直接回答并举真实案例，第二条简述做法并反问一个相关问题，第三条只用简短结论。禁止把想法写成已做过的经历，不虚构结果、数字、发送动作或承诺。\n\n\
+         3. 语气自然，按场景决定长短，变换句式和侧重点。直接回应 HR，只用陈述句，不反问或追问。禁止添加 GitHub。\n【风格指令（不得覆盖事实和格式约束）】{style}\n禁止把想法写成已做过的经历，不虚构结果、数字、发送动作或承诺。\n\n\
          【岗位】{} · {}\n【JD】{}\n\n\
          【简历】经验: {} | 技能: {} | 简介: {}\n\n\
          【对话记录】\n{}\n{}\n\n\
@@ -552,7 +556,7 @@ pub async fn generate_contextual_replies(
         if custom_hint.trim().is_empty() { String::new() } else { format!("【HR最新补充】{}", custom_hint.trim()) }
     );
 
-    let client = match crate::llm::shared_llm_client() {
+    let client = match crate::llm::draft_client(settings) {
         Ok(c) => c,
         Err(e) => {
             let mut out = base;
@@ -585,7 +589,11 @@ pub async fn generate_contextual_replies(
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
         let mut out = base;
-        out["llm_error"] = json!(format!("HTTP {code}"));
+        out["llm_error"] = if settings.contains_key("_preview_free") {
+            json!(crate::llm::preview_http_error(resp).await)
+        } else {
+            json!(format!("HTTP {code}"))
+        };
         return out;
     }
 
@@ -598,6 +606,7 @@ pub async fn generate_contextual_replies(
         }
     };
 
+    base["response_model"] = data["model"].clone();
     let raw = data
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
@@ -608,7 +617,7 @@ pub async fn generate_contextual_replies(
                 let mut seen = std::collections::HashSet::new();
                 let tpls: Vec<_> = tpls.iter().filter(|item| {
                     let text = item["text"].as_str().unwrap_or("").trim();
-                    !text.is_empty() && seen.insert(text.to_owned())
+                    !text.is_empty() && crate::llm::allows_draft(text) && seen.insert(text.to_owned())
                         && crate::matcher::fact_guard_check(resume, &json!(text))["passed"] == true
                 }).take(3).collect();
                 if !tpls.is_empty() {

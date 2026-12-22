@@ -300,6 +300,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn draft_settings(dir: &Path) -> Result<HashMap<String, String>, String> {
+        let conn = rusqlite::Connection::open_with_flags(
+            dir.join("router.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ).map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare("SELECT key,value FROM settings WHERE key IN
+            ('llm_base_url','llm_api_key','llm_model','greeting_prompt','followup_reply_prompt')")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |row| {
+            let key: String = row.get(0)?;
+            let value = protected_settings::decode(&key, row.get(1)?);
+            Ok((key, value))
+        }).map_err(|e| e.to_string())?;
+        rows.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())
+    }
+
     pub fn open_in_dir(dir: &Path) -> Result<Self, String> {
         Self::open_at(dir.to_path_buf(), dir.join("router.db"))
     }

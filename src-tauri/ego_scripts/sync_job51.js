@@ -12,35 +12,35 @@ try {
   await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
   await page.waitForTimeout(randDelay(1800, 2600));
 
-  const authCheck = await page.evaluate(() => {
-    const url = location.href;
-    const body = (document.body?.innerText || "").slice(0, 800);
-    const isLogin = /login\.51job\.com|passport/i.test(url) || /密码登录|短信登录|扫码登录|立即登录/.test(body);
-    const isVerify = /滑动验证|安全验证|拖动滑块|阿里云|访问验证|点击完成验证/.test(body);
-    return { isLogin, isVerify, url };
-  });
+  async function stopOnAuth() {
+    const authCheck = await page.evaluate(() => {
+      const url = location.href;
+      const body = (document.body?.innerText || "").slice(0, 800);
+      const isLogin = /login\.51job\.com|passport/i.test(url) || /密码登录|短信登录|扫码登录|立即登录/.test(body);
+      const isVerify = /滑动验证|安全验证|拖动滑块|访问验证|点击完成验证/.test(body) || /^(?:阿里云.*安全验证|waf(?: challenge|拦截))/i.test(document.title);
+      return { isLogin, isVerify, url };
+    });
 
-  if (authCheck.isLogin || authCheck.isVerify) {
-    const status = authCheck.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED";
-    if (handOffOnVerify) {
-      if (typeof __orDisableResourceBlock === "function") {
-        await __orDisableResourceBlock(page);
-        await page.reload({ waitUntil: "domcontentloaded", timeout: 15000 }).catch(() => {});
+    if (authCheck.isLogin || authCheck.isVerify) {
+      const status = authCheck.isVerify ? "VERIFICATION_REQUIRED" : "AUTH_EXPIRED";
+      if (handOffOnVerify) {
+        if (typeof __orDisableResourceBlock === "function") {
+          await __orDisableResourceBlock(page);
+        }
+        handedOff = true;
+        await task.handOff().catch(() => {});
       }
-      handedOff = true;
-      await task.handOff();
-    } else {
-      await task.finish({ keep: [] }).catch(() => {});
+      console.log("RESULT_JSON:" + JSON.stringify({
+        status,
+        taskSpaceId: handOffOnVerify ? task.spaceId : null,
+        url: authCheck.url,
+        items: [],
+        message: authCheck.isVerify ? "前程无忧 51job 触发安全验证，已单平台熔断" : "前程无忧 51job 登录态失效，请重新登录 Ego Profile 1",
+      }));
+      return true;
     }
-    console.log("RESULT_JSON:" + JSON.stringify({
-      status,
-      taskSpaceId: handOffOnVerify ? task.spaceId : null,
-      url: authCheck.url,
-      items: [],
-      message: authCheck.isVerify ? "前程无忧 51job 触发安全验证，已单平台熔断" : "前程无忧 51job 登录态失效，请重新登录 Ego Profile 1",
-    }));
-    process.exit(0);
   }
+  if (await stopOnAuth()) return;
 
   const applyItems = await page.evaluate(() => {
     const rows = [...document.querySelectorAll(".apox .e, .apply-list .item, [class*='apply'] [class*='item'], .el-card, li")];
@@ -77,36 +77,33 @@ try {
     return out;
   });
 
-  let chatItems = [];
-  try {
-    await page.goto("https://we.51job.com/pc/my/chat", { waitUntil: "domcontentloaded", timeout: 20000 });
-    await page.waitForTimeout(randDelay(1500, 2200));
-    chatItems = await page.evaluate(() => {
-      const nodes = [...document.querySelectorAll("[class*='chat-item'], [class*='session-item'], [class*='contact-item']")];
-      const out = [];
-      for (const el of nodes.slice(0, 40)) {
-        const text = (el.innerText || "").trim();
-        if (!text) continue;
-        const lines = text.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-        const unreadEl = el.querySelector("[class*='unread'], [class*='badge'], [class*='dot']");
-        const unreadNum = Number((unreadEl?.innerText || "").replace(/[^\d]/g, "") || 0);
-        out.push({
-          source: "chat",
-          job_id: "",
-          company_name: (el.querySelector("[class*='company']")?.innerText || lines[1] || lines[0] || "").trim(),
-          job_title: (el.querySelector("[class*='job'], [class*='pos']")?.innerText || "").trim(),
-          recruiter_name: (el.querySelector("[class*='name']")?.innerText || lines[0] || "").trim(),
-          last_msg: (el.querySelector("[class*='msg'], [class*='last']")?.innerText || lines[lines.length - 1] || "").trim().slice(0, 200),
-          unread_count: unreadNum,
-          stage_text: unreadNum > 0 ? "HR回复" : "沟通中",
-          job_url: "https://we.51job.com/pc/my/chat",
-        });
-      }
-      return out;
-    });
-  } catch {}
+  await page.goto("https://we.51job.com/pc/my/chat", { waitUntil: "domcontentloaded", timeout: 20000 });
+  await page.waitForTimeout(randDelay(1500, 2200));
+  if (await stopOnAuth()) return;
+  const chatItems = await page.evaluate(() => {
+    const nodes = [...document.querySelectorAll("[class*='chat-item'], [class*='session-item'], [class*='contact-item']")];
+    const out = [];
+    for (const el of nodes.slice(0, 40)) {
+      const text = (el.innerText || "").trim();
+      if (!text) continue;
+      const lines = text.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      const unreadEl = el.querySelector("[class*='unread'], [class*='badge'], [class*='dot']");
+      const unreadNum = Number((unreadEl?.innerText || "").replace(/[^\d]/g, "") || 0);
+      out.push({
+        source: "chat",
+        job_id: "",
+        company_name: (el.querySelector("[class*='company']")?.innerText || lines[1] || lines[0] || "").trim(),
+        job_title: (el.querySelector("[class*='job'], [class*='pos']")?.innerText || "").trim(),
+        recruiter_name: (el.querySelector("[class*='name']")?.innerText || lines[0] || "").trim(),
+        last_msg: (el.querySelector("[class*='msg'], [class*='last']")?.innerText || lines[lines.length - 1] || "").trim().slice(0, 200),
+        unread_count: unreadNum,
+        stage_text: unreadNum > 0 ? "HR回复" : "沟通中",
+        job_url: "https://we.51job.com/pc/my/chat",
+      });
+    }
+    return out;
+  });
 
-  await task.finish({ keep: [] });
   console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", items: [...applyItems, ...chatItems] }));
 } finally {
   if (!handedOff) {

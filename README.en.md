@@ -1,6 +1,6 @@
 > Chinese version: [README.md](README.md)
 
-> **AI integration** · Download the separate `OfferRouter-AI-*.tar.gz` for your platform from [Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest). Extract it and run `offerrouter list` for all 56 operations or `offerrouter mcp` for stdio. Set `OFFERROUTER_DATA_DIR` to an absolute directory. MCP exposes health by default. Enable individual tools with `OFFERROUTER_TOOLS=jobs,job,search`. Standard delivery and messaging require interactive confirmation. On Windows, the optional chat_batch tool can verify a scoped approval from the account owner’s chat. [Configuration examples](AI.md)
+> **AI integration** · Download the separate `OfferRouter-AI-*.tar.gz` for your platform from [Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest). Extract it and run `offerrouter list` for all 61 operations. CLI and stdio MCP share the same tools. With an absolute OFFERROUTER_DATA_DIR, trusted clients can send messages and change data without a confirmation dialog. Restrict access with OFFERROUTER_TOOLS. [Configuration examples](AI.md)
 
 <div align="center">
 

@@ -409,10 +409,14 @@ async fn enrich_stored_job(
     run_web_search: bool,
     force_intel_refresh: bool,
     scope: &str,
+    style: Option<&str>,
 ) -> Result<Value, String> {
     let total_started = std::time::Instant::now();
     let eff_scope = normalize_ai_scope(Some(scope));
-    let settings = state.db.get_settings();
+    let mut settings = state.db.get_settings();
+    if let Some(style) = style {
+        settings.insert("greeting_prompt".into(), style.into());
+    }
     if !is_llm_configured(&settings) {
         return Err("请先在设置中配置 AI 模型".to_string());
     }
@@ -973,7 +977,7 @@ async fn score_and_store_job(
         _ => false,
     };
     if is_pass && llm_ready && (use_llm || (is_new && should_auto_enrich)) {
-        match enrich_stored_job(state, &stored, false, false, "all").await {
+        match enrich_stored_job(state, &stored, false, false, "all", None).await {
             Ok(enriched) => stored = enriched,
             Err(e) => state.log_event(&format!("AI 深度分析未完成：{e}"), "warn"),
         }
@@ -1503,7 +1507,9 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
             state.log_event("⚠️ 牛客网今日已熔断，跳过牛客巡检", "warn");
             continue;
         }
-        runnable_platforms.push(p.clone());
+        if !runnable_platforms.contains(p) {
+            runnable_platforms.push(p.clone());
+        }
     }
     if runnable_platforms.is_empty() {
         return Err(format!("所选巡检渠道均已触发当日防封熔断（{profile_id}），请先解除熔断或切换渠道"));
@@ -1580,6 +1586,8 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
 
     let kw_count = (keywords.len() as u64).max(1);
     let timeout_secs = (((max_per_kw as u64) + 5) * 22 * kw_count) + 120;
+    let job51_min = settings.get("delay_min_ms").and_then(|s| s.parse::<u64>().ok()).unwrap_or(4500).clamp(3000, 20000);
+    let job51_max = settings.get("delay_max_ms").and_then(|s| s.parse::<u64>().ok()).unwrap_or(8500).clamp(4000, 30000).max(job51_min);
     let total_kw_len = keywords.len();
     let default_kw = keywords.first().cloned().unwrap_or_default();
 
@@ -1657,6 +1665,8 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                     )
                 };
 
+                let (min_delay, max_delay) = if plat == "job51" { (job51_min, job51_max) } else { (4500, 8500) };
+                let timeout_secs = timeout_secs + (max_delay.saturating_sub(8500) + 999) / 1000 * (max_per_kw as u64 + 1) * kw_count;
                 let args = json!({
                     "profileId": prof,
                     "searches": searches,
@@ -1670,8 +1680,8 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                     "customExcludeKeywords": custom_exclude,
                     "targetCityName": target_city_name.trim_end_matches('市'),
                     "safeMax": max_per_kw,
-                    "safeMinDelay": 4500,
-                    "safeMaxDelay": 8500,
+                    "safeMinDelay": min_delay,
+                    "safeMaxDelay": max_delay,
                     "maxClickBudget": (max_per_kw + 5).min(45),
                     "earlyStopKnownStreak": 15,
                     "minHrActive": min_hr_active,
@@ -3312,7 +3322,7 @@ pub async fn dispatch(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let scope = normalize_ai_scope(body.get("scope").and_then(|v| v.as_str()));
-            return match enrich_stored_job(&state, &job, run_web_search, force_intel_refresh, scope).await {
+            return match enrich_stored_job(&state, &job, run_web_search, force_intel_refresh, scope, body.get("stylePrompt").and_then(Value::as_str)).await {
                 Ok(updated) => ApiResponse::ok(json!({
                     "ok": true,
                     "scope": scope,
@@ -3481,6 +3491,10 @@ pub async fn dispatch(
             let next_st = if has_hr && matches!(jstatus, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
             let updated_job = state.db.update_job_chat_snapshot(id, &json!(msgs), 0, "", next_st).ok().flatten().unwrap_or(job);
             let advice_started = std::time::Instant::now();
+            let mut settings = settings;
+            if let Some(style) = body.get("stylePrompt").and_then(Value::as_str) {
+                settings.insert("followup_reply_prompt".into(), style.into());
+            }
             let mut advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
             let last_hr_text = msgs
                 .iter()
@@ -3525,6 +3539,10 @@ pub async fn dispatch(
                 .cloned()
                 .unwrap_or_else(|| job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default());
             let advice_started = std::time::Instant::now();
+            let mut settings = settings;
+            if let Some(style) = body.get("stylePrompt").and_then(Value::as_str) {
+                settings.insert("followup_reply_prompt".into(), style.into());
+            }
             let mut advice = generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
             let last_hr_text = msgs
                 .iter()
@@ -3553,6 +3571,7 @@ pub async fn dispatch(
             let Some(job) = state.db.get_job_by_id(id) else {
                 return ApiResponse::err(404, "岗位不存在");
             };
+            if job["platform"]!="boss"{return ApiResponse::err(409,"请使用对应平台的已有会话入口")}
             let reply_text = body.get("replyText").and_then(|v| v.as_str()).unwrap_or("").trim();
             let send_img = body.get("sendImageResume").and_then(|v| v.as_bool()).unwrap_or(false);
             if reply_text.is_empty() && !send_img {
@@ -3561,6 +3580,12 @@ pub async fn dispatch(
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
             let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
+            if state.db.get_tracks().iter().any(|t|t["profile_id"]==pid && t["breaker_active"]==true){
+                return ApiResponse::err(429,"账号熔断中");
+            }
+            if !reply_text.is_empty() && job["chat_messages"].as_array().is_some_and(|items|items.iter().any(|m|m["sender"]=="ME" && m["text"]==reply_text)){
+                return ApiResponse::err(409,"已有同文回复，请核对历史");
+            }
             let img_meta = state.db.get_resume_image_meta();
             let img_exists = img_meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
             let img_path = img_meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("").replace('\\', "/");
@@ -3599,6 +3624,9 @@ pub async fn dispatch(
             let hhmm = chrono::Local::now().format("%H:%M").to_string();
             let img_sent = send_res.get("imageSent").and_then(|v| v.as_bool()).unwrap_or(false);
             let txt_sent = send_res.get("textSent").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !img_sent && !txt_sent {
+                return ApiResponse::accepted(json!({"ok":false,"delivery":send_res,"status":"STOPPED"}));
+            }
             if img_sent {
                 prev_msgs.push(json!({ "sender": "ME", "time": hhmm, "kind": "image", "text": "[图片简历]", "imageUrl": "/api/resume-image" }));
             }
@@ -3635,6 +3663,9 @@ pub async fn dispatch(
                 "status": if txt_sent || img_sent { "DELIVERED" } else { "PREPARED" },
                 "detail": send_res.get("message").and_then(|v| v.as_str()).unwrap_or("已发送连续跟进回复"),
             }));
+            if (!reply_text.is_empty() && !txt_sent) || (send_img && !img_sent) {
+                return ApiResponse::accepted(json!({"ok":false,"delivery":send_res,"status":"PARTIAL"}));
+            }
             let resume = state.db.get_primary_resume();
             let advice = generate_contextual_replies(&updated_job, &resume, &prev_msgs, &settings, "").await;
             return ApiResponse::ok(json!({
@@ -3736,7 +3767,7 @@ pub async fn dispatch(
             if strict_batch {
                 let target = &body["batchTarget"];
                 if ["company_name","job_title","job_url","platform"].iter().any(|k| target[*k]!=job[*k])
-                    || job["status"]!=(if continuing {"PREPARED"}else{"NEW"}) || body["profileId"]!="Profile 1" {
+                    || job["status"]!=(if continuing {"PREPARED"}else{"NEW"}) || !body["profileId"].as_str().is_some_and(|v|!v.trim().is_empty()) {
                     return ApiResponse::err(409,"批次目标发生变化");
                 }
             }
@@ -3782,6 +3813,9 @@ pub async fn dispatch(
                 }));
             }
 
+            if strict_batch && cur_plat!="boss" && !state.db.get_platform_sync_states().iter().any(|s|s["platform"]==cur_plat && s["profile_id"]==pid) && pid!=DEFAULT_PROFILE_ID {
+                return ApiResponse::err(409,"平台账号配置未核实");
+            }
             if strict_batch && cur_plat=="boss" && active_tr["profile_id"]!=pid {
                 return ApiResponse::err(409,"当前投递账号不匹配");
             }
@@ -3876,6 +3910,7 @@ pub async fn dispatch(
                         "targetUrl": jurl,
                         "strictBatch": strict_batch,
                         "chatGuard":body["chatGuard"],
+                        "batchTarget":body["batchTarget"],
                         "autoSend": auto_send,
                     }),
                     80,
@@ -3892,6 +3927,7 @@ pub async fn dispatch(
                 };
                 let d_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "PREPARED_HANDOFF" }));
                 let d_status = d_res.get("status").and_then(|v| v.as_str()).unwrap_or("PREPARED_HANDOFF");
+                let verified_apply = d_res["applied"]==true;
                 if d_status == "VERIFICATION_REQUIRED" {
                     let _ = state.db.update_platform_sync_state(cur_plat, &json!({
                         "status": "VERIFICATION_REQUIRED",
@@ -3899,11 +3935,14 @@ pub async fn dispatch(
                         "breaker_reason": format!("{plat_cn}投递时触发登录或安全验证"),
                     }));
                     state.emit_event("verification", d_res.clone());
-                    let mut out = d_res;
-                    out["state"] = build_state_payload(&state);
-                    return ApiResponse::accepted(out);
+                    if !verified_apply {
+                        let mut out = d_res;
+                        out["state"] = build_state_payload(&state);
+                        return ApiResponse::accepted(out);
+                    }
                 }
-                let is_sent = matches!(d_status, "SENT" | "ALREADY_CONTACTED");
+                let is_sent = verified_apply || (!strict_batch && d_status=="SENT");
+                let greeted = d_res["textSent"]==true;
                 let mut patch = Map::new();
                 patch.insert("assigned_profile_id".into(), json!(pid));
                 if is_sent {
@@ -3911,6 +3950,9 @@ pub async fn dispatch(
                         patch.insert("status".into(), json!("DELIVERED"));
                     }
                     patch.insert("platform_stage".into(), json!("已投递"));
+                } else if strict_batch && greeted {
+                    patch.insert("status".into(), json!("PREPARED"));
+                    patch.insert("platform_stage".into(), json!("已首招呼，未投简历"));
                 } else if !matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW") {
                     patch.insert("status".into(), json!("PREPARED"));
                 }
@@ -3918,10 +3960,11 @@ pub async fn dispatch(
                 let _ = state.db.insert_delivery_log(&json!({
                     "job_id": id, "company_name": cname, "job_title": jtitle, "track_key": "A", "profile_id": pid,
                     "platform": cur_plat,
-                    "action": if is_sent { action_code } else { "PREFILL_HANDOFF" },
-                    "text_sent": is_sent, "image_sent": false, "image_status": "NONE",
+                    "action": if is_sent { action_code } else if greeted {"FIRST_GREETING"} else { "PREFILL_HANDOFF" },
+                    "greeting_text": if greeted {&body["greetingText"]}else{&Value::Null},
+                    "text_sent": greeted, "image_sent": false, "image_status": "NONE",
                     "status": if is_sent { "DELIVERED" } else { "PREPARED" },
-                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("渠道投递"),
+                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or(d_status),
                 }));
                 return ApiResponse::ok(json!({
                     "ok": true, "delivery": d_res, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state),

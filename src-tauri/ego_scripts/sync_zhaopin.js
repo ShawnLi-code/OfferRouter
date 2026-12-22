@@ -29,8 +29,6 @@ try {
       }
       handedOff = true;
       await task.handOff();
-    } else {
-      await task.finish({ keep: [] }).catch(() => {});
     }
     console.log("RESULT_JSON:" + JSON.stringify({
       status,
@@ -39,7 +37,7 @@ try {
       items: [],
       message: authCheck.isVerify ? "智联招聘触发安全验证，已单平台熔断" : "智联招聘登录态失效，请重新登录 Ego Profile 1",
     }));
-    process.exit(0);
+    return;
   }
 
   const imItems = await page.evaluate(() => {
@@ -122,7 +120,6 @@ try {
     if (detail.text) item.last_msg = detail.text;
   }
 
-  await task.finish({ keep: [] });
   console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", items: imItems }));
 } finally {
   if (!handedOff) {

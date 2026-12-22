@@ -290,7 +290,7 @@ fn test_company_report_raw_llm_rubric_and_greeting_guard() {
         "match_reason": "职责与自动化测试经历高度对应",
         "matched_points": ["接口自动化"],
         "gap_points": ["团队规模待确认"],
-        "greeting": "你好，我想应聘自动化测试工程师，在星云科技做Python自动化测试3年，方便了解下团队目前的业务方向吗？",
+        "greeting": "你好，我想应聘自动化测试工程师，在星云科技做Python自动化测试3年，期待进一步交流。",
         "probe_questions": ["团队目前几位测试？", "双休和加班情况如何？", "接口自动化占比多少？"],
         "company_report": {
             "generated_by": "llm",
@@ -308,6 +308,11 @@ fn test_company_report_raw_llm_rubric_and_greeting_guard() {
     let parsed = crate::llm::parse_enrichment_content(&base.to_string(), &resume, "mock-model")
         .expect("valid enrichment payload");
     assert_eq!(parsed["match_score"], 72);
+    let mut question = base.clone();
+    question["greeting"] = json!("你好，我想应聘自动化测试工程师，在星云科技做Python自动化测试3年，方便了解下团队目前的业务方向吗？");
+    let rejected = crate::llm::parse_enrichment_content(&question.to_string(), &resume, "mock-model").unwrap();
+    assert_eq!(rejected["greeting_fact_guard"]["passed"], false);
+    assert_eq!(rejected["greeting"], "");
     assert_eq!(parsed["greeting_fact_guard"]["passed"], true);
     assert!(!parsed["greeting"].as_str().unwrap().is_empty());
     assert_eq!(parsed["company_report"]["business"], "未知（未查到公开披露）");

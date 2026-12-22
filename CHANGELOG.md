@@ -4,6 +4,14 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.4] - 2026-12-22
+
+### Changed
+- 本地 CLI 和 MCP 统一提供 61 个操作。指定绝对数据目录后默认开放全部操作，包括发送、清理和修改设置。请仅连接受信客户端，可使用 OFFERROUTER_TOOLS 缩小范围。
+- 批量投递默认预览，执行授权由对话层管理。取消 Windows 确认弹窗、终端复述和每批 9 岗限制，保留去重、风险暂停与平台验证。
+- 新增已选会话读取、文字和简历附件操作、漏斗统计及能力查询。会话操作依赖平台可验证的页面信息和控件，无法确认时停止。
+- 支持 Magpie group/free 拟稿与模型配置。路由及费用取决于网关配置，组名不保证零消耗。
+
 ## [1.2.3] - 2026-12-22
 
 ### Added

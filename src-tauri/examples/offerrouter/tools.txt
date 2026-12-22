@@ -5,33 +5,33 @@ state GET state read 桌面状态含个人资料
 jobs GET state read 岗位列表，默认50条最多200条 page limit
 export GET export read 导出业务记录
 update_check GET update/check act 检查更新
-update_apply POST update/apply manual 安装官方更新
-open_url POST system/open-url manual 打开HTTPS网址 url!
-preset POST profile/apply-preset manual 应用求职模板 job_profile_preset! *
-settings POST settings manual 修改非凭据设置 *
+update_apply POST update/apply act 安装官方更新
+open_url POST system/open-url act 打开HTTPS网址 url!
+preset POST profile/apply-preset act 应用求职模板 job_profile_preset! *
+settings POST settings act 修改非凭据设置 *
 models POST settings/fetch-models act 查询已配置模型
 llm_test POST settings/test-llm act 测试已配置模型
 blacklist GET blacklist read 黑名单
 block POST blacklist act 加入黑名单 text! reason
-unblock DELETE blacklist/:id manual 移出黑名单 id!
-swap POST tracks/swap manual 交换账号
-sync_phones POST tracks/sync-phones manual 同步账号手机
-track POST tracks/:track manual 更新账号 track! *
-track_reset POST tracks/:track/clear-breaker manual 解除账号熔断 track!
-resume_sync POST resumes/:track/sync manual 同步在线简历 track! profileId
-resume_save POST resumes/:track manual 保存简历 track! *
+unblock DELETE blacklist/:id act 移出黑名单 id!
+swap POST tracks/swap act 交换账号
+sync_phones POST tracks/sync-phones act 同步账号手机
+track POST tracks/:track act 更新账号 track! *
+track_reset POST tracks/:track/clear-breaker act 解除账号熔断 track!
+resume_sync POST resumes/:track/sync act 同步在线简历 track! profileId
+resume_save POST resumes/:track act 保存简历 track! *
 resume_image GET resume-image-data read 获取简历图片
-resume_upload POST resume-assets/upload manual 上传简历 filename! dataBase64!
-resume_generate POST resume-assets/generate-from-online manual 生成图片简历
+resume_upload POST resume-assets/upload act 上传简历 filename! dataBase64!
+resume_generate POST resume-assets/generate-from-online act 生成图片简历
 import_jobs POST jobs/import act 导入岗位 jobs! runWebSearch useLlm
 scrape POST jobs/scrape act BOSS单词采集入库 query! city maxJobs profileId skipExisting minHrActive
 search POST jobs/patrol act 五平台多词巡检入库，返回统计，列表另调jobs keywords! platforms! city! maxPerKeyword profileId minHrActive
 reevaluate POST jobs/re-evaluate-all act 重评全部岗位
-purge POST jobs/purge-filtered manual 清除已过滤岗位
+purge POST jobs/purge-filtered act 清除已过滤岗位
 favorite POST jobs/batch-favorite act 批量收藏 jobIds! is_favorite
 commutes POST jobs/enrich-commute act 批量通勤 jobIds home_address home_city force fetchMissingAddress
 platforms GET platforms/status read 渠道状态
-platform_reset POST platforms/:platform/clear-breaker manual 解除渠道熔断 platform!
+platform_reset POST platforms/:platform/clear-breaker act 解除渠道熔断 platform!
 events GET sync-events read 同步事件 platform unnotified limit
 ack POST sync-events/ack act 确认事件 eventIds!
 sync POST deliveries/sync-platforms act 同步多渠道进度 platforms! profileId
@@ -41,15 +41,15 @@ edit PATCH jobs/:id act 更新岗位 id! status notes is_favorite manual_track c
 commute POST jobs/:id/commute act 通勤分析 id! home_address home_city forceAddress
 filter POST jobs/:id/override-filter act 人工过滤或放行 id! filter_status! filter_reason
 intel POST jobs/:id/intel act 企业背调 id!
-enrich POST jobs/:id/ai-enrich act AI补全 id! runWebSearch forceIntelRefresh scope
+enrich POST jobs/:id/ai-enrich act AI补全 id! runWebSearch forceIntelRefresh scope stylePrompt
 evaluate POST jobs/:id/evaluate act 匹配评分 id! useLlm
-chrome POST jobs/:id/open-chrome manual 用Chrome打开岗位 id!
-open POST jobs/:id/open manual 打开岗位 id! profileId
+chrome POST jobs/:id/open-chrome act 用Chrome打开岗位 id!
+open POST jobs/:id/open act 打开岗位 id! profileId
 pdf POST jobs/:id/pdf act 生成PDF id!
 chat_sync POST jobs/:id/chat/sync act 同步聊天 id! profileId customHint
-suggest POST jobs/:id/chat/suggest act 建议回复 id! customHint messages
-send POST jobs/:id/chat/send manual 单次发送回复 id! replyText! sendImageResume profileId
+suggest POST jobs/:id/chat/suggest act 建议回复 id! customHint messages stylePrompt
+send POST jobs/:id/chat/send act BOSS回复 id! replyText sendImageResume profileId
 official POST jobs/:id/official-contact act 官网联系方式 id! profileId
-deliver POST jobs/:id/deliver manual 单次投递 id! profileId greetingText autoSend sendImageResume onlySendImage platformStage
-finish POST ego/spaces/:id/finish manual 关闭任务空间 id!
+deliver POST jobs/:id/deliver act 单次投递 id! profileId greetingText autoSend sendImageResume onlySendImage platformStage
+finish POST ego/spaces/:id/finish act 关闭任务空间 id!
 cancel POST tasks/cancel act 取消本进程任务
