@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-22
+
+### Added
+- 岗位列表支持按北京时间筛选日期和自定义区间。全文搜索覆盖完整职位描述、公司、客户和地址。
+- 分开展示公司和客户信息，统一顶部筛选栏与「重置」按钮的样式。
+
+### Fixed
+- 改进猎聘巡检诊断和各平台结果统计。Windows 使用当前用户的系统保护机制保存新写入的模型和高德密钥。
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

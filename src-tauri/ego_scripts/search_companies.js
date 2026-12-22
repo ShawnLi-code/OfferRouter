@@ -67,15 +67,19 @@ try {
     const r3 = await queryBaidu(q3);
     if (r3.blocked) { results[name] = { query: q3, blocked: true }; break; }
 
+    const teamQuery = '"' + (registeredName || name) + '" (创始人 OR 研发团队 OR 测试团队 OR 产品交付 OR 投资机构)';
+    const team = await queryBaidu(teamQuery);
     results[name] = {
-      query: `${q1} || ${q2} || ${q3}`,
+      teamSearchBlocked: Boolean(team.blocked),
+      query: `${q1} || ${q2} || ${q3} || ${teamQuery}`,
       blocked: false,
       registeredName,
       creditItems: r1.items,
       bizItems: r2.items,
       repItems: r3.items,
-      bgItems: [],
+      bgItems: team.blocked ? [] : (team.items || []).slice(0, 2),
     };
+    if (team.blocked) break;
     if (i < companies.length - 1) {
       await page.waitForTimeout(randDelay(1200, 2000));
     }

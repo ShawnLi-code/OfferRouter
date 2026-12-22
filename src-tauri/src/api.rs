@@ -1,3 +1,5 @@
+#[path = "patrol_result.rs"]
+mod patrol_result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -8,7 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::commute::calc_amap_commute_for_jobs;
+use crate::commute::{calc_amap_commute_for_jobs, commute_city, commute_skip};
 use crate::db::{
     now_iso, normalize_company_name, today_date_str, Database, JobFilter, DEFAULT_DAILY_LIMIT,
     DEFAULT_FOLLOWUP_PROMPT, DEFAULT_PROFILE_ID, PLATFORM_DEFS,
@@ -258,7 +260,20 @@ fn is_likely_outsource_job(job: &Value) -> bool {
     od_re.is_match(&cleaned)
 }
 
+fn commute_for_display(settings: &std::collections::HashMap<String, String>, job: &Value) -> Value {
+    let home = settings.get("home_city").map(String::as_str).unwrap_or("");
+    if let Some(skip) = commute_skip(home, job) { return skip; }
+    let comm = &job["commute"];
+    if matches!(comm["status"].as_str(), Some("CROSS_CITY" | "CITY_UNKNOWN"))
+        || (comm["status"] == "DONE" && (comm["home_address"].as_str() != settings.get("home_address").map(String::as_str)
+            || comm["home_city"].as_str() != Some(commute_city(home).as_str()))) {
+        return json!({});
+    }
+    comm.clone()
+}
+
 fn hydrate_job_detail(state: &AppState, mut job: Value) -> Value {
+    job["commute"] = commute_for_display(&state.db.get_settings(), &job);
     let cname = job
         .get("company_name")
         .and_then(|v| v.as_str())
@@ -376,6 +391,16 @@ fn finalize_company_report_into_intel(
     });
     let _ = state.db.upsert_company_intel(intel);
     (report, sources_count)
+}
+
+fn store_assessment(fields: &mut Map<String, Value>, scope: &str, result: &Value) {
+    let name = if scope == "analysis" { "岗位匹配分（独立分析）" } else { "综合推荐分（综合分析）" };
+    fields.insert("score_scope".into(), json!(scope));
+    fields.insert(format!("{scope}_assessment"), json!({
+        "name":name, "score":result["match_score"], "rubric":result["rubric"],
+        "ratings":result["ratings"], "deductions":result["deductions"], "reason":result["match_reason"],
+        "gaps":result["gap_points"], "verdict":result["match_verdict"], "updated_at":now_iso()
+    }));
 }
 
 async fn enrich_stored_job(
@@ -610,12 +635,14 @@ async fn enrich_stored_job(
             };
             fresh_match.insert("rule_score".to_string(), json!(baseline));
         }
+        store_assessment(&mut fresh_match, "analysis", &llm_res);
         fresh_match.insert("ai_enriched".to_string(), json!(true));
         if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
             fresh_match.insert("ai_score".to_string(), json!(sc));
         }
         fresh_match.insert("ai_match_reason".to_string(), llm_res.get("match_reason").cloned().unwrap_or(json!("")));
         fresh_match.insert("ai_verdict".to_string(), llm_res.get("match_verdict").cloned().unwrap_or(json!("")));
+        fresh_match.insert("ai_interview_questions".to_string(), llm_res["interview_questions"].clone());
         fresh_match.insert("ai_probe_questions".to_string(), llm_res.get("probe_questions").cloned().unwrap_or(json!([])));
         fresh_match.insert("matched_points".to_string(), matched_pts.clone());
         fresh_match.insert("ai_hits".to_string(), matched_pts);
@@ -685,6 +712,13 @@ async fn enrich_stored_job(
         total_elapsed_ms,
     );
 
+    // Independent analysis may have completed during the combined request.
+    if let Some(fresh) = state.db.get_job_by_id(job_id) {
+        if let Some(prior) = fresh.pointer("/match/analysis_assessment") {
+            match_obj.insert("analysis_assessment".into(), prior.clone());
+        }
+    }
+    store_assessment(&mut match_obj, "all", &llm_res);
     match_obj.insert("ai_enriched".to_string(), json!(true));
     if let Some(sc) = llm_res.get("match_score").and_then(|v| v.as_i64()) {
         match_obj.insert("ai_score".to_string(), json!(sc));
@@ -697,6 +731,7 @@ async fn enrich_stored_job(
         "ai_verdict".to_string(),
         llm_res.get("match_verdict").cloned().unwrap_or(json!("")),
     );
+    match_obj.insert("ai_interview_questions".to_string(), llm_res["interview_questions"].clone());
     match_obj.insert(
         "ai_probe_questions".to_string(),
         llm_res.get("probe_questions").cloned().unwrap_or(json!([])),
@@ -747,10 +782,9 @@ async fn enrich_stored_job(
         "match_score".into(),
         llm_res.get("match_score").cloned().unwrap_or(json!(job.get("match_score").cloned().unwrap_or(json!(0)))),
     );
-    patch.insert(
-        "custom_greeting".into(),
-        llm_res.get("greeting").cloned().unwrap_or(json!("")),
-    );
+    if !greeting_out.is_empty() {
+        patch.insert("custom_greeting".into(), json!(greeting_out));
+    }
     patch.insert("match".into(), Value::Object(match_obj));
     patch.insert(
         "intel_summary".into(),
@@ -863,12 +897,16 @@ async fn score_and_store_job(
         == Some(true)
     {
         for key in [
+            "score_scope",
+            "analysis_assessment",
+            "all_assessment",
             "rule_score",
             "ai_enriched",
             "ai_score",
             "ai_match_reason",
             "ai_verdict",
             "ai_probe_questions",
+            "ai_interview_questions",
             "matched_points",
             "gap_points",
             "ai_rubric",
@@ -890,6 +928,10 @@ async fn score_and_store_job(
                 picked_match[key] = value.clone();
             }
         }
+    }
+    if let Some(score) = picked_match["ai_score"].as_i64() {
+        picked_match["rule_score"] = to_save["match_score"].clone();
+        to_save["match_score"] = json!(score);
     }
     to_save["match"] = picked_match;
     to_save["tailored_resume"] = match_res.get("tailored_resume").cloned().unwrap_or(json!({}));
@@ -1004,7 +1046,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
             let jtitle = j.get("job_title").and_then(|v| v.as_str()).unwrap_or("");
             let jd_text = j.get("jd_text").and_then(|v| v.as_str()).unwrap_or("");
             let mquery = j.get("matched_query").and_then(|v| v.as_str()).unwrap_or("");
-            let comm = j.get("commute").cloned().unwrap_or(json!({}));
+            let comm = commute_for_display(&settings, j);
 
             let tag_ids: Vec<String> = smart_tags
                 .iter()
@@ -1096,7 +1138,9 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 "is_favorite": j.get("is_favorite").cloned().unwrap_or(json!(false)),
                 "is_voice_outbound": is_voice_outbound_job(j),
                 "smart_tag_ids": tag_ids,
-                "jd_snippet": jd_text.chars().take(260).collect::<String>(),
+                "jd_text": jd_text,
+                "customer_brand": j["customer_brand"],
+                "customer_address": j["customer_address"],
                 "created_at": j.get("created_at").cloned().unwrap_or(json!("")),
                 "updated_at": j.get("updated_at").cloned().unwrap_or(json!("")),
                 "commute": if comm.get("status").is_some() { comm } else { json!({}) },
@@ -1106,7 +1150,10 @@ pub fn build_state_payload(state: &AppState) -> Value {
                     "salary_fit": j.pointer("/match/salary_fit").cloned().unwrap_or(Value::Null),
                     "matched_keywords": matched_kws,
                     "ai_enriched": ai_enriched,
-                    "ai_score": j.get("match_score").cloned().unwrap_or(json!(0)),
+                    "score_scope": j.pointer("/match/score_scope"),
+                    "analysis_assessment": j.pointer("/match/analysis_assessment"),
+                    "all_assessment": j.pointer("/match/all_assessment"),
+                    "ai_score": j.pointer("/match/ai_score").or_else(|| j.get("match_score")).cloned().unwrap_or(json!(0)),
                     "ai_verdict": ai_verdict,
                     "ai_match_reason": ai_match_reason,
                 },
@@ -1681,7 +1728,8 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
     }
     for (plat, run_res) in outcomes {
         let mut job_ids = Vec::new();
-        let mut save_failed = false;
+        let mut save_failed = 0;
+        let mut duplicates = 0;
         match run_res {
             Ok((combined, timed_out, aborted)) => {
                 let parsed_opt = parse_marked_json(&combined).ok();
@@ -1704,6 +1752,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                     state.log_event(&format!("⏰ 【{plat}】巡检达到超时上限，已保存当前已采集到的岗位"), "warn");
                 }
 
+                let collected = jobs.len();
                 for mut item in jobs {
                     let ext = item
                         .get("external_id")
@@ -1711,6 +1760,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                         .unwrap_or("")
                         .to_string();
                     if !ext.is_empty() && !seen_external.insert(ext) {
+                        duplicates += 1;
                         continue;
                     }
                     let kw = item
@@ -1737,7 +1787,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                             total_filtered += 1;
                         }
                     } else {
-                        save_failed = true;
+                        save_failed += 1;
                     }
                 }
 
@@ -1745,9 +1795,12 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                     else if aborted { "CANCELLED" }
                     else if timed_out { "TIMEOUT" }
                     else if parsed_opt.as_ref().and_then(|p| p["status"].as_str()).is_none() { "INVALID_RESULT" }
-                    else if save_failed { "SAVE_FAILED" }
+                    else if save_failed > 0 { "SAVE_FAILED" }
                     else { "OK" };
-                platform_results[&plat] = json!({"status": outcome, "jobIds":job_ids});
+                platform_results[&plat] = patrol_result::report(
+                    outcome, parsed_opt.as_ref().unwrap_or(&Value::Null),
+                    job_ids, collected, duplicates, save_failed,
+                );
                 if st == "VERIFICATION_REQUIRED" || st == "AUTH_EXPIRED" {
                     if let Some(parsed) = parsed_opt {
                         if plat == "boss" {
@@ -2083,13 +2136,12 @@ pub async fn dispatch(
         patch.insert("target_salary_max_k".into(), json!(body.get("target_salary_max_k").and_then(|v| v.as_i64()).unwrap_or(0).max(0).to_string()));
         patch.insert("filter_exp_mode".into(), json!(body.get("filter_exp_mode").and_then(|v| v.as_str()).unwrap_or("all")));
         patch.insert("home_address".into(), json!(body.get("home_address").and_then(|v| v.as_str()).unwrap_or("").trim()));
-        let home_city = body
-            .get("home_city")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| if target_city_name == "全国" { String::new() } else { target_city_name.clone() });
-        patch.insert("home_city".into(), json!(home_city));
+        if let Some(city) = body["home_city"].as_str() {
+            patch.insert("home_city".into(), json!(city.trim()));
+        }
+        if let Some(key) = body["amap_api_key"].as_str().map(str::trim).filter(|k| !k.is_empty() && *k != "******") {
+            patch.insert("amap_api_key".into(), json!(key));
+        }
         patch.insert("custom_include_keywords".into(), json!(body.get("custom_include_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
         patch.insert("custom_exclude_keywords".into(), json!(body.get("custom_exclude_keywords").and_then(|v| v.as_str()).unwrap_or("").trim()));
         patch.insert("custom_smart_tags".into(), json!(smart_tags_val));
@@ -2108,7 +2160,7 @@ pub async fn dispatch(
                 patch.insert("llm_api_key".into(), json!(k.trim()));
             }
         }
-        let _ = state.db.set_settings_map(&patch);
+        if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
 
         if body.get("profile_id").is_some() || body.get("profile_name").is_some() || body.get("daily_limit").is_some() {
             let mut tr = state.db.get_tracks().into_iter().next().unwrap_or_else(|| json!({ "track_key": "A" }));
@@ -2220,7 +2272,7 @@ pub async fn dispatch(
                     .max(5);
                 patch.insert("reply_sync_interval_min".into(), json!(minutes.to_string()));
             }
-            let _ = state.db.set_settings_map(&patch);
+            if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
         }
         state.log_event("已保存设置", "info");
         return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
@@ -2829,19 +2881,8 @@ pub async fn dispatch(
             .or_else(|| settings.get("home_address").map(|s| s.as_str()))
             .unwrap_or("")
             .trim();
-        if home_address.is_empty() {
-            return ApiResponse::err(400, "请先在「巡检计划与设置」填写你的居住地址后再测算通勤");
-        }
-        let home_city = body
-            .get("home_city")
-            .and_then(|v| v.as_str())
-            .or_else(|| settings.get("home_city").map(|s| s.as_str()))
-            .or_else(|| settings.get("search_city_name").map(|s| s.as_str()))
-            .unwrap_or("广州")
-            .replace("全国", "")
-            .trim()
-            .to_string();
-        let eff_home_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
+        let eff_home_city = body["home_city"].as_str()
+                .or_else(|| settings.get("home_city").map(String::as_str)).unwrap_or("").trim();
         let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
         let all = state.db.get_jobs(&JobFilter::default());
         let candidates: Vec<Value> = if let Some(arr) = body.get("jobIds").and_then(|v| v.as_array()) {
@@ -2853,12 +2894,28 @@ pub async fn dispatch(
                     j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS"
                         && (force
                             || j.pointer("/commute/status").and_then(|v| v.as_str()) != Some("DONE")
+                            || j.pointer("/commute/home_city").and_then(Value::as_str) != Some(commute_city(eff_home_city).as_str())
                             || j.pointer("/commute/home_address").and_then(|v| v.as_str()) != Some(home_address))
                 })
                 .collect()
         };
+        let mut skipped = 0;
+        let mut local = Vec::new();
+        for job in candidates {
+            if let Some(reason) = commute_skip(eff_home_city, &job) {
+                let mut patch = Map::new();
+                patch.insert("commute".into(), reason);
+                if let Err(e) = state.db.update_job_fields(job["id"].as_i64().unwrap_or(0), &patch) {
+                    return ApiResponse::err(500, e);
+                }
+                skipped += 1;
+            } else {
+                local.push(job);
+            }
+        }
+        let candidates = local;
         if candidates.is_empty() {
-            return ApiResponse::ok(json!({ "ok": true, "updated": 0, "state": build_state_payload(&state) }));
+            return ApiResponse::ok(json!({ "ok": true, "updated": 0, "skipped":skipped, "state": build_state_payload(&state) }));
         }
         let commute_mode = body
             .get("commuteMode")
@@ -2882,13 +2939,16 @@ pub async fn dispatch(
             .or_else(|| settings.get("amap_api_key").map(|s| s.as_str()))
             .unwrap_or("")
             .trim();
+        if home_address.is_empty() {
+                return ApiResponse::err(400, "请先填写居住地址");
+            }
         if amap_key.is_empty() {
             return ApiResponse::err_payload(
                 400,
                 json!({
                     "ok": false,
                     "requires_amap_key": true,
-                    "error": "百度地图网页端已启用验证码拦截，请在「偏好设置 → 通勤」填写免费的高德地图 Web 服务 Key（个人每天 5,000 次免费），或直接点击「高德 / 百度看路线」查看实时路线。"
+                    "error": "请在偏好设置填写高德 Web 服务 Key、居住城市和通勤起点。"
                 }),
             );
         }
@@ -2897,7 +2957,7 @@ pub async fn dispatch(
             &format!("正在使用高德官方 API 批量测算{mode_label}通勤（{} 个岗位）...", batch_slice.len()),
             "info",
         );
-        let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, &eff_home_city, commute_mode, &batch_slice).await {
+        let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, eff_home_city, commute_mode, &batch_slice).await {
             Ok((_home_resolved, list)) => list,
             Err(e) => return ApiResponse::err(502, e),
         };
@@ -2916,7 +2976,7 @@ pub async fn dispatch(
             patch.insert("commute".into(), item.get("commute").cloned().unwrap_or(json!({})));
             let _ = state.db.update_job_fields(jid, &patch);
         }
-        return ApiResponse::ok(json!({ "ok": true, "updated": enriched.len(), "provider": "amap", "state": build_state_payload(&state) }));
+        return ApiResponse::ok(json!({ "ok": true, "updated": enriched.len(), "skipped":skipped, "provider": "amap", "state": build_state_payload(&state) }));
     }
 
     // Platform & Sync Event routes
@@ -3115,14 +3175,8 @@ pub async fn dispatch(
             let home_address = body.get("home_address").and_then(|v| v.as_str())
                 .or_else(|| settings.get("home_address").map(|s| s.as_str()))
                 .unwrap_or("").trim();
-            if home_address.is_empty() {
-                return ApiResponse::err(400, "请先在「巡检计划与设置」填写居住地址");
-            }
-            let home_city = body.get("home_city").and_then(|v| v.as_str())
-                .or_else(|| settings.get("home_city").map(|s| s.as_str()))
-                .or_else(|| settings.get("search_city_name").map(|s| s.as_str()))
-                .unwrap_or("广州").replace("全国", "").trim().to_string();
-            let eff_city = if home_city.is_empty() { "广州".to_string() } else { home_city };
+            let eff_city = body["home_city"].as_str()
+                .or_else(|| settings.get("home_city").map(String::as_str)).unwrap_or("").trim();
             let commute_mode = body
                 .get("commuteMode")
                 .and_then(|v| v.as_str())
@@ -3140,17 +3194,21 @@ pub async fn dispatch(
                 .or_else(|| settings.get("amap_api_key").map(|s| s.as_str()))
                 .unwrap_or("")
                 .trim();
-            if amap_key.is_empty() {
+            let needs_route = commute_skip(eff_city, &job).is_none();
+            if needs_route && home_address.is_empty() {
+                return ApiResponse::err(400, "请先填写居住地址");
+            }
+            if needs_route && amap_key.is_empty() {
                 return ApiResponse::err_payload(
                     400,
                     json!({
                         "ok": false,
                         "requires_amap_key": true,
-                        "error": "百度地图网页端已启用验证码拦截，请在「偏好设置 → 通勤」填写免费的高德地图 Web 服务 Key（个人每天 5,000 次免费），或直接点击「高德 / 百度看路线」查看实时路线。"
+                        "error": "请在偏好设置填写高德 Web 服务 Key、居住城市和通勤起点。"
                     }),
                 );
             }
-            let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, &eff_city, commute_mode, std::slice::from_ref(&job)).await {
+            let enriched = match calc_amap_commute_for_jobs(amap_key, home_address, eff_city, commute_mode, std::slice::from_ref(&job)).await {
                 Ok((_home_resolved, list)) => list,
                 Err(e) => return ApiResponse::err(502, e),
             };
@@ -3169,7 +3227,7 @@ pub async fn dispatch(
                 let _ = state.db.update_job_fields(id, &patch);
             }
             let hydrated = state.db.get_job_by_id(id).map(|j| hydrate_job_detail(&state, j));
-            return ApiResponse::ok(json!({ "ok": true, "provider": "amap", "job": hydrated, "state": build_state_payload(&state) }));
+            return ApiResponse::ok(json!({ "ok": true, "provider": if needs_route { "amap" } else { "none" }, "job": hydrated, "state": build_state_payload(&state) }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/override-filter$").unwrap().captures(&pathname) {

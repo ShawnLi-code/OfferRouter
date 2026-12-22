@@ -293,7 +293,7 @@ try {
           external_id: externalId,
           job_title: jobTitle,
           company_name: companyName,
-          customer_brand: brandComInfo.customerBrandName || "",
+          customer_brand: brandComInfo.customerBrandName === companyName ? "" : brandComInfo.customerBrandName || "",
           scale,
           financing,
           industry,

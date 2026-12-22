@@ -537,7 +537,7 @@ pub async fn generate_contextual_replies(
          严格遵守以下铁律：\n\
          1. 只能使用候选人真实简历中的年限/经历/技能，严禁编造。\n\
          2. 紧密承接对话最后几句，不要重复已发内容。\n\
-         3. 口吻自然真人感，每条控制在 35-100 字。\n\n\
+         3. 口吻自然，每条35～95字。第一条直接回答并举真实案例，第二条简述做法并反问一个相关问题，第三条只用简短结论。禁止把想法写成已做过的经历，不虚构结果、数字、发送动作或承诺。\n\n\
          【岗位】{} · {}\n【JD】{}\n\n\
          【简历】经验: {} | 技能: {} | 简介: {}\n\n\
          【对话记录】\n{}\n{}\n\n\
@@ -605,6 +605,12 @@ pub async fn generate_contextual_replies(
     match crate::llm::extract_json_object(raw) {
         Ok(parsed) => {
             if let Some(tpls) = parsed.get("templates").and_then(|v| v.as_array()) {
+                let mut seen = std::collections::HashSet::new();
+                let tpls: Vec<_> = tpls.iter().filter(|item| {
+                    let text = item["text"].as_str().unwrap_or("").trim();
+                    !text.is_empty() && seen.insert(text.to_owned())
+                        && crate::matcher::fact_guard_check(resume, &json!(text))["passed"] == true
+                }).take(3).collect();
                 if !tpls.is_empty() {
                     let mut out = base;
                     if let Some(lbl) = parsed.get("intent_label").and_then(|v| v.as_str()) {

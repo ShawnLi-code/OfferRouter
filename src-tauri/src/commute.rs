@@ -240,12 +240,13 @@ fn json_f64(v: Option<&Value>) -> f64 {
     }
 }
 
-fn friendly_amap_error(info: &str, infocode: &str) -> String {
+fn friendly_amap_error(_info: &str, infocode: &str) -> String {
     match infocode {
         "10001" | "10009" => "高德 API Key 无效或类型不匹配（请在控制台创建「Web 服务」类型 Key，不要选 Web 端 JS API）".to_string(),
         "10003" | "10044" => "高德 API 今日配额已达上限，请明日再试或更换 Key".to_string(),
         "10004" | "10019" | "10020" | "10021" => "高德接口触发 QPS 限流，请稍等几秒后重试".to_string(),
-        _ => format!("高德地图接口返回错误：{info}（code={infocode}）"),
+        _ if infocode.len() == 5 && infocode.bytes().all(|c| c.is_ascii_digit()) => format!("高德地图接口返回错误（code={infocode}）"),
+        _ => "高德地图接口返回错误".to_owned(),
     }
 }
 
@@ -326,11 +327,11 @@ async fn amap_geocode_point(
         .query(&poi_params)
         .send()
         .await
-        .map_err(|e| format!("请求高德地点检索失败: {e}"))?;
+        .map_err(|e| format!("请求高德地点检索失败: {}", e.without_url()))?;
     let body: Value = resp
         .json()
         .await
-        .map_err(|e| format!("解析高德地点响应失败: {e}"))?;
+        .map_err(|e| format!("解析高德地点响应失败: {}", e.without_url()))?;
     if body.get("status").and_then(|v| v.as_str()) == Some("0") {
         let info = body.get("info").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
         let code = body.get("infocode").and_then(|v| v.as_str()).unwrap_or("");
@@ -402,6 +403,29 @@ pub fn parse_amap_transit_input(body: &Value, straight_line_m: f64) -> Option<Co
     })
 }
 
+pub(crate) fn commute_city(raw: &str) -> String {
+    let first = raw.trim().split(|c: char| c.is_whitespace() || "-·•/，,、丨".contains(c)).next().unwrap_or("");
+    let city = first.split_once('省').map_or(first, |(_, rest)| rest);
+    let city = city.split_once('市').map_or(city, |(name, _)| name);
+    if matches!(city, "" | "全国" | "不限" | "未知" | "远程" | "异地") {
+        String::new()
+    } else {
+        city.to_owned()
+    }
+}
+
+pub fn commute_skip(home: &str, job: &Value) -> Option<Value> {
+    let origin = commute_city(home);
+    let dest = commute_city(job["city"].as_str().unwrap_or(""));
+    if origin.is_empty() || dest.is_empty() {
+        Some(json!({"status":"CITY_UNKNOWN", "summary":"请确认居住城市和岗位城市，未测算"}))
+    } else if origin != dest {
+        Some(json!({"status":"CROSS_CITY", "summary":format!("异地（{origin} → {dest}），跳过通勤测算")}))
+    } else {
+        None
+    }
+}
+
 pub async fn calc_amap_commute_for_jobs(
     api_key: &str,
     home_address: &str,
@@ -409,6 +433,18 @@ pub async fn calc_amap_commute_for_jobs(
     mode: &str,
     jobs: &[Value],
 ) -> Result<(String, Vec<Value>), String> {
+    let mut results = Vec::with_capacity(jobs.len());
+    let mut local = Vec::new();
+    for job in jobs {
+        if let Some(skip) = commute_skip(home_city, job) {
+            results.push(json!({"id":job["id"], "commute":skip}));
+        } else {
+            local.push(job);
+        }
+    }
+    if local.is_empty() {
+        return Ok((String::new(), results));
+    }
     let key = api_key.trim();
     if key.is_empty() {
         return Err("未配置高德 Web 服务 Key".to_string());
@@ -418,7 +454,7 @@ pub async fn calc_amap_commute_for_jobs(
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
     let norm_mode = normalize_commute_mode(mode);
-    let clean_home_city = normalize_cn_city(home_city);
+    let clean_home_city = commute_city(home_city);
 
     let home_query = if !clean_home_city.is_empty() && !home_address.contains(&clean_home_city) {
         format!("{clean_home_city}{home_address}")
@@ -429,7 +465,7 @@ pub async fn calc_amap_commute_for_jobs(
         Some(p) => p,
         None => amap_geocode_point(&client, key, home_address, &clean_home_city)
             .await?
-            .ok_or_else(|| format!("高德地图未能解析你的居住地址「{home_address}」，请尝试补充区/街道或附近地铁站名"))?,
+            .ok_or_else(|| "高德地图未能解析通勤起点，请尝试补充区/街道或附近地铁站名".to_owned())?,
     };
     let eff_home_city = if !home_pt.city.is_empty() {
         home_pt.city.clone()
@@ -437,8 +473,10 @@ pub async fn calc_amap_commute_for_jobs(
         clean_home_city.clone()
     };
 
-    let mut results = Vec::with_capacity(jobs.len());
-    for job in jobs {
+    if eff_home_city != clean_home_city {
+        return Err("高德返回的起点城市与居住城市不一致，请核对通勤起点".into());
+    }
+    for job in local {
         let jid = job.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
         let raw_work_addr = job
             .get("work_address")
@@ -450,7 +488,7 @@ pub async fn calc_amap_commute_for_jobs(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .trim();
-        let job_city = normalize_cn_city(
+        let job_city = commute_city(
             job.get("city").and_then(|v| v.as_str()).unwrap_or(""),
         );
         let dest_city_hint = if !job_city.is_empty() {
@@ -503,18 +541,15 @@ pub async fn calc_amap_commute_for_jobs(
         } else {
             dest_city_hint.clone()
         };
-        let is_cross_city = !eff_home_city.is_empty()
-            && !eff_dest_city.is_empty()
-            && eff_home_city != eff_dest_city
-            && straight_m > 35_000.0;
+        if eff_home_city != eff_dest_city {
+            results.push(json!({"id":jid, "commute":{"status":"CITY_MISMATCH",
+                "summary":"高德定位与岗位城市不符，请核对办公地址"}}));
+            continue;
+        }
 
-        let mut commute_val = if is_cross_city || straight_m > 95_000.0 {
+        let mut commute_val = if straight_m > 95_000.0 {
             let km = (straight_m / 1000.0).round() as i64;
-            let route_note = if !eff_home_city.is_empty() && !eff_dest_city.is_empty() && eff_home_city != eff_dest_city {
-                format!("异地（{eff_home_city} → {eff_dest_city}）· 直线约 {km} km")
-            } else {
-                format!("距家直线约 {km} km · 非同城日常通勤")
-            };
+            let route_note = format!("距家直线约 {km} km · 非同城日常通勤");
             json!({
                 "status": "DONE",
                 "mode": norm_mode,
@@ -623,6 +658,7 @@ pub async fn calc_amap_commute_for_jobs(
         if let Some(obj) = commute_val.as_object_mut() {
             obj.insert("provider".into(), json!("amap"));
             obj.insert("home_address".into(), json!(home_address));
+            obj.insert("home_city".into(), json!(clean_home_city));
             obj.insert("home_resolved".into(), json!(home_pt.address));
             obj.insert("dest_resolved".into(), json!(dpt.name));
             obj.insert("straight_line_m".into(), json!(straight_m as i64));

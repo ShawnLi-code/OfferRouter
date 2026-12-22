@@ -190,9 +190,13 @@ try {
             const txt = rawTxt.split(/牛客安全提示|看过该职位的人还在看|为你推荐/)[0].trim();
             const recLine = txt.split(/\n+/).find((l) => /·/.test(l) && /面试官|HR|招聘|经理|总监/.test(l)) || "";
             const compFromRec = recLine.split("·")[0]?.trim() || "";
-            return { txt, recLine, compFromRec };
+            const address = (box?.querySelector(".job-address, .work-address")?.innerText || "").trim();
+            const intro = (document.querySelector(".company-intro, .company-description")?.innerText || "").trim();
+            return { txt, recLine, compFromRec, address, intro };
           });
-          if (detail.txt) jdText = detail.txt.slice(0, 4000);
+          if (detail.txt) jdText = detail.txt;
+          if (detail.address) c.work_address = detail.address;
+          if (detail.intro) c.company_intro = detail.intro;
           if (detail.recLine) recruiterTitle = detail.recLine;
           if (companyName === "牛客企业" && detail.compFromRec) companyName = detail.compFromRec;
         } catch (_) {}

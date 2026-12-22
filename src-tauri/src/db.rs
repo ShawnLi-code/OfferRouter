@@ -9,6 +9,9 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::matcher::is_voice_outbound_job;
 
+#[path = "protected_settings.rs"]
+mod protected_settings;
+
 pub const DEFAULT_DAILY_LIMIT: i64 = 150;
 pub const DEFAULT_PROFILE_ID: &str = "Profile 1";
 
@@ -519,6 +522,7 @@ impl Database {
             Self::ensure_column(&conn, table, col, def_sql)?;
         }
 
+        crate::job_sections::migrate(&conn).map_err(|e| format!("job sections: {e}"))?;
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
@@ -803,7 +807,7 @@ impl Database {
         if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
             if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for r in rows.flatten() {
-                    map.insert(r.0, r.1);
+                    map.insert(r.0.clone(), protected_settings::decode(&r.0, r.1));
                 }
             }
         }
@@ -817,9 +821,11 @@ impl Database {
         })
         .optional()
         .unwrap_or(None)
+        .map(|value| protected_settings::decode(key, value))
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        let value = protected_settings::encode(key, value)?;
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         conn.execute(
@@ -833,6 +839,7 @@ impl Database {
     pub fn set_settings_map(&self, patch: &Map<String, Value>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         for (k, v) in patch {
             let val_str = match v {
                 Value::String(s) => s.clone(),
@@ -841,13 +848,14 @@ impl Database {
                 Value::Null => String::new(),
                 other => other.to_string(),
             };
-            conn.execute(
+            let val_str = protected_settings::encode(k, &val_str)?;
+            tx.execute(
                 "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
                 params![k, val_str, now],
             )
             .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn get_tracks(&self) -> Vec<Value> {
@@ -1488,6 +1496,9 @@ impl Database {
             "created_at": row.get::<_, String>(51)?,
             "updated_at": row.get::<_, String>(52)?,
             "intel_json": intel_json,
+            "jd_body": row.get::<_, Option<String>>(54)?,
+            "customer_scale": row.get::<_, String>(55)?,
+            "customer_address": row.get::<_, String>(56)?,
         }))
     }
 
@@ -1499,7 +1510,7 @@ impl Database {
         apply_advice, filter_status, filter_reason, work_address, area_district, longitude, latitude,
         customer_brand, commute_json, custom_greeting, status, notes, assigned_profile_id,
         chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
-        platform_stage, last_synced_at, created_at, updated_at, intel_json
+        platform_stage, last_synced_at, created_at, updated_at, intel_json, jd_body, customer_scale, customer_address
     ";
 
     pub fn get_job_by_id(&self, id: i64) -> Option<Value> {
@@ -1536,13 +1547,13 @@ impl Database {
             SELECT
                 id, external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
                 recruiter_title, recruiter_name, recruiter_active, salary_range, experience_req, education_req,
-                substr(jd_text, 1, 900), job_url, source_profile_id, risk_score, zone, recommended_track,
+                jd_text, job_url, source_profile_id, risk_score, zone, recommended_track,
                 manual_track, match_score, match_json, matched_query, apply_advice, filter_status, filter_reason,
                 work_address, area_district, commute_json, status, notes, assigned_profile_id,
                 chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
                 platform_stage, last_synced_at, created_at, updated_at,
                 CASE WHEN tailored_resume_json LIKE '%image_delivery%' THEN COALESCE(json_extract(tailored_resume_json, '$.image_delivery'), 'NONE') ELSE 'NONE' END,
-                CASE WHEN intel_json LIKE '%\"company_report\"%' THEN 1 ELSE 0 END
+                CASE WHEN intel_json LIKE '%\"company_report\"%' THEN 1 ELSE 0 END, customer_brand, customer_address
             FROM jobs
             ORDER BY match_score DESC, id DESC
         ";
@@ -1635,6 +1646,8 @@ impl Database {
                 "updated_at": row.get::<_, String>(43)?,
                 "tailored_resume": { "image_delivery": image_delivery },
                 "company_report_ready": company_report_ready,
+                "customer_brand": row.get::<_, String>(46)?,
+                "customer_address": row.get::<_, String>(47)?,
             }))
         }) else {
             return out;
@@ -1813,7 +1826,8 @@ impl Database {
 
         let s = |k: &str| job.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
 
-        if let Some(id) = existing_id {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let result = if let Some(id) = existing_id {
             conn.execute(
                 "UPDATE jobs SET
                     external_id = COALESCE(?1, external_id),
@@ -1906,7 +1920,7 @@ impl Database {
                 ],
             )
             .map_err(|e| format!("update job failed: {e}"))?;
-            Ok((id, false))
+            (id, false)
         } else {
             conn.execute(
                 "INSERT INTO jobs (
@@ -1981,8 +1995,11 @@ impl Database {
                 ],
             )
             .map_err(|e| format!("insert job failed: {e}"))?;
-            Ok((conn.last_insert_rowid(), true))
-        }
+            (conn.last_insert_rowid(), true)
+        };
+        crate::job_sections::refresh(&tx, result.0).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(result)
     }
 
     pub fn update_job_fields(&self, id: i64, patch: &Map<String, Value>) -> Result<Option<Value>, String> {
@@ -2061,8 +2078,13 @@ impl Database {
             let sql = format!("UPDATE jobs SET {} WHERE id = ?", sets.join(", "));
             let params_ref: Vec<&dyn rusqlite::ToSql> =
                 vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
-            conn.execute(&sql, params_ref.as_slice())
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            tx.execute(&sql, params_ref.as_slice())
                 .map_err(|e| format!("update_job_fields failed: {e}"))?;
+            if patch.contains_key("jd_text") {
+                crate::job_sections::refresh(&tx, id).map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
         }
         Ok(self.get_job_by_id(id))
     }

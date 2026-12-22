@@ -3,6 +3,7 @@
 pub mod api;
 pub mod commute;
 pub mod db;
+mod job_sections;
 pub mod ego;
 pub mod locale;
 pub mod llm;

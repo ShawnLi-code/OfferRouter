@@ -362,8 +362,15 @@ pub fn evaluate_job_risk(
         evidence.push(format!("✨ 福利线索：{}（仅作正向参考，不抵消欠薪/仲裁等硬风险）", welfare_hits.join("、")));
     }
     let low_insured = insured_count.map(|c| c <= 3).unwrap_or(false);
-    if !credit_warnings.is_empty() || low_insured {
-        let mut w = credit_warnings.clone();
+    let mut w = Vec::new();
+    for warning in &credit_warnings {
+        if warning.starts_with("新成立企业") {
+            evidence.push(format!("观察项：{warning}，经营记录较短，未据此扣分"));
+        } else {
+            w.push(warning.clone());
+        }
+    }
+    if !w.is_empty() || low_insured {
         if low_insured {
             if let Some(c) = insured_count {
                 w.push(format!("参保仅{c}人"));
@@ -371,7 +378,7 @@ pub fn evaluate_job_risk(
         }
         w.truncate(3);
         score += 15;
-        evidence.push(format!("+15：企业参保/实缴异常预警（{}）", w.join("、")));
+        evidence.push(format!("+15：企业信用线索待核实（{}）", w.join("、")));
     }
     if intel_status == "PENDING" && should_trigger_web_search(job).0 {
         evidence.push("待补查：建议继续核查主营业务、融资与真实口碑".to_string());
@@ -875,10 +882,11 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
     };
 
     let mut all_items = Vec::new();
-    all_items.extend(bg_items.iter().cloned());
+    all_items.extend(bg_items.iter().take(2).cloned());
     all_items.extend(credit_items.iter().cloned());
     all_items.extend(biz_items.iter().cloned());
     all_items.extend(rep_items.iter().cloned());
+    all_items.extend(bg_items.iter().skip(2).cloned());
 
     let short_name = extract_short_brand(company_name);
     let detected_full = if !explicit_reg.is_empty() {
@@ -920,7 +928,7 @@ pub fn analyze_search_snippets(company_name: &str, input: &Value) -> Value {
             kind_by_url.entry(u.to_string()).or_insert("credit");
         }
     }
-    for it in &biz_items {
+    for it in biz_items.iter().chain(&bg_items) {
         if let Some(u) = it.get("url").and_then(|v| v.as_str()).filter(|u| !u.is_empty()) {
             kind_by_url.entry(u.to_string()).or_insert("business");
         }

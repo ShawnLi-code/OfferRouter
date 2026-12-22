@@ -474,6 +474,54 @@ fn string_array(value: Option<&Value>, max_items: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
+const MATCH_RULES: &str = "请只判断证据等级，不计算分数。按JD顺序拆分不可重复的独立职责 duties 和必备技能 skills，每项返回一个整数：简历有直接实践=2，有相关经验=1，缺少证据=0。并列职责分别判断，任选技术满足一种即算满足，不把加分项当要求。无明确技能要求则skills填[2]。学历education、年限years、业务场景domain分别判断，未要求或满足=2，明确不满足或未体现=0；业务相近或年限达到要求一半但未达标=1。公司规模未知不扣分。不得将同一年限或学历缺口重复计入技能和职责。deduction_reasons 分别说明各维度未满足的JD要求及对应简历证据，不写扣分数字；无缺口留空。职责40分，技能35分，业务场景10分、年限10分、学历5分，由程序计算。禁止把企业风险当作个人能力缺陷。\nprobe_questions 为求职者向招聘方提出的3个问题，覆盖工作内容、团队分工、作息；interview_questions 为面试官向候选人提出的3个问题，围绕项目证据和关键差距。严格分清双方身份。";
+const INTEL_RULES: &str = "区分公开记录、企业自述、第三方线索和未知，重要结论注明证据类别。team_size 分开写公司人数、参保人数、研发及测试团队人数与公开团队背景，禁止相互推算。仅在有证据时写创始团队、产品交付、客户和融资。地址区分办公与注册。新成立、参保未知均不代表经营异常。";
+
+const GREETING_RULES: &str = "只输出一段首轮招呼草稿，目标90～100格，严禁超过100格。每个汉字和中文标点占1格，英文、数字、内部空格各占半格，合计向上取整。以「您好，我是[简历姓名]，想应聘[实际岗位名]。」开场，填入真实内容，缺姓名则省略自报姓名，不保留括号。围绕JD核心要求，选一到两项真实经历，优先用具体做法、工具和可核实的数据说明匹配点，自然收尾。资料不足可以短些，禁止凑字、罗列、套话、虚构年限或成果。没有发送凭证，禁止声称简历或附件已发、已投递或请查收。";
+
+// BOSS 网页端「修改打招呼语」按 UTF-16 单元加权，去首尾空白后统一进位。
+fn greeting_units(text: &str) -> usize {
+    text.trim().encode_utf16().map(|c| if c <= 255 { 1usize } else { 2 }).sum::<usize>().div_ceil(2)
+}
+
+fn checked_greeting(parsed: &Value, resume: &Value) -> (String, Value) {
+    let draft = parsed["greeting"].as_str().unwrap_or("").trim();
+    let mut guard = fact_guard_check(resume, &json!(draft));
+    let issues = guard["issues"].as_array_mut().unwrap();
+    if draft.is_empty() || greeting_units(draft) > 100 {
+        issues.push(json!("招呼草稿不能为空或超过100格"));
+    }
+    let compact: String = draft.split_whitespace().collect();
+    if Regex::new(r"查收|已.{0,5}(投递|发送|发给|发来|发出|附上|上传|提交|投了|发了)|(?:简历|附件).{0,6}(已发|已投|发您|发给|发了|发过|投了|附上|随附|发送完)|(?:附上|随附|发了|发送了|投递了).{0,5}(?:简历|附件)")
+        .unwrap().is_match(&compact)
+    {
+        issues.push(json!("首轮草稿不能声称已发送简历或附件"));
+    }
+    let passed = issues.is_empty();
+    guard["passed"] = json!(passed);
+    (if passed { draft.to_owned() } else { String::new() }, guard)
+}
+
+#[cfg(test)]
+#[test]
+fn draft_limits_and_unconfirmed_delivery() {
+    for (n, valid) in [(0, false), (44, true), (90, true), (100, true), (101, false)] {
+        let text = "测".repeat(n);
+        let (draft, guard) = checked_greeting(&json!({"greeting":format!(" {text} ")}), &json!({}));
+        assert_eq!(guard["passed"], valid);
+        assert_eq!(draft.chars().count(), if valid { n } else { 0 });
+    }
+    assert_eq!(greeting_units("  汉 A 1，🙂 "), 6);
+    assert_eq!(greeting_units(&"a".repeat(200)), 100);
+    assert_eq!(greeting_units(&"a".repeat(201)), 101);
+    assert_eq!(greeting_units(&("测".repeat(99) + "ab")), 100);
+    assert_eq!(greeting_units(&("测".repeat(99) + "abc")), 101);
+    for claim in ["简历已发", "已向您发送简历", "附件请查收", "我投递了简历", "简历已经发给您"] {
+        let text = format!("您好，我想应聘接口测试工程师，做过订单接口回归测试，想了解团队的测试重点，{claim}，期待交流。");
+        assert!(checked_greeting(&json!({"greeting":text}), &json!({})).0.is_empty());
+    }
+}
+
 fn score_verdict(score: i64) -> &'static str {
     if score >= 80 {
         "强烈推荐"
@@ -488,70 +536,12 @@ fn score_verdict(score: i64) -> &'static str {
 
 pub fn parse_enrichment_content(raw: &str, resume: &Value, model: &str) -> Result<Value, String> {
     let parsed = extract_json_object(raw)?;
-    let rubric = parsed
-        .get("rubric")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| "模型未返回 rubric 分项评分".to_string())?;
-    let core = json_i64(rubric.get("core_responsibility"))
-        .ok_or_else(|| "缺少核心职责契合评分".to_string())?;
-    let skill = json_i64(rubric.get("skill_match"))
-        .ok_or_else(|| "缺少技能实战匹配评分".to_string())?;
-    let business = json_i64(rubric.get("business_seniority"))
-        .ok_or_else(|| "缺少业务场景与资历评分".to_string())?;
-    if !(0..=40).contains(&core) || !(0..=35).contains(&skill) || !(0..=25).contains(&business) {
-        return Err("模型返回的 rubric 分项超出固定范围".to_string());
-    }
-    let match_score = (core + skill + business).clamp(0, 100);
-    let verdict = parsed
-        .get("match_verdict")
-        .and_then(|v| v.as_str())
-        .filter(|v| matches!(*v, "强烈推荐" | "值得沟通" | "谨慎考虑" | "不匹配"))
-        .unwrap_or_else(|| score_verdict(match_score))
-        .to_string();
-    let generated_greeting = clip_chars(
-        parsed
-            .get("greeting")
-            .and_then(|v| v.as_str())
-            .unwrap_or(""),
-        110,
-    );
-    let greeting_guard = fact_guard_check(resume, &json!(generated_greeting));
-    let greeting = if greeting_guard
-        .get("passed")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-    {
-        generated_greeting
-    } else {
-        String::new()
-    };
-    let probe_questions = string_array(parsed.get("probe_questions"), 3);
-    let company_report = normalize_company_report(parsed.get("company_report"), "llm");
-
-    Ok(json!({
-        "used_llm": true,
-        "model": model,
-        "rubric": {
-            "core_responsibility": core,
-            "core_responsibility_max": 40,
-            "skill_match": skill,
-            "skill_match_max": 35,
-            "business_seniority": business,
-            "business_seniority_max": 25,
-        },
-        "match_score": match_score,
-        "match_verdict": verdict,
-        "match_reason": clip_chars(
-            parsed.get("match_reason").and_then(|v| v.as_str()).unwrap_or(""),
-            60,
-        ),
-        "matched_points": string_array(parsed.get("matched_points"), 10),
-        "gap_points": string_array(parsed.get("gap_points"), 10),
-        "greeting": greeting,
-        "greeting_fact_guard": greeting_guard,
-        "probe_questions": probe_questions,
-        "company_report": company_report,
-    }))
+    let mut result = parse_match_fields(&parsed, model)?;
+    let (greeting, guard) = checked_greeting(&parsed, resume);
+    result["greeting"] = json!(greeting);
+    result["greeting_fact_guard"] = guard;
+    result["company_report"] = normalize_company_report(parsed.get("company_report"), "llm");
+    Ok(result)
 }
 
 fn failed_enrichment(error: impl Into<String>) -> Value {
@@ -609,46 +599,16 @@ pub async fn enrich_job_with_llm(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let resume_packet = json!({
-        "candidate_name": resume.get("candidate_name").cloned().unwrap_or(json!("")),
-        "years_label": resume.get("years_label").cloned().unwrap_or(json!("")),
-        "summary": clip_chars(resume.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 500),
-        "skills": resume.get("skills").cloned().unwrap_or(json!([])),
-        "experiences": resume.get("experiences").cloned().unwrap_or(json!([])),
-        "projects": resume.get("projects").cloned().unwrap_or(json!([])),
-        "education": resume.get("education").cloned().unwrap_or(json!([])),
-        "raw_text_excerpt": clip_chars(resume.get("raw_text").and_then(|v| v.as_str()).unwrap_or(""), 1400),
-    });
-
-    let intel_packet = intel.map(|i| {
-        json!({
-            "registered_name": i.get("registered_name").cloned().unwrap_or(json!("")),
-            "credit": i.get("credit").cloned().unwrap_or(json!({})),
-            "reputation": i.get("reputation").cloned().unwrap_or(json!({})),
-            "summary": clip_chars(i.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 240),
-            "company_report": i.get("company_report").cloned().unwrap_or(json!({})),
-            "snippets": i.get("snippets").and_then(|v| v.as_array()).map(|arr| {
-                arr.iter().take(6).map(|s| json!({
-                    "title": s.get("title").cloned().unwrap_or(json!("")),
-                    "snippet": clip_chars(s.get("snippet").and_then(|v| v.as_str()).unwrap_or(""), 220),
-                    "url": s.get("url").cloned().unwrap_or(json!("")),
-                    "kind": s.get("kind").cloned().unwrap_or(json!("reputation")),
-                })).collect::<Vec<_>>()
-            }).unwrap_or_default(),
-        })
-    }).unwrap_or_else(|| json!({}));
+    let resume_packet = build_resume_packet(resume);
+    let intel_packet = build_intel_packet(intel);
 
     let prompt = format!(
         "你是严谨的求职匹配与雇主背调助手。请一次完成匹配评分、沟通建议与企业背调提炼。\n\
-\n【固定评分 Rubric，必须分别给分并由 rubric 字段返回】\n\
-1. core_responsibility：核心职责契合 0-40 分，必须逐条对照 JD 原话与简历真实职责；\n\
-2. skill_match：技能实战匹配 0-35 分，只按简历中真实出现并有实践描述的技术栈给分；\n\
-3. business_seniority：业务场景与资历 0-25 分，结合行业场景、年限、团队规模评估。\n\
-match_score 由以上三项相加（0-100），不得另造分数。\n\
+{MATCH_RULES}\n综合推荐分：资历维度评估岗位业务、资历及可核实的团队工作场景与个人经历的适配。企业缺少资料不扣分。\n\
 \n【防幻觉铁律】\n\
 - 严禁编造简历中未出现的公司、任职年限、技术栈、项目或业绩；不确定就不写。\n\
-- greeting 必须自然像真人在招聘平台打字，<=110 字，禁止“您好！看到贵司在招……”等空泛模板腔，禁止列表符号和夸大承诺。\n\
-- probe_questions 必须针对本岗位的真实工作内容、团队配置、福利作息或业务现状，恰好 3 条。\n\
+- greeting：{GREETING_RULES}\n\
+- {INTEL_RULES}\n\
 - company_report 只能依据下方 Boss 原生信息和检索片段提炼；没有证据的字段必须逐字输出「{unknown}」。\n\
 - 若 intel_packet.company_report 已有核实结论，可复用其中内容；仍不得添加任何未在下文出现的链接。\n\
 - sources 只能引用下方提供的 URL，不得编造链接；kind 只能是 business / welfare / credit / reputation。\n\
@@ -658,10 +618,9 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
 \n【候选人真实简历】\n{resume_packet}\n\
 \n【企业背调原始片段（可能为空）】\n{intel_packet}\n\
 \n只返回一个合法 JSON 对象，不要 Markdown 代码块，格式必须严格如下：\n\
-{{\"rubric\":{{\"core_responsibility\":0,\"skill_match\":0,\"business_seniority\":0}},\
-\"match_score\":0,\"match_verdict\":\"强烈推荐|值得沟通|谨慎考虑|不匹配\",\
-\"match_reason\":\"一句话客观评价(<=60字)\",\"matched_points\":[\"...\"],\"gap_points\":[\"...\"],\
-\"greeting\":\"自然真人感首轮打招呼语(<=110字)\",\"probe_questions\":[\"追问1\",\"追问2\",\"追问3\"],\
+{{\"ratings\":{{\"duties\":[2,1,0],\"skills\":[2,0],\"domain\":2,\"years\":1,\"education\":2}},\
+\"match_reason\":\"一句话客观评价(<=80字)\",\"matched_points\":[\"...\"],\"gap_points\":[\"...\"],\"deduction_reasons\":{{\"core_responsibility\":\"职责差距\",\"skill_match\":\"技能差距\",\"business_seniority\":\"资历差距\"}},\
+\"greeting\":\"按岗位写的首轮草稿（目标90～100格）\",\"probe_questions\":[\"反问1\",\"反问2\",\"反问3\"],\"interview_questions\":[\"面试题1\",\"面试题2\",\"面试题3\"],\
 \"company_report\":{{\"generated_by\":\"llm\",\"business\":\"主营业务与核心产品一句话\",\
 \"profitability\":\"营收/盈利/融资状况\",\"team_size\":\"团队规模与参保人数\",\
 \"work_schedule\":\"是否双休/加班情况\",\"welfare\":\"福利待遇亮点\",\
@@ -702,7 +661,7 @@ Boss 福利标签：{welfare}\n工作时间线索：{work_time}\n公司简介：
             .header("Authorization", format!("Bearer {api_key}"))
             .json(&json!({
                 "model": model,
-                "temperature": 0.2,
+                "temperature": 0.0,
                 "max_tokens": 8192,
                 "messages": [
                     { "role": "system", "content": sys_msg },
@@ -833,7 +792,7 @@ fn build_intel_packet(intel: Option<&Value>) -> Value {
                 "summary": clip_chars(i.get("summary").and_then(|v| v.as_str()).unwrap_or(""), 240),
                 "company_report": i.get("company_report").cloned().unwrap_or(json!({})),
                 "snippets": i.get("snippets").and_then(|v| v.as_array()).map(|arr| {
-                    arr.iter().take(6).map(|s| json!({
+                    arr.iter().take(8).map(|s| json!({
                         "title": s.get("title").cloned().unwrap_or(json!("")),
                         "snippet": clip_chars(s.get("snippet").and_then(|v| v.as_str()).unwrap_or(""), 220),
                         "url": s.get("url").cloned().unwrap_or(json!("")),
@@ -847,26 +806,54 @@ fn build_intel_packet(intel: Option<&Value>) -> Value {
 
 pub fn parse_analysis_content(raw: &str, model: &str) -> Result<Value, String> {
     let parsed = extract_json_object(raw)?;
-    let rubric = parsed
-        .get("rubric")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| "模型未返回 rubric 分项评分".to_string())?;
-    let core = json_i64(rubric.get("core_responsibility"))
-        .ok_or_else(|| "缺少核心职责契合评分".to_string())?;
-    let skill = json_i64(rubric.get("skill_match"))
-        .ok_or_else(|| "缺少技能实战匹配评分".to_string())?;
-    let business = json_i64(rubric.get("business_seniority"))
-        .ok_or_else(|| "缺少业务场景与资历评分".to_string())?;
-    if !(0..=40).contains(&core) || !(0..=35).contains(&skill) || !(0..=25).contains(&business) {
-        return Err("模型返回的 rubric 分项超出固定范围".to_string());
-    }
+    parse_match_fields(&parsed, model)
+}
+
+fn parse_match_fields(parsed: &Value, model: &str) -> Result<Value, String> {
+    let (core, skill, business) = if let Some(ratings) = parsed.get("ratings") {
+        let level = |item: &Value| item.as_i64().filter(|x| (0..=2).contains(x))
+            .ok_or_else(|| "评分证据等级须为 0、1 或 2".to_string());
+        let weighted = |key: &str, max: i64| -> Result<i64, String> {
+            let items = ratings[key].as_array().filter(|a| !a.is_empty())
+                .ok_or_else(|| format!("缺少评分证据：{key}"))?;
+            let n = items.len() as i64;
+            let mut sum = 0;
+            for item in items { sum += level(item)?; }
+            Ok((max * sum + n) / (2 * n))
+        };
+        let context = 10 * level(&ratings["domain"])? + 10 * level(&ratings["years"])?
+            + 5 * level(&ratings["education"])?;
+        (weighted("duties", 40)?, weighted("skills", 35)?, (context + 1) / 2)
+    } else {
+        // 兼容旧模型已返回的分项格式。
+        let rubric = parsed
+            .get("rubric")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| "模型未返回 rubric 分项评分".to_string())?;
+        let core = json_i64(rubric.get("core_responsibility"))
+            .ok_or_else(|| "缺少核心职责契合评分".to_string())?;
+        let skill = json_i64(rubric.get("skill_match"))
+            .ok_or_else(|| "缺少技能实战匹配评分".to_string())?;
+        let business = json_i64(rubric.get("business_seniority"))
+            .ok_or_else(|| "缺少业务场景与资历评分".to_string())?;
+        if !(0..=40).contains(&core) || !(0..=35).contains(&skill) || !(0..=25).contains(&business) {
+            return Err("模型返回的 rubric 分项超出固定范围".to_string());
+        }
+        (core, skill, business)
+    };
     let match_score = (core + skill + business).clamp(0, 100);
-    let verdict = parsed
-        .get("match_verdict")
-        .and_then(|v| v.as_str())
-        .filter(|v| matches!(*v, "强烈推荐" | "值得沟通" | "谨慎考虑" | "不匹配"))
-        .unwrap_or_else(|| score_verdict(match_score))
-        .to_string();
+    let verdict = score_verdict(match_score);
+    let mut deductions = Vec::new();
+    for (key, points, maximum) in [
+        ("core_responsibility", core, 40),
+        ("skill_match", skill, 35),
+        ("business_seniority", business, 25),
+    ] {
+        if points < maximum {
+            let reason = parsed["deduction_reasons"][key].as_str().unwrap_or("").trim();
+            deductions.push(json!({"dimension":key, "lost":maximum-points, "reason":clip_chars(reason, 160)}));
+        }
+    }
     Ok(json!({
         "used_llm": true,
         "model": model,
@@ -880,6 +867,8 @@ pub fn parse_analysis_content(raw: &str, model: &str) -> Result<Value, String> {
         },
         "match_score": match_score,
         "match_verdict": verdict,
+        "deductions": deductions,
+        "ratings": parsed["ratings"],
         "match_reason": clip_chars(
             parsed.get("match_reason").and_then(|v| v.as_str()).unwrap_or(""),
             80,
@@ -887,6 +876,7 @@ pub fn parse_analysis_content(raw: &str, model: &str) -> Result<Value, String> {
         "matched_points": string_array(parsed.get("matched_points"), 10),
         "gap_points": string_array(parsed.get("gap_points"), 10),
         "probe_questions": string_array(parsed.get("probe_questions"), 3),
+        "interview_questions": string_array(parsed.get("interview_questions"), 3),
     }))
 }
 
@@ -898,22 +888,17 @@ pub async fn analyze_job_with_llm(
 ) -> Value {
     let model = settings.get("llm_model").map(|s| s.trim()).unwrap_or("").to_string();
     let prompt = format!(
-        "你是严谨的求职匹配顾问。请**只做岗位匹配深度评估与 3 条针对性追问**（无需生成打招呼语或企业背调）。\n\
-\n【固定评分 Rubric，必须分别给分并由 rubric 字段返回】\n\
-1. core_responsibility：核心职责契合 0-40 分，必须逐条对照 JD 原话与简历真实职责；\n\
-2. skill_match：技能实战匹配 0-35 分，只按简历中真实出现并有实践描述的技术栈给分；\n\
-3. business_seniority：业务场景与资历 0-25 分，结合行业场景、年限、团队规模评估。\n\
-match_score 由以上三项相加（0-100），不得另造分数。\n\
-- 严禁编造简历中未出现的经历；probe_questions 恰好 3 条，直击本岗核心业务/加班作息/外包驻场或晋升。\n\
+        "你是严谨的求职匹配顾问。请**只做岗位匹配评估、面试准备及反问**（无需生成打招呼语或企业背调）。\n\
+{MATCH_RULES}\n岗位匹配分：资历维度只对照JD与简历的业务经验、学历和年限，不参考企业背调。\n\
+- 严禁编造简历中未出现的经历。\n\
 \n【岗位】标题：{title} | 公司：{company} | 城市：{city} | 薪资：{salary} | 经验：{exp} | 规模：{scale} | 行业：{industry}\n\
 JD：\n{jd}\n\
 \n【候选人真实简历】\n{resume_packet}\n\
 \n【已知企业背景摘要】\n{intel_hint}\n\
 \n只返回一个合法 JSON 对象，格式严格如下：\n\
-{{\"rubric\":{{\"core_responsibility\":0,\"skill_match\":0,\"business_seniority\":0}},\
-\"match_score\":0,\"match_verdict\":\"强烈推荐|值得沟通|谨慎考虑|不匹配\",\
-\"match_reason\":\"一句话客观评价(<=80字)\",\"matched_points\":[\"...\"],\"gap_points\":[\"...\"],\
-\"probe_questions\":[\"追问1\",\"追问2\",\"追问3\"]}}",
+{{\"ratings\":{{\"duties\":[2,1,0],\"skills\":[2,0],\"domain\":2,\"years\":1,\"education\":2}},\
+\"match_reason\":\"一句话客观评价(<=80字)\",\"matched_points\":[\"...\"],\"gap_points\":[\"...\"],\"deduction_reasons\":{{\"core_responsibility\":\"职责差距\",\"skill_match\":\"技能差距\",\"business_seniority\":\"资历差距\"}},\
+\"probe_questions\":[\"反问1\",\"反问2\",\"反问3\"],\"interview_questions\":[\"面试题1\",\"面试题2\",\"面试题3\"]}}",
         title = job.get("job_title").and_then(|v| v.as_str()).unwrap_or(""),
         company = job.get("company_name").and_then(|v| v.as_str()).unwrap_or(""),
         city = job.get("city").and_then(|v| v.as_str()).unwrap_or(""),
@@ -931,7 +916,7 @@ JD：\n{jd}\n\
         settings,
         "你是严谨的求职匹配评估顾问，只输出一个紧凑合法 JSON 对象，不要 markdown 代码块。",
         &prompt,
-        0.2,
+        0.0,
         |raw| parse_analysis_content(raw, &model),
     )
     .await
@@ -958,7 +943,7 @@ pub async fn refine_company_intel_with_llm(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let prompt = format!(
-        "你是严谨的企业背调信息提炼助手。请**仅根据下方 Boss 原始信息与联网检索片段提炼企业背调报告**，严禁编造。\n\
+        "你是严谨的企业背调信息提炼助手。{INTEL_RULES}请**仅根据下方 Boss 原始信息与联网检索片段提炼企业背调报告**，严禁编造。\n\
 - 没有证据的字段必须逐字输出「{unknown}」。\n\
 - sources 只能引用下方提供的真实 URL，不得编造链接；kind 只能是 business / welfare / credit / reputation。\n\
 - red_flags 只写有明确证据支撑的真实风险（如外包驻场、裁员欠薪、职级薪资错配、单休加班等）。\n\
@@ -1022,8 +1007,7 @@ pub async fn generate_greeting_with_llm(
     let prompt = format!(
         "你是真诚、自然、不油腻的求职沟通助手。请根据候选人真实简历与岗位 JD，写一条全新的首轮打招呼语。\n\
 【硬约束】\n\
-- 严格 <=110 字，像真人在招聘软件打字，切忌「您好！看到贵司在招……」这类空洞套话，不要列点符号。\n\
-- 严禁编造简历中未出现的公司、年限、技能、项目或业绩；聚焦 1-2 个和 JD 最贴合的真实实战亮点。\n\
+- {GREETING_RULES}\n\
 - 若下方有上一版草稿，请换一个更自然、差异化的切入角度重写。\n\
 \n【岗位】{title} · {company}（{salary}）\nJD：\n{jd}\n\
 \n【候选人真实简历】\n{resume_packet}\n\
@@ -1047,19 +1031,10 @@ pub async fn generate_greeting_with_llm(
         0.55,
         |raw| {
             let parsed = extract_json_object(raw)?;
-            let generated = clip_chars(
-                parsed.get("greeting").and_then(|v| v.as_str()).unwrap_or(""),
-                110,
-            );
-            if generated.trim().is_empty() {
-                return Err("模型未返回有效招呼语".to_string());
+            let (safe, guard) = checked_greeting(&parsed, resume);
+            if safe.is_empty() {
+                return Err(format!("招呼语未通过检查：{}", guard["issues"]));
             }
-            let guard = fact_guard_check(resume, &json!(generated));
-            let safe = if guard.get("passed").and_then(|v| v.as_bool()).unwrap_or(false) {
-                generated
-            } else {
-                String::new()
-            };
             Ok(json!({
                 "used_llm": true,
                 "model": model,

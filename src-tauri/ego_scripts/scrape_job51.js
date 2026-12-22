@@ -187,9 +187,11 @@ try {
           const detail = await page.evaluate(() => {
             const jd = (document.querySelector(".bmsg.job_msg.inbox, .job_msg, [class*='job_msg']")?.innerText || "").trim();
             const addr = (document.querySelector(".bmsg.inbox p.fp, [class*='workplace']")?.innerText || "").trim();
-            return { jd, addr };
+            const intro = (document.querySelector(".tmsg.inbox, .company-intro, .company_intro")?.innerText || "").trim();
+            return { jd, addr, intro };
           });
-          if (detail.jd) jdText = detail.jd.slice(0, 4000);
+          if (detail.jd) jdText = detail.jd;
+          if (detail.intro) c.company_intro = detail.intro;
           if (detail.addr && !/职能类别/.test(detail.addr)) workAddress = detail.addr;
         } catch (_) {}
       }

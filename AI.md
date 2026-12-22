@@ -35,6 +35,8 @@ offerrouter job '{"id":1}'
 ```
 
 - search 对应 jobs/patrol，城市用代码，深圳 101280600，广州 101280100。每词默认 8，上限 25。scrape 只用于 BOSS 单关键词，query 必填，maxJobs 默认 10，上限 50。限制按批次计算，实际数量取决于页面、去重、筛选与平台限制。
+- search 逐平台读取 data.platformResults[平台]。stats.scannedCards 是实际处理卡片数，skippedExisting、skippedPreFilter 分别为采集时去重和预筛数。keywordStats 保留各词的扫描、采集和提前停止信息。collectedCount 为进入后端的条数，duplicateCount 为后端跳过的重复数，savedCount 为成功写入次数（包含更新），uniqueJobCount 为本批不同岗位 ID 数，mergedCount 为本批重复写入同一 ID 的次数，jobIds 按首次出现顺序去重，saveFailedCount 为保存失败数。未执行或异常退出可能缺少统计，不能按零计算。
+- status 为 OK 且 jobIds 为空时读 zeroReason。EMPTY 表示页面明确提示无结果（目前仅猎聘），EXISTING、PREFILTERED、EXISTING_AND_PREFILTERED、DUPLICATE 分别表示采集去重、预筛、两者共同排除、后端去重。NO_CARDS_DETECTED（未识别卡片）、PARSE_FAILED（有候选节点但未解析出岗位）、UNEXPLAINED_ZERO（统计无法解释零结果）会令 CLI/MCP 返回 INCOMPLETE。猎聘多词中有异常时保留其他词的 jobIds，按 keywordStats[].listStatus 定位。
 - 按目标公司和关键词优先级分批。读取 data.platformResults 各渠道的 status 和 jobIds，再用 job 取本批详情。按 ID 和公司去重，已存岗位不一定是新增。需要全库浏览时用 jobs 的 page 和 limit，默认 50，上限 200。站外渠道另行搜集，import_jobs 默认关闭联网背调。
 - 只在正常完成且新增不足时继续换词。遇 VERIFICATION_REQUIRED 或 AUTH_EXPIRED 停止，交由本人处理。INCOMPLETE 表示至少一个渠道未完成，查看 SKIPPED_BREAKER、TIMEOUT、CANCELLED、FAILED、SAVE_FAILED、INVALID_RESULT。汇报渠道、批次、成功数、异常和待处理项，不把失败算作零岗位。不回退到截取脚本、绕过熔断或自动投递。
 - JSON 输出包含 ok、status 和 data，参数错误返回 ok=false 和 error。非零退出时仍要读输出，可能有部分成功结果。用 - 从标准输入读取长 JSON。不要将简历、聊天、导出或凭据写入日志。

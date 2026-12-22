@@ -184,3 +184,28 @@ test("3. FOUC 内联脚本与三态主题切换状态机（black-gold → light 
   assert.equal(rootAttrs["data-theme"], "light");
   assert.equal(themeToggleLabel.textContent, "暖铂");
 });
+
+test("居住城市、高德 Key 与通勤起点在引导和设置中均可配置", () => {
+  for (const id of ["ob-home-city", "ob-home-addr", "ob-amap-key"]) {
+    assert.equal(indexHtml.split('id="' + id + '"').length, 2);
+    assert.ok(appJs.includes('getElementById("' + id + '")'));
+  }
+  assert.match(indexHtml, /type="password"[^>]*id="ob-amap-key"/);
+  assert.equal(indexHtml.split('data-i18n="settings.amapHint"').length, 3);
+  assert.match(indexHtml, /个人实名认证.*Web 服务.*仅同城/);
+});
+
+test("独立与综合评分同时展示，各自显示维度差距且不推测旧评分类型", () => {
+  const ctx = { t: (_, text) => text, esc: text => String(text).replaceAll("<", "&lt;") };
+  vm.runInNewContext(appJs.slice(appJs.indexOf("function assessmentLabel("), appJs.indexOf("function buildJobRowHtml(")), ctx);
+  const html = ctx.renderAssessments({
+    analysis_assessment: { score: 77, rubric: {core_responsibility: 31, skill_match: 30, business_seniority:16},
+      deductions: [{dimension: "skill_match", lost:5, reason:"缺少<示例>实践"}] },
+    all_assessment: { score: 75, rubric: {core_responsibility: 31, skill_match: 30, business_seniority:14} },
+  });
+  assert.match(html, /岗位匹配分（独立分析） · 77/);
+  assert.match(html, /综合推荐分（综合分析） · 75/);
+  assert.match(html, /30\/35 （−5）缺少&lt;示例>实践/);
+  assert.match(ctx.assessmentLabel(undefined), /类型未记录/);
+  assert.equal(ctx.renderAssessments({ai_score:88}), "");
+});

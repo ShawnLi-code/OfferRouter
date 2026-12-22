@@ -240,7 +240,7 @@ try {
             const idM = jobUrl.match(/\/(CC\w+)\.htm/i);
             if (idM) extId = `zhaopin:${idM[1]}`;
           }
-          if (detail.jd) jdText = detail.jd.slice(0, 4000);
+          if (detail.jd) jdText = detail.jd;
           if (detail.salText && !/\*\*/.test(detail.salText)) salaryRange = detail.salText;
           if (detail.addr) workAddress = detail.addr;
           if (detail.meta) {
@@ -264,7 +264,7 @@ try {
             const addr = (document.querySelector(".job-address__content-text, [class*='job-address']")?.innerText || "").trim();
             return { jd, addr };
           });
-          if (detail.jd) jdText = detail.jd.slice(0, 4000);
+          if (detail.jd) jdText = detail.jd;
           if (detail.addr) workAddress = detail.addr;
         } catch (_) {}
       }

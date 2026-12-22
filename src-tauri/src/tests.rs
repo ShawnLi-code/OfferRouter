@@ -290,7 +290,7 @@ fn test_company_report_raw_llm_rubric_and_greeting_guard() {
         "match_reason": "职责与自动化测试经历高度对应",
         "matched_points": ["接口自动化"],
         "gap_points": ["团队规模待确认"],
-        "greeting": "你好，我在星云科技做Python自动化测试3年，方便了解下团队目前的业务方向吗？",
+        "greeting": "你好，我想应聘自动化测试工程师，在星云科技做Python自动化测试3年，方便了解下团队目前的业务方向吗？",
         "probe_questions": ["团队目前几位测试？", "双休和加班情况如何？", "接口自动化占比多少？"],
         "company_report": {
             "generated_by": "llm",
@@ -820,6 +820,8 @@ fn test_ai_enrich_happy_path_with_mock_llm() {
         assert_eq!(enriched.status, 200, "{:?}", enriched.body);
         let job = &enriched.body["job"];
         assert_eq!(job["match_score"], 82);
+        assert_eq!(job["match"]["all_assessment"]["score"],82);
+        assert_eq!(job["match"]["score_scope"],"all");
         assert_eq!(job["match"]["ai_enriched"], true);
         assert_eq!(job["match"]["ai_verdict"], "强烈推荐");
         assert_eq!(
@@ -878,7 +880,7 @@ fn test_ai_enrich_happy_path_with_mock_llm() {
     });
     let request = server.join().unwrap();
     assert!(request.contains("\"model\":\"mock-model\""), "{request}");
-    assert!(request.contains("核心职责契合"), "{request}");
+    assert!(request.contains("ratings") && request.contains("duties") && request.contains("deduction_reasons"));
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -1469,6 +1471,7 @@ fn test_api_dispatch_full_integration_on_temp_db() {
             &json!({
                 "job_profile_preset": "qa_ai",
                 "company_risk_mode": "balanced",
+                "home_city":"广州", "home_address":"示例站", "amap_api_key":"mock-map-only",
                 "watchlist_keywords": ["AI测试", "语音测试"],
                 "expected_cities": ["深圳"],
                 "filter_min_salary_k": 10,
@@ -1479,6 +1482,9 @@ fn test_api_dispatch_full_integration_on_temp_db() {
         )
         .await;
         assert_eq!(preset_res.status, 200);
+        assert_eq!(preset_res.body["state"]["settings"]["home_city"], "广州");
+        assert_eq!(preset_res.body["state"]["settings"]["amap_api_key"], "******");
+        assert!(!preset_res.body.to_string().contains("mock-map-only"));
 
         let imp = dispatch(
             state.clone(),
@@ -1958,7 +1964,7 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
                         }
                     })
                     .to_string()
-                } else if req_str.contains("只做岗位匹配深度评估与 3 条针对性追问") {
+                } else if req_str.contains("只做岗位匹配评估") && req_str.contains("interview_questions") {
                     json!({
                         "rubric": { "core_responsibility": 32, "skill_match": 28, "business_seniority": 20 },
                         "match_score": 80,
@@ -1966,11 +1972,11 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
                         "match_reason": "测试自动化经历高度匹配",
                         "matched_points": ["Python自动化", "接口测试"],
                         "gap_points": ["待确认业务线"],
-                        "probe_questions": ["问题1", "问题2", "问题3"]
+                        "probe_questions": ["问题1", "问题2", "问题3"], "interview_questions": ["案例1", "案例2", "案例3"]
                     })
                     .to_string()
                 } else {
-                    json!({ "greeting": "您好！我有5年软件测试与Python自动化实战经验，期待进一步交流。" }).to_string()
+                    json!({ "greeting": "您好！我想应聘软件测试工程师，有5年软件测试与Python自动化实战经验，想了解下团队的测试重点，期待进一步交流。" }).to_string()
                 };
                 let resp_body = json!({
                     "choices": [{ "message": { "content": content_json } }]
@@ -2002,6 +2008,7 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
     })).unwrap();
     let (jid, _) = db.upsert_job(&json!({
         "external_id": "scope-iso-1",
+        "match": {"all_assessment":{"score":74}},
         "job_title": "AI测试工程师",
         "company_name": "星云样例科技",
         "salary_range": "15-22K",
@@ -2020,6 +2027,18 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
         assert_eq!(comm_no_key.status, 400);
         assert_eq!(comm_no_key.body["requires_amap_key"], true);
 
+        let (remote, _) = state.db.upsert_job(&json!({
+            "external_id":"scope-remote", "company_name":"模拟异地公司", "job_title":"测试", "city":"深圳 福田区"
+        })).unwrap();
+        let remote_resp = dispatch(state.clone(), "POST", &format!("/api/jobs/{remote}/commute"), "{}").await;
+        assert_eq!(remote_resp.status, 200);
+        assert_eq!(remote_resp.body["job"]["commute"]["status"], "CROSS_CITY");
+        assert_eq!(remote_resp.body["provider"], "none");
+        let batch = dispatch(state.clone(), "POST", "/api/jobs/enrich-commute", &json!({"jobIds":[remote], "force":true}).to_string()).await;
+        assert_eq!(batch.body["skipped"], 1);
+        assert_eq!(batch.body["updated"], 0);
+        let mixed = dispatch(state.clone(), "POST", "/api/jobs/enrich-commute", &json!({"jobIds":[remote,jid]}).to_string()).await;
+        assert_eq!(mixed.body["requires_amap_key"],true);
         // Save amap_api_key -> masked as "******" and has_amap_key=true
         let save_amap = dispatch(state.clone(), "POST", "/api/settings", r#"{"amap_api_key":"mock_amap_key_001"}"#).await;
         assert_eq!(save_amap.status, 200);
@@ -2054,6 +2073,11 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
         assert_eq!(r_ana.body["job"]["match_score"], 80);
         assert_eq!(r_ana.body["job"]["match"]["rule_score"], 96);
         assert_eq!(r_ana.body["job"]["match"]["ai_enriched"], true);
+        assert_eq!(r_ana.body["job"]["match"]["analysis_assessment"]["score"], 80);
+        assert_eq!(r_ana.body["job"]["match"]["all_assessment"]["score"], 74);
+        assert_eq!(r_ana.body["job"]["match"]["score_scope"], "analysis");
+        assert_eq!(r_ana.body["job"]["match"]["analysis_assessment"]["deductions"][0]["lost"], 8);
+        assert_eq!(r_ana.body["job"]["match"]["ai_interview_questions"][0], "案例1");
         assert_eq!(r_ana.body["job"]["match"]["ai_probe_questions"].as_array().unwrap().len(), 3);
         assert_eq!(r_ana.body["job"]["custom_greeting"], "原始手动招呼语");
         assert_eq!(r_ana.body["job"]["intel_json"]["company_report"]["business"], "AI 提炼主营业务：测试平台研发");
@@ -2334,4 +2358,91 @@ ITEM_JSON:{\"external_id\":\"boss_2\",\"job_title\":\"AI测试\",\"company_name\
     assert_eq!(prog["step"].as_u64(), Some(2));
     assert_eq!(prog["keyword"].as_str(), Some("AI测试"));
     assert!(parse_patrol_progress_line("normal log").is_none());
+}
+
+#[test]
+fn new_company_is_not_a_credit_incident() {
+    let job = json!({"job_title":"测试工程师","company_name":"虚构测试企业"});
+    let assess = |warnings: serde_json::Value| crate::scoring::evaluate_job_risk(
+        &job, Some(&json!({"credit":{"warnings":warnings}})), None, "balanced"
+    );
+    let base = assess(json!([]));
+    let young = assess(json!(["新成立企业(2026年)"]));
+    assert_eq!(young["risk_score"], base["risk_score"]);
+    assert!(young["evidence"].to_string().contains("观察项"));
+    assert!(!young["evidence"].to_string().contains("实缴异常"));
+    let mixed = assess(json!(["新成立企业(2026年)", "参保人数极少(1人)"]));
+    assert_eq!(mixed["risk_score"].as_i64().unwrap(), base["risk_score"].as_i64().unwrap() + 15);
+}
+
+#[test]
+fn same_rubric_and_separate_question_roles() {
+    let raw = json!({"rubric":{"core_responsibility":33,"skill_match":31,"business_seniority":14},
+        "match_score":99,"match_verdict":"强烈推荐","probe_questions":["团队分工？"],
+        "interview_questions":["如何设计用例？"]}).to_string();
+    let a = crate::llm::parse_analysis_content(&raw,"test").unwrap();
+    let b = crate::llm::parse_enrichment_content(&raw,&json!({}),"test").unwrap();
+    assert_eq!(a["match_score"],78);
+    assert_eq!(a["match_verdict"],"值得沟通");
+    assert_eq!(a["probe_questions"][0],"团队分工？");
+    assert_eq!(a["interview_questions"][0],"如何设计用例？");
+    for k in ["match_score","match_verdict","interview_questions","probe_questions"] {
+        assert_eq!(a[k], b[k]);
+    }
+}
+
+#[test]
+fn only_verified_same_city_routes() {
+    use crate::commute::{commute_skip, calc_amap_commute_for_jobs};
+    for city in ["广州市","广州 天河区","广州-越秀区","广东省广州市海珠区","广州·番禺"] {
+        assert!(commute_skip("广州市", &json!({"city":city})).is_none());
+    }
+    assert_eq!(commute_skip("", &json!({"city":"广州"})).unwrap()["status"],"CITY_UNKNOWN");
+    let jobs = [json!({"id":1,"city":"深圳市福田区"}), json!({"id":2,"city":"全国"})];
+    let (_, rows) = tokio::runtime::Runtime::new().unwrap().block_on(
+        calc_amap_commute_for_jobs("", "", "广州", "transit", &jobs)
+    ).unwrap();
+    assert_eq!(rows[0]["commute"]["status"],"CROSS_CITY");
+    assert_eq!(rows[1]["commute"]["status"],"CITY_UNKNOWN");
+}
+
+#[test]
+fn local_ratings_are_deterministic() {
+    let mut v = json!({"ratings":{"duties":[2,0,2],"skills":[2,0],"years":1,"domain":2,"education":2},
+        "match_score":99,"deduction_reasons":{"business_seniority":"年限不足"}});
+    let first = crate::llm::parse_analysis_content(&v.to_string(),"test").unwrap();
+    let second = crate::llm::parse_enrichment_content(&v.to_string(),&json!({}),"test").unwrap();
+    assert_eq!(first["match_score"],65);
+    assert_eq!(first["match_score"],second["match_score"]);
+    assert_eq!(first["deductions"][2]["lost"],5);
+    assert_eq!(first["deductions"][2]["reason"],"年限不足");
+    v["ratings"]["years"] = json!(3);
+    assert!(crate::llm::parse_analysis_content(&v.to_string(),"test").is_err());
+}
+
+#[test]
+fn full_search_payload_and_sections_survive_reopen() {
+    let tmp = make_temp_dir("job_sections");
+    let body = "测试".repeat(600);
+    let raw = format!("{body}\n末尾\n职位发布者\n甲\n工作地点\n甲路\n客户公司信息\n客户公司名称\n乙公司\n客户公司地址\n乙路\n客户公司人数\n50人\n公司信息\n甲公司\n公司介绍\n介绍");
+    let db = Database::open_in_dir(&tmp).unwrap();
+    let (id, _) = db.upsert_job(&json!({
+        "platform":"zhaopin","external_id":"zhaopin:test", "job_title":"测试",
+        "company_name":"甲公司", "jd_text":raw
+    })).unwrap();
+    drop(db);
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    let detail = db.get_job_by_id(id).unwrap();
+    assert_eq!(detail["jd_body"], format!("{body}\n末尾"));
+    assert_eq!(detail["customer_scale"], "50人");
+    assert_eq!(detail["company_intro"], "介绍");
+    let state = AppState::new(db, Arc::new(NoopEventSink));
+    let payload = crate::api::build_state_payload(&state);
+    let j = &payload["jobs"][0];
+    assert_eq!(j["jd_text"], raw);
+    assert_eq!(j["customer_brand"], "乙公司");
+    assert_eq!(j["customer_address"], "乙路");
+    assert_eq!(j["work_address"], "甲路");
+    drop(state);
+    let _ = fs::remove_dir_all(&tmp);
 }

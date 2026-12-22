@@ -437,6 +437,11 @@ mod tests {
     }
     #[test]
     fn platform_outcomes() {
+        for status in ["NO_CARDS_DETECTED", "PARSE_FAILED", "UNEXPLAINED_ZERO"] {
+            assert!(!all_completed(
+                &json!({"platformResults":{"liepin":{"status":status,"jobIds":[42]}}})
+            ));
+        }
         assert!(!all_completed(
             &json!({"platformResults":{"boss":{"status":"OK"},"job51":{"status":"FAILED"}}})
         ));

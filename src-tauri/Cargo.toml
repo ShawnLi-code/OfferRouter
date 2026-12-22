@@ -1,6 +1,6 @@
 [package]
 name = "boss-ai-router"
-version = "1.2.0"
+version = "1.2.1"
 description = "OfferRouter - Pure Rust Native Single-Binary Job Discovery & Outreach Desktop App"
 authors = ["ShawnLi-code"]
 edition = "2021"
@@ -27,3 +27,6 @@ url = "2"
 rand = "0.8"
 dirs = "6"
 futures-util = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }

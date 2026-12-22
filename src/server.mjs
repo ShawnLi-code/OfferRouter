@@ -649,7 +649,9 @@ function toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags = []) {
     is_favorite: Boolean(j.is_favorite),
     is_voice_outbound: isVoiceOutboundJob(j),
     smart_tag_ids: smartTags.filter((t) => matchesSmartTag(j, t)).map((t) => t.id),
-    jd_snippet: String(j.jd_text || "").slice(0, 260),
+    jd_text: j.jd_text || "",
+    customer_brand: j.customer_brand,
+    customer_address: j.customer_address,
     created_at: j.created_at,
     updated_at: j.updated_at,
     commute: comm.status ? {

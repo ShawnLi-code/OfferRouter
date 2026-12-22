@@ -17,7 +17,10 @@ const state = {
   commuteMaxMin: "all",
   searchText: "",
   searchScope: "title", // "title" = 标题/公司（精准）, "all" = 含 JD 全文
-  quickToday: false,
+  quickCustomer: false,
+  dateMode: "all",
+  dateFrom: "",
+  dateTo: "",
   quickHighScore: false,
   quickIdealSalary: false,
   currentPage: 1,
@@ -800,7 +803,7 @@ function syncSearchScopeBtn() {
     : t("search.scopeTipTitle", "当前仅精准匹配岗位标题与公司名（短英文词启用词边界防误命中），点击切换含 JD 全文搜索");
   if (els.jobSearchInput) {
     els.jobSearchInput.placeholder = isFull
-      ? t("search.placeholderAll", "搜标题 / 公司 / JD 全文（按 / 聚焦）")
+      ? t("search.placeholderAll", "搜标题 / 公司 / 地址 / JD 全文（按 / 聚焦）")
       : t("search.placeholderTitle", "搜岗位标题 / 公司名（按 / 聚焦）");
   }
 }
@@ -817,7 +820,7 @@ els.btnSearchScope?.addEventListener("click", () => {
 document.querySelectorAll(".slice-pill[data-quick-slice]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const kind = btn.dataset.quickSlice;
-    if (kind === "today") state.quickToday = !state.quickToday;
+    if (kind === "customer") state.quickCustomer = !state.quickCustomer;
     else if (kind === "high") state.quickHighScore = !state.quickHighScore;
     else if (kind === "salary") state.quickIdealSalary = !state.quickIdealSalary;
     state.currentPage = 1;
@@ -827,10 +830,28 @@ document.querySelectorAll(".slice-pill[data-quick-slice]").forEach((btn) => {
   });
 });
 
+const dateMode = document.getElementById("job-date");
+const dateRange = document.getElementById("job-range");
+const dateFrom = document.getElementById("job-from");
+const dateTo = document.getElementById("job-to");
+for (const input of [dateMode, dateFrom, dateTo]) {
+  input.addEventListener("change", () => {
+    if (!input.reportValidity()) return;
+    state.dateMode = dateMode.value;
+    dateRange.hidden = state.dateMode !== "custom";
+    state.dateFrom = dateTo.min = dateFrom.value;
+    state.dateTo = dateFrom.max = dateTo.value;
+    state.currentPage = 1;
+    updateFilterIndicator();
+    renderJobList(true);
+    renderInspector(false);
+  });
+}
+
 function syncQuickSliceUi() {
   document.querySelectorAll(".slice-pill[data-quick-slice]").forEach((btn) => {
     const kind = btn.dataset.quickSlice;
-    const on = kind === "today" ? state.quickToday : kind === "high" ? state.quickHighScore : state.quickIdealSalary;
+    const on = kind === "customer" ? state.quickCustomer : kind === "high" ? state.quickHighScore : state.quickIdealSalary;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-pressed", String(on));
   });
@@ -852,7 +873,11 @@ els.btnResetListFilters?.addEventListener("click", () => {
   if (els.jobAiFilter) els.jobAiFilter.value = "all";
   if (els.jobRiskFilter) els.jobRiskFilter.value = "all";
   syncPlatformStripUi();
-  state.quickToday = false;
+  state.quickCustomer = false;
+  state.dateMode = dateMode.value = "all";
+  state.dateFrom = dateFrom.value = dateFrom.max = "";
+  state.dateTo = dateTo.value = dateTo.min = "";
+  dateRange.hidden = true;
   state.quickHighScore = false;
   state.quickIdealSalary = false;
   state.currentPage = 1;
@@ -952,7 +977,7 @@ els.jobSortSelect.addEventListener("change", () => {
 
 function updateFilterIndicator() {
   if (!els.filterCountDot) return;
-  const active = (state.cityFilter && state.cityFilter !== "all")
+  const active = state.dateMode !== "all" || (state.cityFilter && state.cityFilter !== "all")
     || (state.platformFilter && state.platformFilter !== "all")
     || (state.expFilter && state.expFilter !== "all")
     || (state.aiFilter && state.aiFilter !== "all")
@@ -1416,6 +1441,11 @@ function getWelfareTags(job = {}) {
   return Array.isArray(raw) ? raw.map((t) => String(t || "").trim()).filter(Boolean) : [];
 }
 
+function greetingUnits(text) {
+  const value = String(text || "").trim();
+  return Math.ceil((value.length + value.replace(/[\x00-\xff]/g, "").length) / 2);
+}
+
 function getUserQuickGreetings() {
   const raw = state.data?.settings?.user_quick_greetings;
   if (!raw) return [];
@@ -1430,6 +1460,8 @@ function getUserQuickGreetings() {
 
 function commuteText(job) {
   const c = job?.commute;
+  if (c?.status === "CROSS_CITY") return t("commute.far", "异地");
+  if (c?.status === "CITY_UNKNOWN") return t("commute.unknown", "城市待确认");
   if (!c || c.status !== "DONE" || c.effective_min == null) return "";
   if (c.effective_min >= 900 || c.tier_label === "异地/超远") return t("commute.far", "异地");
   const mode = c.mode === "bike" ? t("commute.bike", "骑行") : c.mode === "drive" ? t("commute.drive", "驾车") : t("commute.transit", "公交地铁");
@@ -1504,11 +1536,17 @@ function tokenMatchesText(haystackLower, token) {
   return haystackLower.includes(token);
 }
 
+function clientName(job) {
+  const name = (job.customer_brand || "").trim();
+  // BOSS commonly echoes the recruiting brand in customerBrandName.
+  return (job.platform || "boss") === "boss" && name === job.company_name?.trim() ? "" : name;
+}
+
 function jobMatchesQuery(j, tokens, scope) {
   if (!tokens.length) return true;
-  const titleCompany = `${j.job_title || ""} ${j.company_name || ""}`.toLowerCase();
+  const titleCompany = `${j.job_title || ""} ${j.company_name || ""} ${j.customer_brand || ""}`.toLowerCase();
   const hay = scope === "all"
-    ? `${titleCompany} ${j.city || ""} ${j.matched_query || ""} ${j.jd_text || j.jd_snippet || ""} ${j.industry || ""} ${j.filter_reason || ""}`.toLowerCase()
+    ? `${titleCompany} ${j.work_address || ""} ${j.customer_address || ""} ${j.city || ""} ${j.matched_query || ""} ${j.jd_text || j.jd_snippet || ""} ${j.industry || ""} ${j.filter_reason || ""}`.toLowerCase()
     : titleCompany;
   return tokens.every((tok) => tokenMatchesText(hay, tok));
 }
@@ -1530,6 +1568,18 @@ function highlightMatchHtml(rawText, query) {
     }
   }
   return out;
+}
+
+function matchesCreatedDate(timestamp, today, {dateMode, dateFrom, dateTo}) {
+  if (!dateMode || dateMode === "all") return true;
+  const instant = new Date(timestamp);
+  if (!timestamp || !Number.isFinite(instant.getTime())) return false;
+  const day = instant.toLocaleDateString("sv-SE");
+  if (dateMode === "custom") return (!dateFrom || day >= dateFrom) && (!dateTo || day <= dateTo);
+  if (dateMode === "today") return day === today;
+  // Calendar arithmetic on date-only labels avoids DST transitions.
+  const age = (Date.parse(today) - Date.parse(day)) / 86400000;
+  return dateMode === "yesterday" ? age === 1 : age >= 0 && age < Number(dateMode);
 }
 
 function jobMatchesSecondaryFilters(j, todayStr, tokens) {
@@ -1569,10 +1619,8 @@ function jobMatchesSecondaryFilters(j, todayStr, tokens) {
     const mins = j.commute?.status === "DONE" ? j.commute?.effective_min : null;
     if (mins == null || mins > cap) return false;
   }
-  if (state.quickToday) {
-    const created = String(j.created_at || "").slice(0, 10);
-    if (created !== todayStr) return false;
-  }
+  if (state.quickCustomer && !clientName(j)) return false;
+  if (!matchesCreatedDate(j.created_at, todayStr, state)) return false;
   if (state.quickHighScore) {
     const isAi = Boolean(j.ai_enriched || j.match?.ai_enriched);
     const scoreVal = isAi ? (j.match?.ai_score ?? j.match_score ?? 0) : (j.match_score || 0);
@@ -1620,7 +1668,8 @@ function hasActiveListNarrowing() {
     || (state.riskFilter && state.riskFilter !== "all")
     || (state.cityFilter && state.cityFilter !== "all")
     || state.commuteMaxMin !== "all"
-    || state.quickToday
+    || state.quickCustomer
+    || state.dateMode !== "all"
     || state.quickHighScore
     || state.quickIdealSalary
   );
@@ -1718,6 +1767,33 @@ async function toggleJobFavorite(jobId) {
 const JOB_LIST_PAGE_SIZE = 50;
 let renderedJobsSnapshot = [];
 
+function assessmentLabel(scope) {
+  if (scope === "analysis") return t("score.match", "岗位匹配分（独立分析）");
+  if (scope === "all") return t("score.overall", "综合推荐分（综合分析）");
+  return t("score.legacy", "历史 AI 评分（类型未记录）");
+}
+
+function renderAssessments(match) {
+  const dimensions = [
+    ["core_responsibility", t("score.core", "核心职责"), 40],
+    ["skill_match", t("score.skill", "技能实践"), 35],
+    ["business_seniority", t("score.context", "业务与资历"), 25],
+  ];
+  return ["analysis", "all"].map(scope => {
+    const item = match[scope + "_assessment"];
+    if (!item || !Number.isFinite(item.score)) return "";
+    const hint = scope === "analysis" ? t("score.fitHint", "对照岗位要求与简历") : t("score.allHint", "结合已核实的团队与业务场景，企业风险另列");
+    const weights = item.ratings ? '<p class="muted">' + esc(t("score.weights", "职责与技能按要求逐项等权，业务场景 10 分、年限 10 分、学历 5 分。")) + '</p>' : "";
+    const rows = dimensions.map(([id, label, max]) => {
+      const points = item.rubric?.[id];
+      const reason = item.deductions?.find(d => d.dimension === id)?.reason;
+      const loss = points < max ? '（−' + (max - points) + '）' + esc(reason || t("score.noEvidence", "模型未说明具体依据")) : "";
+      return '<li>' + esc(label) + ' ' + esc(points) + '/' + max + ' ' + loss + '</li>';
+    }).join("");
+    return '<details class="ai-probes-sub" open><summary><strong>' + esc(assessmentLabel(scope)) + ' · ' + item.score + '/100</strong></summary><p class="muted">' + esc(hint) + '</p>' + weights + '<ul>' + rows + '</ul></details>';
+  }).join("");
+}
+
 function buildJobRowHtml(j, hasHome) {
   const selected = j.id === state.selectedJobId;
   const checked = state.batchSelectedIds.has(j.id);
@@ -1751,7 +1827,7 @@ function buildJobRowHtml(j, hasHome) {
       <div class="job-row-meta">
         ${isFiltered
           ? `<span class="job-row-tag">${esc(j.filter_reason || t("job.filteredTag", "已过滤"))}</span>`
-          : `<span class="zone-tag advice-${esc(adv)} ${isAi ? "is-ai-score" : "is-rule-score"}" title="${esc(isAi ? t("job.scoreAiTitle", "AI 深度评估得分") : t("job.scoreRuleTitle", "规则初筛得分（点击右侧「AI 深度分析」获取模型精评）"))}">${isAi ? t("job.aiScore", `AI ${esc(scoreVal)} 分`, { score: esc(scoreVal) }) : t("job.ruleScore", `初筛 ${esc(scoreVal)}`, { score: esc(scoreVal) })}</span>`}
+          : `<span class="zone-tag advice-${esc(adv)} ${isAi ? "is-ai-score" : "is-rule-score"}" title="${esc(isAi ? assessmentLabel(j.match?.score_scope) : t("job.scoreRuleTitle", "规则初筛得分（点击右侧「AI 深度分析」获取模型精评）"))}">${isAi ? esc((j.match?.score_scope === "analysis" ? t("score.shortFit", "匹配") : j.match?.score_scope === "all" ? t("score.shortAll", "推荐") : "AI") + " " + scoreVal) : t("job.ruleScore", `初筛 ${esc(scoreVal)}`, { score: esc(scoreVal) })}</span>`}
         ${delivery ? `<span class="job-row-delivery ${deliveryCls}">${esc(delivery)}</span>` : ""}
         ${riskBadge}
         ${commute ? `<span class="job-row-commute">${esc(commute)}</span>` : ""}
@@ -2500,7 +2576,7 @@ function renderIntelTabHtml(job, intel, llmConfigured, intelTask = null, intelRe
             ${intelValueHtml(aiProfit)}
           </div>
           <div class="intel-item">
-            <span class="intel-label">${t("intel.ai.label.team", "团队与参保研判")}</span>
+            <span class="intel-label">${t("intel.ai.label.team", "团队背景、人数与参保线索")}</span>
             ${intelValueHtml(aiTeam)}
           </div>
           <div class="intel-item">
@@ -2580,6 +2656,8 @@ async function renderInspector(fetchFresh = false) {
   const gateText = eligibility.eligible === false
     ? t("insp.gateFail", `硬门槛未过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`, { badge: eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : "" })
     : t("insp.gatePass", `硬门槛通过${eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : ""}`, { badge: eligibility.exp_badge ? ` · ${eligibility.exp_badge}` : "" });
+  const interviewQuestions = (Array.isArray(matchObj.ai_interview_questions) ? matchObj.ai_interview_questions : [])
+    .map(q => String(q || "").trim()).filter(Boolean);
   const probeQuestions = (Array.isArray(matchObj.ai_probe_questions) ? matchObj.ai_probe_questions : [])
     .map((q) => String(q || "").trim()).filter(Boolean);
   const quickGreetings = getUserQuickGreetings();
@@ -2595,10 +2673,11 @@ async function renderInspector(fetchFresh = false) {
 
   const hasHome = Boolean(String(settings.home_address || "").trim());
   const hasAmapKey = Boolean(settings.has_amap_key || (settings.amap_api_key && settings.amap_api_key !== ""));
-  const mapLinks = hasHome
+  const sameCity = !["CROSS_CITY", "CITY_UNKNOWN"].includes(commute.status);
+  const mapLinks = hasHome && sameCity
     ? buildCommuteMapLinks(
         settings.home_address,
-        settings.home_city || settings.search_city_name || "",
+        settings.home_city || "",
         job.work_address || job.area_district || job.company_name || "",
         job.city || "",
         settings.commute_mode || "transit",
@@ -2637,7 +2716,7 @@ async function renderInspector(fetchFresh = false) {
       ? `<span class="source-pill is-ai" id="insp-greeting-source" title="${esc(greetAiMeta || t("greet.sourceAiTitle", "AI 定制招呼语"))}">${t("greet.sourceAi", "AI 定制")}${greetAiMeta ? ` · ${esc(fmtShortClock(matchObj.ai_greeting_updated_at) || "")}` : ""}</span>`
       : `<span class="source-pill is-rule" id="insp-greeting-source">${t("greet.sourceRule", "规则草稿")}</span>`);
   const allSkillHighlightWords = [...aiHits, ...ruleHits];
-  const jdParsed = formatStructuredJdHtml(job.jd_text, allSkillHighlightWords);
+  const jdParsed = formatStructuredJdHtml(job.jd_body || job.jd_text, allSkillHighlightWords);
   const isJdExpanded = state.expandedJdIds.has(job.id);
 
   els.jobInspectorPane.innerHTML = `
@@ -2701,7 +2780,7 @@ async function renderInspector(fetchFresh = false) {
               <div class="commute-actions">
                 ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.amapUrl)}" data-open-https="${esc(mapLinks.amapUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(t("insp.amapRouteTitle", "用高德地图查看实时路线"))}">${t("insp.amapRoute", "高德路线 ↗")}</a>` : ""}
                 ${mapLinks ? `<a class="btn btn-ghost btn-xs" href="${esc(mapLinks.baiduUrl)}" data-open-https="${esc(mapLinks.baiduUrl)}" target="_blank" rel="noopener noreferrer" title="${esc(t("insp.baiduRouteTitle", "用百度地图查看实时路线"))}">${t("insp.baiduRoute", "百度路线 ↗")}</a>` : ""}
-                <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" title="${hasAmapKey ? esc(t("insp.calcCommuteTitleAmap", "通过高德官方 API 0.3 秒测算通勤耗时")) : esc(t("insp.calcCommuteTitleNoKey", "需在偏好设置填写免费高德 Web 服务 Key 才可自动测算"))}">${t("insp.calcCommute", "测算通勤")}</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="insp-calc-commute" ${sameCity ? "" : "hidden disabled"} title="${hasAmapKey ? esc(t("insp.calcCommuteTitleAmap", "通过高德测算同城通勤耗时")) : esc(t("insp.calcCommuteTitleNoKey", "需在偏好设置填写高德 Web 服务 Key 才可自动测算"))}">${t("insp.calcCommute", "测算通勤")}</button>
               </div>
             </div>
             <div id="insp-commute-hint" class="commute-inline-hint" hidden></div>` : ""}
@@ -2715,13 +2794,14 @@ async function renderInspector(fetchFresh = false) {
               <div class="insp-eval-title-wrap">
                 <span class="eval-score-num is-ai">${esc(aiScore)}<small>${t("insp.scorePoint", "分")}</small></span>
                 <strong class="eval-verdict">${esc(aiVerdict)}</strong>
-                <span class="source-pill is-ai">${t("insp.aiPill", "AI 深度分析")}</span>
+                <span class="source-pill is-ai">${esc(assessmentLabel(matchObj.score_scope))}</span>
                 ${scoreDelta != null ? `<span class="delta-pill ${scoreDelta >= 0 ? "is-up" : "is-down"}">${scoreDelta >= 0 ? t("insp.deltaUp", `较初筛 +${scoreDelta}`, { d: scoreDelta }) : t("insp.deltaDown", `较初筛 ${scoreDelta}`, { d: scoreDelta })}</span>` : ""}
                 ${(aiModelLabel || aiTimeLabel) ? `<span class="eval-meta-text">${esc([aiModelLabel, aiElapsedLabel, aiTimeLabel].filter(Boolean).join(" · "))}</span>` : ""}
               </div>
               ${llmConfigured ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-ai-reanalyze" ${isAnalysisRunning ? "disabled" : ""}>${isAnalysisRunning ? t("insp.analyzing", "分析中...") : t("insp.reanalyzeOnly", "重新分析")}</button>` : ""}
             </div>
 
+            ${renderAssessments(matchObj)}
             ${aiReason ? `<p class="eval-ai-reason">${esc(aiReason)}</p>` : ""}
 
             ${(aiHits.length || concerns.length) ? `
@@ -2738,10 +2818,15 @@ async function renderInspector(fetchFresh = false) {
                   </div>` : ""}
               </div>` : ""}
 
+            ${interviewQuestions.length ? `
+              <div class="ai-probes-sub">
+                <span class="eval-chip-label is-ai">${t("insp.interviewQuestions", "面试官可能问我")}</span>
+                <ol class="probe-list-cards">${interviewQuestions.map((q, i) => `<li class="probe-card-item"><span class="probe-idx">${i+1}</span><span class="probe-text">${esc(q)}</span></li>`).join("")}</ol>
+              </div>` : ""}
             ${probeQuestions.length ? `
               <div class="ai-probes-sub" id="insp-probe-card">
                 <div class="section-head">
-                  <span class="eval-chip-label is-ai">${t("insp.probes", `AI 针对性追问（${probeQuestions.length} 条）`, { n: probeQuestions.length })}</span>
+                  <span class="eval-chip-label is-ai">${t("insp.probes", `我可以问招聘方（${probeQuestions.length} 条）`, { n: probeQuestions.length })}</span>
                   <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-probe">${t("insp.copyAll", "复制全部")}</button>
                 </div>
                 <ol class="probe-list-cards" id="insp-probe-text">${probeQuestions.map((q, idx) => `
@@ -2769,13 +2854,13 @@ async function renderInspector(fetchFresh = false) {
           <div class="greet-card-head">
             <span class="greet-card-title">
               <span>${currentPlat === "boss" ? t("greet.title", "打招呼") : (currentPlat === "zhaopin" ? t("greet.titleZhaopin", "智联投递") : (currentPlat === "job51" ? t("greet.titleJob51", "51job 投递") : (currentPlat === "nowcoder" ? t("greet.titleNowcoder", "牛客投递") : (currentPlat === "liepin" ? t("greet.titleLiepin", "猎聘投递") : t("greet.titleExternal", "官网 / 外渠投递")))))}</span>
-              <span class="muted" style="font-weight:500;">${t("greet.len", `(<strong id="insp-greeting-len">${greetingText.length}</strong>/120 字)`, { n: greetingText.length })}</span>
+              <span class="muted" style="font-weight:500;">${t("greet.len", `(<strong id="insp-greeting-len">${greetingUnits(greetingText)}</strong>/100 格)`, { n: greetingUnits(greetingText) })}</span>
               ${greetingSourceTag}
             </span>
             ${llmConfigured ? `
             <div class="greet-card-actions">
               ${hasPrevGreeting ? `<button type="button" class="btn btn-ghost btn-xs" id="insp-undo-greeting" title="${esc(t("greet.undoTitle", "恢复 AI 生成前的上一版招呼语"))}">${t("greet.undo", "撤回上一版")}</button>` : ""}
-              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isGreetingRunning ? "disabled" : ""} title="${esc(t("greet.regenTitle", "只用 AI 重写 120 字内招呼语，支持与其他 AI 任务并发执行"))}">${isGreetingRunning ? t("greet.regenBusy", "生成中...") : (greetingText ? t("greet.regenAgain", "AI 换一版") : t("greet.regenNew", "AI 生成"))}</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="insp-regen-greeting" ${isGreetingRunning ? "disabled" : ""} title="${esc(t("greet.regenTitle", "只用 AI 重写 目标 90～100 格的岗位招呼草稿，支持与其他 AI 任务并发执行"))}">${isGreetingRunning ? t("greet.regenBusy", "生成中...") : (greetingText ? t("greet.regenAgain", "AI 换一版") : t("greet.regenNew", "AI 生成"))}</button>
               <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-greeting">${t("insp.copy", "复制")}</button>
             </div>` : ""}
           </div>
@@ -2786,7 +2871,7 @@ async function renderInspector(fetchFresh = false) {
             ? `<div class="quick-greetings">${quickGreetings.map((t, i) => `<button type="button" class="btn btn-secondary btn-xs" data-quick-greeting="${i}">${esc(t)}</button>`).join("")}</div>`
             : `<div class="inline-note"><span>${t("greet.quickNote", "去设置保存个人常用语 / 配置 AI 模型")}</span><button type="button" class="btn-text" id="insp-goto-greeting-settings">${t("greet.gotoSettings", "前往设置")}</button></div>`) : ""}
 
-          <textarea id="insp-greeting" class="greet-textarea" rows="3" maxlength="120" placeholder="${esc(greetingPlaceholder)}">${esc(greetingText)}</textarea>
+          <textarea id="insp-greeting" class="greet-textarea" rows="3" maxlength="200" placeholder="${esc(greetingPlaceholder)}">${esc(greetingText)}</textarea>
 
           <div class="greet-footer">
             <div class="greet-options">
@@ -2847,6 +2932,16 @@ async function renderInspector(fetchFresh = false) {
               <button type="button" class="btn btn-ghost btn-xs" id="insp-copy-jd">${t("jd.copy", "复制 JD")}</button>
             </div>
           </div>
+          <div class="job-parties">
+            ${[
+              [t("jd.employer", "招聘公司"), job.company_name],
+              [t("jd.client", "客户公司"), clientName(job)],
+              [t("jd.size", "客户规模"), job.customer_scale],
+              [t("jd.work", "工作地点"), job.work_address || [job.city, job.area_district].filter(Boolean).join(" ")],
+              [t("jd.address", "客户地址"), job.customer_address],
+            ].filter(([,v]) => v).map(([k,v]) => `<div><span class="muted">${esc(k)}</span>　${esc(v)}</div>`).join("")}
+            ${clientName(job) ? `<small class="muted">${t("jd.verify", "代招 / 驻场关系待核实")}</small>` : ""}
+          </div>
           <div id="insp-jd-body" class="jd-structured ${jdParsed.isLong && !isJdExpanded ? "is-collapsed" : ""}">
             ${jdParsed.html}
           </div>
@@ -2854,6 +2949,8 @@ async function renderInspector(fetchFresh = false) {
             <div class="jd-expand-row">
               <button type="button" class="btn btn-ghost btn-xs" id="insp-toggle-jd">${isJdExpanded ? t("jd.collapse", "收起 JD ▴") : t("jd.expand", `展开完整 JD（共 ${jdParsed.itemCount} 条）▾`, { n: jdParsed.itemCount })}</button>
             </div>` : ""}
+          ${job.company_intro ? `<details class="job-source"><summary>${t("jd.intro", "招聘公司介绍")}</summary><div>${esc(job.company_intro)}</div></details>` : ""}
+          <details class="job-source"><summary>${t("jd.raw", "原始 JD")}</summary><div>${esc(job.jd_text || "")}</div></details>
           <div class="jd-notes-row">
             <input type="text" id="insp-notes" placeholder="${esc(t("jd.notesPlaceholder", "随手记一句跟进备注..."))}" value="${esc(job.notes || "")}">
             <button type="button" class="btn btn-secondary btn-xs" id="insp-save-notes" style="flex:none;">${t("jd.saveNotes", "保存备注")}</button>
@@ -2890,6 +2987,12 @@ async function renderInspector(fetchFresh = false) {
 
   const greetingEl = document.getElementById("insp-greeting");
   const lenEl = document.getElementById("insp-greeting-len");
+  function showGreetingLength(text) {
+    const units = greetingUnits(text);
+    lenEl.textContent = units;
+    lenEl.style.color = units > 100 ? "var(--danger, #b42318)" : "";
+  }
+  showGreetingLength(greetingEl.value);
   const sendImgChk = document.getElementById("insp-send-img-chk");
   const autoSendChk = document.getElementById("insp-auto-send-chk");
   const mainDeliverBtn = document.getElementById("insp-deliver-main");
@@ -2934,7 +3037,7 @@ async function renderInspector(fetchFresh = false) {
   updateDeliverBtnText();
 
   greetingEl.addEventListener("input", () => {
-    lenEl.textContent = greetingEl.value.length;
+    showGreetingLength(greetingEl.value);
     const srcPill = document.getElementById("insp-greeting-source");
     if (srcPill) {
       srcPill.className = "source-pill is-manual";
@@ -3003,7 +3106,7 @@ async function renderInspector(fetchFresh = false) {
       const text = quickGreetings[Number(btn.dataset.quickGreeting)];
       if (!text) return;
       greetingEl.value = text;
-      lenEl.textContent = text.length;
+      showGreetingLength(text);
     });
   });
 
@@ -3060,7 +3163,7 @@ async function renderInspector(fetchFresh = false) {
       },
       greeting: {
         title: t("aiTask.greeting.title", "AI 定制打招呼语生成中（仅招呼语）"),
-        steps: [t("aiTask.greeting.step1", "读取简历核心经历与 JD"), t("aiTask.greeting.step2", "大模型生成 120 字内招呼语")],
+        steps: [t("aiTask.greeting.step1", "读取简历核心经历与 JD"), t("aiTask.greeting.step2", "大模型生成 目标 90～100 格的岗位招呼草稿")],
         stepDelays: [300],
       },
     };
@@ -3180,7 +3283,7 @@ async function renderInspector(fetchFresh = false) {
             elapsedMs: m.ai_elapsed_ms || (Date.now() - startedAt),
             updatedAt: m.ai_updated_at || new Date().toISOString(),
             items: [
-              { label: t("aiReceipt.analysis.score", `AI 评分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}${deltaTxt}`, { n: scoreOut, verdict: verdictOut ? ` · ${verdictOut}` : "", delta: deltaTxt }), target: "analysis", tone: "ok" },
+              { label: t("aiReceipt.analysis.score", `岗位匹配分 ${scoreOut} 分${verdictOut ? ` · ${verdictOut}` : ""}${deltaTxt}`, { n: scoreOut, verdict: verdictOut ? ` · ${verdictOut}` : "", delta: deltaTxt }), target: "analysis", tone: "ok" },
               ...(probesOut > 0 ? [{ label: t("aiReceipt.analysis.probes", `生成 ${probesOut} 条针对性追问`, { n: probesOut }), target: "probe", tone: "ok" }] : []),
             ],
           });
@@ -3219,7 +3322,7 @@ async function renderInspector(fetchFresh = false) {
     if (prevText == null) return;
     state.prevGreetingByJob.delete(job.id);
     greetingEl.value = prevText;
-    lenEl.textContent = String(prevText.length);
+    showGreetingLength(prevText);
     const cached = state.jobDetailCache.get(job.id);
     if (cached) cached.custom_greeting = prevText;
     try {
@@ -3368,7 +3471,7 @@ async function renderInspector(fetchFresh = false) {
       const msg = String(err?.message || t("action.calcCommuteFail", "测算通勤失败"));
       if (hintEl && (msg.includes("高德") || msg.includes("验证码"))) {
         hintEl.hidden = false;
-        hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">${t("action.gotoAmapKey", "前往填免费高德 Key →")}</button>`;
+        hintEl.innerHTML = `<span>${esc(msg)}</span><button type="button" class="btn-text" id="insp-goto-amap-settings">${t("action.gotoAmapKey", "前往填高德 Key →")}</button>`;
         document.getElementById("insp-goto-amap-settings")?.addEventListener("click", () => switchView("settings"));
       } else {
         showToast(msg, { type: "info" });
@@ -6130,11 +6233,11 @@ els.btnCalcCommute.addEventListener("click", async () => {
   try {
     const res = await api("/api/jobs/enrich-commute", { method: "POST", body: JSON.stringify({}) });
     await refreshState();
-    els.liveLogLatest.textContent = t("action.calcCommuteDone", `已完成 ${res.updated} 个精选岗位的通勤测算`, { n: res.updated });
+    els.liveLogLatest.textContent = t("action.calcCommuteDone", `同城测算 ${res.updated} 个，跳过 ${res.skipped || 0} 个`, { n: res.updated, skipped: res.skipped || 0 });
   } catch (err) {
     const msg = String(err?.message || t("action.calcCommuteFail", "通勤测算失败"));
     if (msg.includes("高德")) {
-      if (await appConfirm(t("action.calcCommuteAmapConfirm", `${msg}\n\n是否立即前往「偏好设置」填写免费高德 Web 服务 Key？`, { msg }), { title: t("action.calcCommuteAmapTitle", "需要高德通勤 Key"), okText: t("action.calcCommuteAmapOk", "前往设置"), type: "info" })) {
+      if (await appConfirm(t("action.calcCommuteAmapConfirm", `${msg}\n\n是否立即前往「偏好设置」填写高德 Web 服务 Key？`, { msg }), { title: t("action.calcCommuteAmapTitle", "需要高德通勤 Key"), okText: t("action.calcCommuteAmapOk", "前往设置"), type: "info" })) {
         switchView("settings");
       }
     } else {
@@ -6202,14 +6305,14 @@ els.settingsForm.addEventListener("submit", async (e) => {
   rawObj.filter_exclude_non_qa = rawObj.job_profile_preset === "qa_ai" && rawObj.filter_exclude_off_domain !== "false" ? "true" : "false";
   if (Number(rawObj.delay_min_ms) < 3000) rawObj.delay_min_ms = "3000";
   await api("/api/settings", { method: "POST", body: JSON.stringify(rawObj) });
-  ["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt"].forEach((name) => {
+  ["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt", "amap_api_key"].forEach((name) => {
     if (els.settingsForm?.[name]) els.settingsForm[name].dataset.dirty = "0";
   });
   await refreshState();
   els.liveLogLatest.textContent = t("settings.saved", "设置已保存生效");
 });
 
-["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt"].forEach((name) => {
+["llm_base_url", "llm_model", "llm_api_key", "followup_reply_prompt", "amap_api_key"].forEach((name) => {
   els.settingsForm?.[name]?.addEventListener("input", (e) => {
     e.target.dataset.dirty = "1";
   });
@@ -6815,6 +6918,8 @@ function populateOnboardingControls() {
   if (tMin) tMin.value = settings.target_salary_min_k ?? "0";
   const tMax = document.getElementById("ob-target-max");
   if (tMax) tMax.value = settings.target_salary_max_k ?? "0";
+  document.getElementById("ob-home-city").value = settings.home_city || "";
+  document.getElementById("ob-amap-key").value = "";
   const homeAddr = document.getElementById("ob-home-addr");
   if (homeAddr) homeAddr.value = settings.home_address || "";
   const skillsEl = document.getElementById("ob-skills");
@@ -6896,6 +7001,8 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
       filter_min_salary_k: Number(document.getElementById("ob-min-salary")?.value || 0),
       target_salary_min_k: Number(document.getElementById("ob-target-min")?.value || 0),
       target_salary_max_k: Number(document.getElementById("ob-target-max")?.value || 0),
+      home_city: document.getElementById("ob-home-city").value.trim(),
+      amap_api_key: document.getElementById("ob-amap-key").value.trim(),
       home_address: document.getElementById("ob-home-addr")?.value || "",
       profile_id: document.getElementById("ob-profile-select")?.value || "Profile 1",
       daily_limit: Number(document.getElementById("ob-daily-limit")?.value || 150),
@@ -6907,6 +7014,7 @@ document.getElementById("btn-ob-finish")?.addEventListener("click", async () => 
       recalculate: true,
     };
     const res = await api("/api/profile/apply-preset", { method: "POST", body: JSON.stringify(payload) });
+    document.getElementById("ob-amap-key").value = "";
     if (res.state) state.data = res.state;
     els.onboardingModal?.close();
     await refreshState();

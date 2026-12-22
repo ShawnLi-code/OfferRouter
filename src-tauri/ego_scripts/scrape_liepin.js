@@ -99,7 +99,7 @@ try {
       await page.waitForTimeout(randDelay(800, 1300));
     }
 
-    const cards = await page.evaluate(() => {
+    const { cards, matchedNodes, emptyNotice } = await page.evaluate(() => {
       const splitCards = [...document.querySelectorAll(".job-list-item .search-job-card, .search-job-card")];
       if (splitCards.length > 0) {
         const out = [];
@@ -112,16 +112,23 @@ try {
             if (rawExt) ext = JSON.parse(decodeURIComponent(rawExt));
           } catch (_) {}
           const rawJobId = String(ext.jobId || "").trim();
-          const scmM = (card.getAttribute("data-tlg-scm") || "").match(/cid=\d+_(\d+)/);
-          const idNum = rawJobId || (scmM ? scmM[1] : "");
-          const fullId = idNum ? (idNum.length <= 8 ? `19${idNum}` : idNum) : "";
-          const jobTitle = (card.querySelector(".search-job-card-name-text")?.innerText || card.querySelector(".search-job-card-name")?.innerText || "").trim();
-          const salaryRange = (card.querySelector(".search-job-card-salary")?.innerText || "").trim();
+          const scmM = (card.getAttribute("data-tlg-scm") || "").match(/cid=(\d+)_(\d+)/);
+          const idNum = rawJobId || (scmM ? scmM[2] : "");
+          const hunter = String(ext.jobKind || scmM?.[1]) === "1";
+          const fullId = idNum ? (!hunter && idNum.length <= 8 ? `19${idNum}` : idNum) : "";
+          // 新版卡片子元素使用动态类名，按标题、要求、公司三行读取。
+          const lines = i => (card.children?.[i]?.innerText || "").split(/\n+/).map(s => s.trim()).filter(Boolean);
+          const head = lines(0);
+          const company = lines(2);
+          const structured = /^\d+$/.test(idNum) && head.length >= 2 && company.length >= 2;
+          const jobTitle = (card.querySelector(".search-job-card-name-text")?.innerText || card.querySelector(".search-job-card-name")?.innerText || (structured ? head[0] : "")).trim();
+          const salaryRange = (card.querySelector(".search-job-card-salary")?.innerText || (structured ? head.at(-1) : "")).trim();
           const tags = [...card.querySelectorAll(".search-job-card-tag")].map((n) => (n.innerText || "").trim()).filter(Boolean);
+          if (!tags.length && structured) tags.push(...lines(1));
           const expReq = tags.find((t) => /年|经验|不限|应届/.test(t) && !/[kK万]/.test(t)) || "";
           const eduReq = tags.find((t) => /大专|本科|硕士|博士|学历|统招/.test(t)) || "";
-          const companyName = (card.querySelector(".search-job-card-comp-name")?.innerText || "").trim();
-          const city = (card.querySelector(".search-job-card-location")?.innerText || "").replace(/-/g, " ").trim();
+          const companyName = (card.querySelector(".search-job-card-comp-name")?.innerText || (structured ? company[0] : "")).trim();
+          const city = (card.querySelector(".search-job-card-location")?.innerText || (structured ? company.at(-1) : "")).replace(/-/g, " ").trim();
           const keyId = fullId || `${companyName}::${jobTitle}`;
           if (!jobTitle || !companyName || seen.has(keyId)) continue;
           seen.add(keyId);
@@ -138,10 +145,10 @@ try {
             recruiter_title: "猎聘招聘方",
             welfare_tags: tags.slice(0, 10),
             jd_text: `${jobTitle} ${tags.join(" ")}`.trim(),
-            job_url: fullId ? `https://www.liepin.com/job/${fullId}.shtml` : "",
+            job_url: fullId ? `https://www.liepin.com/${hunter ? "a" : "job"}/${fullId}.shtml` : "",
           });
         }
-        return out;
+        return { cards: out, matchedNodes: splitCards.length, emptyNotice: false };
       }
 
       const boxes = [...document.querySelectorAll(".jobDetailBox, [data-nick='job-detail-job-info']")];
@@ -187,9 +194,13 @@ try {
           job_url: jobUrl,
         });
       }
-      return out;
+      const emptyNotice = boxes.length === 0 && !document.querySelector("a[href*='/job/']") &&
+        /^(?:暂无(?:符合条件的|相关|匹配的)?职位|没有找到(?:符合条件的|相关|匹配的)?职位|未找到相关职位)[。！!]?$/m.test(document.body?.innerText || "");
+      return { cards: out, matchedNodes: boxes.length, emptyNotice };
     });
 
+    const beforeExisting = skippedExisting;
+    const beforeFilter = skippedPreFilter;
     let kwCollected = 0;
     let consecutiveKnown = 0;
     let earlyStopped = false;
@@ -233,9 +244,14 @@ try {
           const detail = await page.evaluate(() => {
             const jd = (document.querySelector("[data-selector='job-intro-content'], .job-intro-container")?.innerText || "").trim();
             const rec = (document.querySelector("[class*='recruiter-info'], .name-box")?.innerText || "").replace(/\s+/g, " ").trim();
-            return { jd, rec };
+            const labels = [...document.querySelectorAll(".company-other .label-box")].map(el => el.innerText.trim());
+            const field = name => (labels.find(line => line.startsWith(name + "：") || line.startsWith(name + ":")) || "")
+              .slice(name.length + 1).trim();
+            return { jd, rec, address: field("职位地址"), scale: field("人数规模") };
           });
-          if (detail.jd) jdText = detail.jd.slice(0, 4000);
+          if (detail.address) c.work_address = detail.address;
+          if (detail.scale) c.scale = detail.scale;
+          if (detail.jd) jdText = detail.jd;
           if (detail.rec) recruiterTitle = detail.rec.slice(0, 60);
         } catch (_) {}
       }
@@ -254,7 +270,13 @@ try {
       console.error(`[猎聘 SCRAPED ${collected.length}] (${keyword || "默认"} ${kwCollected}/${totalTarget}) ${item.company_name} | ${item.job_title} | ${item.salary_range || "面议"}`);
     }
 
-    keywordStats.push({ keyword, scanned: cards.length, collected: kwCollected, earlyStopped });
+    keywordStats.push({
+      keyword, scanned: cards.length, collected: kwCollected, earlyStopped,
+      matchedNodes, skippedExisting: skippedExisting - beforeExisting,
+      skippedPreFilter: skippedPreFilter - beforeFilter,
+      listStatus: cards.length ? "PARSED" : matchedNodes ? "PARSE_FAILED"
+        : emptyNotice ? "EMPTY" : "NO_CARDS_DETECTED",
+    });
     if (handedOff) break;
     if (sIdx < searches.length - 1) {
       await page.waitForTimeout(randDelay(1200, 2000));
