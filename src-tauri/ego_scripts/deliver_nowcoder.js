@@ -75,6 +75,15 @@ try {
     process.exit(0);
   }
 
+  if (__ARGS__.strictBatch) {
+    const status = await nativeBatch(page, targetUrl, __ARGS__.chatGuard);
+    if (status !== "SENT") {
+      handedOff = true;
+      await task.handOff();
+    }
+    console.log("RESULT_JSON:" + JSON.stringify({status, taskSpaceId: task.spaceId}));
+    return;
+  }
   const clicked = await page.evaluate(() => {
     const isVisible = (el) => Boolean(el && el.offsetParent !== null);
     const candidates = [...document.querySelectorAll("button.el-button--primary, button, a")].filter(isVisible);

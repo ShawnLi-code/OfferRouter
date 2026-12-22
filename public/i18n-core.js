@@ -1315,6 +1315,13 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.2.3": `### Added
+- Preview batches in the CLI. On Windows, optionally verify chat approvals through the CLI or MCP. The batch stops on platform limits, verification prompts, incoming replies or uncertain delivery.
+- Send a resume image before the greeting on BOSS. Resume a verified unsent conversation with separate approval.
+
+### Fixed
+- Match BOSS accounts across job and chat pages, identify the selected conversation and recognize the platform competition card.
+- Remove extra space on the right side of the update dialog.`,
   "1.2.2": `### Changed
 - Choose whether to show Has client and Ideal salary in Preferences. Existing salary ranges are preserved. All three shortcuts are hidden for new users.
 - Set one minimum score from 1 to 100 in place of the previous 80 and 85 filters. Set it to 0 to disable the shortcut.

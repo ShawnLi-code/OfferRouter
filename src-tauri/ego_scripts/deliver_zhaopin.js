@@ -47,6 +47,11 @@ try {
     process.exit(0);
   }
 
+  if (__ARGS__.strictBatch && (new URL(check.url).origin !== new URL(targetUrl).origin
+      || new URL(check.url).pathname !== new URL(targetUrl).pathname)) {
+    console.log("RESULT_JSON:" + JSON.stringify({ status: "CHECK_TARGET" }));
+    process.exit(0);
+  }
   if (check.offline) {
     console.log("RESULT_JSON:" + JSON.stringify({
       status: "OFFLINE",
@@ -77,6 +82,15 @@ try {
     process.exit(0);
   }
 
+  if (__ARGS__.strictBatch) {
+    const status = await nativeBatch(page, targetUrl, __ARGS__.chatGuard);
+    if (status !== "SENT") {
+      handedOff = true;
+      await task.handOff();
+    }
+    console.log("RESULT_JSON:" + JSON.stringify({status, taskSpaceId: task.spaceId}));
+    return;
+  }
   const clicked = await page.evaluate(() => {
     const isVisible = (el) => Boolean(el && el.offsetParent !== null);
     const candidates = [...document.querySelectorAll("button.job-detail-summary__apply, button.a-button, button, a, [role='button']")]

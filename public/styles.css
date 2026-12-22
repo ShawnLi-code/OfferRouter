@@ -4196,9 +4196,6 @@ progress::-moz-progress-bar { background: var(--accent-teal); border-radius: var
 /* ==========================================================================
    v1.1.5 Software Update Modal (Rich Release Notes & Version Hero)
    ========================================================================== */
-.update-modal-shell {
-  width: min(560px, 92vw);
-}
 .update-modal-body {
   display: flex;
   flex-direction: column;

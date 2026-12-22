@@ -4,6 +4,16 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-22
+
+### Added
+- CLI 支持整批预览和人工确认。Windows 本机可选用 CLI 或 MCP 的 chat_batch，核对聊天授权、岗位、账号和简历后执行。遇到限额、验证、回复或发送结果不明时暂停。
+- BOSS 支持先发图片简历再发招呼语。核实原会话未发送并获得接续授权后，可在原会话继续。
+
+### Fixed
+- 修复 BOSS 详情页与聊天页账号标识不一致导致的误停，识别选中会话和平台竞争力分析卡片。
+- 修复版本更新弹窗右侧留白过大的问题。
+
 ## [1.2.2] - 2026-12-22
 
 ### Changed

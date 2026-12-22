@@ -1,3 +1,36 @@
+const strictBatch = __ARGS__.strictBatch === true;
+const continuation = __ARGS__.continuation;
+let boundUser = continuation?.userHash || "";
+async function checkAccount() {
+  const guard = __ARGS__.chatGuard;
+  if (!guard) return;
+  const actual = await page.evaluate(async () => {
+    const nav = document.querySelectorAll(".user-nav .nav-figure");
+    if (location.origin !== "https://www.zhipin.com" || nav.length !== 1) return null;
+    const name = nav[0].querySelector(".label-text")?.innerText.trim();
+    const avatar = nav[0].querySelector("img")?.src.match(/\/avatar\/\d+\/([a-f0-9]{32,})/i)?.[1];
+    if (!name || !avatar) return null;
+    async function hash(value) {
+      const bytes = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
+      return Array.from(new Uint8Array(bytes), b=>b.toString(16).padStart(2,"0")).join("");
+    }
+    const uid = window._PAGE?.userId;
+    if (uid != null && !/^[1-9]\d*$/.test(String(uid))) return null;
+    return {profile:await hash(name+"|"+avatar), user:uid ? await hash(String(uid)) : "",
+      chat:location.pathname.startsWith("/web/geek/chat")};
+  });
+  if (!actual || actual.profile !== guard.accountId || (actual.chat && !actual.user)
+      || (actual.user && boundUser && actual.user !== boundUser)) await stopBatch("CHECK_ACCOUNT");
+  if (actual.user) boundUser = actual.user;
+  if (!(Date.now() < guard.until * 1000)) await stopBatch("EXPIRED");
+}
+async function stopBatch(status) {
+  await task.handOff();
+  console.log("RESULT_JSON:" + JSON.stringify({ status, imageSent, textSent, taskSpaceId: task.spaceId, message: "投递暂停，未确证完成：" + status }));
+  process.exit(0);
+}
+let textSent = false;
+let imageSent = false;
 const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
 const profileId = __ARGS__.profileId || "Profile 1";
 const targetUrl = __ARGS__.targetUrl;
@@ -9,14 +42,17 @@ const shouldSendImg = Boolean(__ARGS__.hasImage);
 const imgFilePath = String(__ARGS__.normalizedImagePath || "");
 const targetChatMeta = __ARGS__.targetChatMeta || { externalId: "", companyName: "", jobTitle: "" };
 
-const task = await taskSpace("boss-deliver-" + Date.now(), { profileId });
-const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
-
+const task = continuation ? await useTaskSpace(continuation.space) : await taskSpace("boss-deliver-" + Date.now(), { profileId });
+const pages = await task.pages();
+if (continuation && (!strictBatch || !__ARGS__.chatGuard || !boundUser || pages.length !== 1 || !shouldSendImg || !greetingText || !shouldAutoSend)) await stopBatch("CHECK_TARGET");
+const page = pages[0] ?? (await task.adopt((await task.tabs())[0].page));
+let verifyState = {chatBtnText:""};
+if (!continuation) {
 await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
 await page.waitForLoadState("networkidle", { timeout: 12000 }).catch(() => {});
 await page.waitForTimeout(randDelay(2200, 3600));
 
-const verifyState = await page.evaluate(() => {
+verifyState = await page.evaluate(() => {
   const title = document.title || "";
   const body = (document.body?.innerText || "").slice(0, 900);
   const needVerify = /verify-slider|security-check|\/security(?:\/|$)|\/web\/user/i.test(location.pathname)
@@ -47,7 +83,7 @@ if (verifyState.needVerify) {
 }
 
 if (verifyState.unavailable) {
-  await task.finish({ keep: [] });
+  await task.finish({ keep: continuation ? "all" : [] });
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "JOB_UNAVAILABLE",
     taskSpaceId: task.spaceId,
@@ -74,7 +110,20 @@ const taggedStartChat = await page.evaluate(() => {
   return (btn.innerText || "").trim();
 }).catch(() => "");
 
+if (strictBatch && (verifyState.chatBtnText !== "立即沟通" || taggedStartChat !== "立即沟通"
+    || new URL(verifyState.url).origin !== "https://www.zhipin.com"
+    || new URL(verifyState.url).pathname !== new URL(targetUrl).pathname || !shouldSendImg || !greetingText)) {
+  await stopBatch("CHECK_TARGET_OR_HISTORY");
+}
 if ((taggedStartChat || verifyState.chatBtnText).includes("立即沟通")) {
+  await checkAccount();
+  if (__ARGS__.chatGuard && !await page.evaluate(meta => {
+    const text = document.body.innerText;
+    return document.querySelector(".job-banner h1")?.innerText.trim() === meta.jobTitle
+      && document.querySelector(".sider-company .company-info")?.innerText.trim() === meta.companyName
+      && !/今日沟通已达|沟通次数已达|操作频繁|账号异常|安全验证|达到上限/.test(text)
+      && ![...document.querySelectorAll(".dialog-wrap,.boss-popup__wrapper,[role=dialog]")].some(e=>e.offsetHeight>0);
+  },targetChatMeta)) await stopBatch("CHECK_TARGET_OR_RISK");
   await page.click("[data-ego-startchat='1']", { label: "click start chat" });
   await page.waitForTimeout(randDelay(2200, 3400));
 } else if ((taggedStartChat || verifyState.chatBtnText).includes("继续沟通")) {
@@ -94,14 +143,49 @@ if (await page.evaluate(() => /verify-slider|security-check|\/security(?:\/|$)/i
   process.exit(0);
 }
 
+}
 const inputSelector = "div.chat-input[contenteditable='true'], textarea.input-area, .edit-area [contenteditable='true'], .greet-boss-dialog textarea, .chat-conversation [contenteditable='true']";
 const hasInput = await page.waitForSelector(inputSelector, { state: "visible", timeout: 8000 }).then(() => true).catch(() => false);
 
 const alreadyContactedOnBoss = Boolean(!onlySendImage && !allowAlreadyContacted && verifyState.chatBtnText.includes("继续沟通"));
 const shouldSendText = Boolean(greetingText && !onlySendImage && !alreadyContactedOnBoss);
-let textSent = alreadyContactedOnBoss;
-let imageSent = false;
+textSent = alreadyContactedOnBoss;
 let imageBlockedReason = "";
+
+async function checkBatchChat(stage) {
+  if (!strictBatch) return;
+  await checkAccount();
+  if (__ARGS__.chatGuard && !boundUser) await stopBatch("CHECK_ACCOUNT");
+  const result = await page.evaluate(({id, stage, text, company, title, continuing}) => {
+    if (/verify-slider|security-check|security|web\/user/i.test(location.pathname)
+        || /安全验证|拖动滑块|扫码登录|访问异常|达到上限|操作频繁|账号异常/.test(document.body.innerText)) return "VERIFICATION_REQUIRED";
+    if (location.origin !== "https://www.zhipin.com" || !id) return "CHECK_TARGET";
+    if ([...document.querySelectorAll(".dialog-wrap,.boss-popup__wrapper,[role=dialog]")].some(e=>e.offsetHeight>0)) return "CHECK_DIALOG";
+    const active = document.querySelectorAll(".user-list li.active, .chat-user li.active, li.friend-content.active, .friend-content.selected");
+    if (active.length !== 1) return "CHECK_TARGET";
+    const row = active[0];
+    const sources = [row, row.parentElement, row.closest("li"), row.querySelector(".friend-content")]
+      .map(el=>el?.__vue__?._props?.source || el?.__vue__?.source).filter(Boolean);
+    if (!sources.length || sources.some(s=>s.encryptJobId !== id || s.brandName !== company)) return "CHECK_TARGET";
+    const lists = document.querySelectorAll(".chat-conversation .chat-message .im-list");
+    if (lists.length !== 1 || document.querySelector(".chat-conversation .position-name")?.innerText.trim() !== title) return "CHECK_TARGET";
+    const rows = [...lists[0].children];
+    if (continuing && !rows.length) return "CHECK_HISTORY";
+    if (rows.some(e=>!e.classList.contains("message-item"))) return "CHECK_HISTORY";
+    const items = rows.filter(e=>{
+      const m = e.__vue__?._props?.message;
+      const label = "你与该职位竞争者PK情况";
+      return !(m?.messageType==="articles" && m.type===4 && m.bodyType===16 && m.templateId===1
+        && m.isSelf===false && m.text===label && e.querySelector(".articles-center .message-card-top-title")?.innerText.trim()===label);
+    });
+    if (items.some(e => !e.classList.contains("item-myself"))) return "CHECK_INCOMING";
+    if (items.length !== stage || items.some(e => e.querySelector(".sending,.failed,.send-fail") || /发送失败/.test(e.innerText))) return "CHECK_HISTORY";
+    if (stage && items[0].__vue__?._props?.message?.messageType !== "image" && !items[0].querySelector("img.message-image,.message-image-content img,.msg-img img,.image-content img,.item-image img")) return "CHECK_IMAGE";
+    if (stage === 2 && (items[1].__vue__?._props?.message?.text ?? items[1].innerText.trim()) !== text) return "CHECK_TEXT";
+    return "";
+  }, {id: targetChatMeta.externalId, stage, text: greetingText, company:targetChatMeta.companyName, title:targetChatMeta.jobTitle, continuing:Boolean(continuation)});
+  if (result) await stopBatch(result);
+}
 
 async function trySendTextGreeting() {
   const activeInput = await page.waitForSelector(inputSelector, { state: "visible", timeout: 6000 }).then(() => true).catch(() => false);
@@ -109,10 +193,12 @@ async function trySendTextGreeting() {
   await page.click(inputSelector, { label: "focus chat input" });
   await page.waitForTimeout(450);
   await page.fill(inputSelector, greetingText).catch(async () => {
+    if (strictBatch) await stopBatch("CHECK_TEXT");
     await page.keyboard.paste(greetingText);
   });
   await page.waitForTimeout(randDelay(700, 1200));
   if (shouldAutoSend) {
+    await checkBatchChat(1);
     const hasUniqueSendBtn = await page.evaluate(() => {
       document.querySelectorAll("[data-ego-sendbtn]").forEach((el) => el.removeAttribute("data-ego-sendbtn"));
       const btn = document.querySelector(".greet-boss-dialog .btn-send, .chat-conversation button.btn-send, button.btn-send, .btn-send");
@@ -121,10 +207,18 @@ async function trySendTextGreeting() {
       return true;
     }).catch(() => false);
     if (hasUniqueSendBtn) {
+      if (strictBatch && !await page.evaluate(({selector, text}) => {
+        const inputs = document.querySelectorAll(selector);
+        return inputs.length === 1 && (inputs[0].value ?? inputs[0].innerText) === text
+          && document.querySelectorAll(".btn-send").length === 1;
+      }, {selector:inputSelector, text:greetingText})) await stopBatch("CHECK_TEXT");
+      await checkBatchChat(1);
       await page.click("[data-ego-sendbtn='1']", { label: "send greeting message" }).catch(async () => {
+        if (strictBatch) await stopBatch("CHECK_TEXT");
         await page.press(inputSelector, "Enter");
       });
     } else {
+      if (strictBatch) await stopBatch("CHECK_TEXT");
       await page.press(inputSelector, "Enter");
     }
     textSent = true;
@@ -149,6 +243,7 @@ async function inspectChatImgBtn() {
 }
 
 async function trySendResumeImage(allowNavigateChat) {
+  if (continuation) { await checkBatchChat(0); allowNavigateChat = false; }
   if (allowNavigateChat) {
     const canOpenChat = await page.evaluate(() => {
       if (!location.pathname.includes("/job_detail/")) return false;
@@ -210,6 +305,7 @@ async function trySendResumeImage(allowNavigateChat) {
   }
 
   if (imgBtnState.found && imgBtnState.enabled) {
+    await checkBatchChat(0);
     await page.setInputFiles("input[data-ego-chat-img='1']", [imgFilePath]);
     await page.waitForTimeout(1600);
 
@@ -230,6 +326,7 @@ async function trySendResumeImage(allowNavigateChat) {
           /^(?:发送|确定|确认发送|确认)$/.test((b.innerText || "").trim())
         );
         if (btn && doConfirm) {
+          if (wraps.length !== 1 || !w.querySelector("img[src^='blob:'],img[src^='data:image']") || !/^(发送|确认发送)$/.test(btn.innerText.trim())) return {blocked:true,reason:"CHECK_DIALOG"};
           btn.setAttribute("data-ego-confirm-img", "1");
           return { blocked: false, needClickConfirm: true };
         }
@@ -241,6 +338,7 @@ async function trySendResumeImage(allowNavigateChat) {
       imageBlockedReason = afterSet.reason;
     } else {
       if (afterSet.needClickConfirm && shouldAutoSend) {
+        await checkBatchChat(0);
         await page.click("[data-ego-confirm-img='1'] >> nth=0", { label: "confirm send resume image" }).catch(() => {});
       }
       await page.waitForTimeout(1800);
@@ -255,10 +353,21 @@ async function trySendResumeImage(allowNavigateChat) {
 }
 
 if (shouldSendImg) {
-  await trySendResumeImage(Boolean(onlySendImage || alreadyContactedOnBoss || !shouldSendText));
+  await trySendResumeImage(Boolean(strictBatch || onlySendImage || alreadyContactedOnBoss || !shouldSendText));
+}
+if (strictBatch) {
+  if (!imageSent) { await checkBatchChat(0); await stopBatch("IMAGE_BLOCKED"); }
+  imageSent = false;
+  await checkBatchChat(1);
+  imageSent = true;
 }
 if (shouldSendText) {
   await trySendTextGreeting();
+}
+if (strictBatch) {
+  textSent = false;
+  await checkBatchChat(2);
+  textSent = true;
 }
 if (shouldSendImg && !imageSent && textSent && !imageBlockedReason) {
   await trySendResumeImage(true);
@@ -266,7 +375,7 @@ if (shouldSendImg && !imageSent && textSent && !imageBlockedReason) {
 
 if (alreadyContactedOnBoss) {
   const finalUrl = await page.url().catch(() => "");
-  await task.finish({ keep: [] });
+  await task.finish({ keep: continuation ? "all" : [] });
   const message = imageSent
     ? "🛡️ 检测到 Boss 之前已与该岗位沟通过（「继续沟通」），已跳过重复发文字并直接补发图片简历！"
     : "🛡️ 检测到 Boss 上此前已和该岗位沟通过（「继续沟通」），已拦截重复发招呼语并自动同步记录";
@@ -285,7 +394,7 @@ if (alreadyContactedOnBoss) {
 
 if (shouldAutoSend && (textSent || imageSent)) {
   const finalUrl = await page.url().catch(() => "");
-  await task.finish({ keep: [] });
+  await task.finish({ keep: continuation ? "all" : [] });
   const status = imageSent
     ? "SENT_WITH_IMAGE"
     : (shouldSendImg ? "SENT_TEXT_PENDING_IMAGE" : "SENT");

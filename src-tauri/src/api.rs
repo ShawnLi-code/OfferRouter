@@ -3730,6 +3730,16 @@ pub async fn dispatch(
                     return ApiResponse::err(403, format!("黑名单拦截：公司「{cname}」在避坑黑名单中（{reason}）。"));
                 }
             }
+            let strict_batch = body.get("batchTarget").is_some();
+            let continuation=&body["batchTarget"]["continuation"];
+            let continuing=strict_batch && continuation.is_object() && body["chatGuard"].is_object() && job["platform"]=="boss";
+            if strict_batch {
+                let target = &body["batchTarget"];
+                if ["company_name","job_title","job_url","platform"].iter().any(|k| target[*k]!=job[*k])
+                    || job["status"]!=(if continuing {"PREPARED"}else{"NEW"}) || body["profileId"]!="Profile 1" {
+                    return ApiResponse::err(409,"批次目标发生变化");
+                }
+            }
             let manual_mark = body.get("manualMark").and_then(|v| v.as_bool()).unwrap_or(false);
             let cur_plat = job.get("platform").and_then(|v| v.as_str()).unwrap_or("boss");
             let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
@@ -3772,6 +3782,9 @@ pub async fn dispatch(
                 }));
             }
 
+            if strict_batch && cur_plat=="boss" && active_tr["profile_id"]!=pid {
+                return ApiResponse::err(409,"当前投递账号不匹配");
+            }
             let breaker_active = if cur_plat == "boss" {
                 active_tr.get("breaker_active").and_then(|v| v.as_bool()).unwrap_or(false)
             } else {
@@ -3805,7 +3818,11 @@ pub async fn dispatch(
                 .collect();
             let already_this = matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW")
                 || same_account_hit.is_some();
-            if !only_send_image && !force_repeat && already_this {
+            let pending_only=continuing && active_history.len()==1 && same_account_hit.is_some_and(|l|
+                l["id"]==continuation["logId"] && l["job_id"]==id && l["profile_id"]==pid
+                && l["status"]=="PREPARED" && l["action"]=="AUTO_SEND" && l["greeting_text"]==body["greetingText"]
+                && l["text_sent"]==false && l["image_sent"]==false);
+            if (continuing && !pending_only) || (!only_send_image && !force_repeat && already_this && !pending_only) {
                 return ApiResponse::err_payload(409, json!({
                     "code": "DUPLICATE_GREETING",
                     "error": format!("防重复拦截：该岗位/公司「{cname}」此前已由 {pid} 沟通过，已阻止重复发送！如需补发图片请点「补发图片简历」。")
@@ -3857,6 +3874,8 @@ pub async fn dispatch(
                     json!({
                         "profileId": pid,
                         "targetUrl": jurl,
+                        "strictBatch": strict_batch,
+                        "chatGuard":body["chatGuard"],
                         "autoSend": auto_send,
                     }),
                     80,
@@ -3921,6 +3940,9 @@ pub async fn dispatch(
             let img_meta = state.db.get_resume_image_meta();
             let has_img = send_img && img_meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
             let img_path = img_meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("").replace('\\', "/");
+            if strict_batch && (!has_img || std::path::Path::new(&img_path) != state.db.resume_assets_dir.join("resume-image.png")) {
+                return ApiResponse::err(409, "批次图片不匹配");
+            }
 
             let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
             let target_url = if jurl.starts_with("http://") || jurl.starts_with("https://") {
@@ -3944,6 +3966,9 @@ pub async fn dispatch(
                     "greetingText": greeting,
                     "autoSend": auto_send,
                     "onlySendImage": only_send_image,
+                    "strictBatch": strict_batch,
+                    "chatGuard": body["chatGuard"],
+                    "continuation": if continuing {continuation.clone()}else{Value::Null},
                     "allowAlreadyContacted": force_repeat,
                     "hasImage": has_img,
                     "normalizedImagePath": img_path,
@@ -4019,7 +4044,7 @@ pub async fn dispatch(
                 "image_sent": image_sent,
                 "image_status": next_img_delivery,
                 "status": if is_sent { "DELIVERED" } else { "PREPARED" },
-                "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or("已发出"),
+                "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or(if is_sent { "已发出" } else { "未确认发送，请核对会话" }),
             }));
 
             return ApiResponse::ok(json!({

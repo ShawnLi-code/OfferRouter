@@ -1,3 +1,4 @@
+mod batch;
 use boss_ai_router_lib::{
     api::{dispatch, AppState, NoopEventSink},
     db::Database,
@@ -58,7 +59,7 @@ fn schema(name: &str, key: &str) -> Value {
     }
 }
 fn catalog() -> Vec<Tool> {
-    include_str!("tools.txt")
+    let mut tools: Vec<Tool> = include_str!("tools.txt")
         .lines()
         .map(|line| {
             let mut words = line.split_whitespace();
@@ -93,7 +94,12 @@ fn catalog() -> Vec<Tool> {
                 info,
             }
         })
-        .collect()
+        .collect();
+    tools.push(Tool{name:"chat_batch",method:"LOCAL",route:"",mode:"act",info:json!({
+        "name":"chat_batch","description":"五平台聊天核验。默认预览。将 confirmationRequest 原样发到指定私聊，收到本人回复后用相同 plan 和 approvalSeq 执行。遇 STOPPED 勿重试。",
+        "inputSchema":{"type":"object","required":["plan"],"additionalProperties":false,"properties":{"plan":{"type":"object","description":"profileId=Profile 1, accountId=账号标识，jobs=[{id,platform,greetingText}]，boss 先图后文，liepin/zhaopin/job51/nowcoder 仅原生申请，plan 须含 resumeId"},"approvalSeq":{"type":"integer","minimum":1}}}
+    })});
+    tools
 }
 fn valid(s: &Value, v: &Value) -> bool {
     if let Some(opts) = s["enum"].as_array() {
@@ -217,6 +223,9 @@ impl Router {
             .iter()
             .find(|t| t.name == name)
             .ok_or("未知或未启用的操作")?;
+        if name == "chat_batch" {
+            return Ok(batch::chat(args).await.unwrap_or_else(|e|json!({"ok":false,"status":"STOPPED","error":e,"next":"暂停并在聊天中核实，不自动重试"})));
+        }
         let (path, body) = t.prepare(args)?;
         if t.mode == "manual" {
             if !manual || !io::stdin().is_terminal() {
@@ -309,7 +318,12 @@ async fn rpc(r: &mut Router, req: Value) -> Option<Value> {
                 .call(name, args, false)
                 .await
                 .unwrap_or_else(|e| json!({"ok":false,"error":e}));
-            json!({"isError":v["ok"]!=true,"content":[{"type":"text","text":v.to_string()}]})
+            let mut result =
+                json!({"isError":v["ok"]!=true,"content":[{"type":"text","text":v.to_string()}]});
+            if name == "chat_batch" {
+                result["structuredContent"] = v;
+            }
+            result
         }
         _ => return Some(error(id, -32601, "Method not found")),
     };
@@ -328,6 +342,8 @@ fn is_cancel(req: &Value) -> bool {
 #[tokio::main]
 async fn main() {
     const HELP: &str = "offerrouter list | describe NAME | NAME [JSON|-] [--confirm] | mcp
+offerrouter chat_batch JSON|-  BOSS 聊天授权 v1
+offerrouter batch PLAN.json [--confirm]  Windows 本人整批确认一次，默认只预览。查看 describe batch
 Set OFFERROUTER_DATA_DIR to an absolute directory.
 MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
     let mut a = env::args().skip(1);
@@ -373,11 +389,22 @@ MCP: health + OFFERROUTER_TOOLS (comma separated; no manual tools).";
             drop(tx);
             thread.join().unwrap();
         }
+        "batch" => match batch::run(a.collect()).await {
+            Ok(out) => println!("{out}"),
+            Err(e) => {
+                println!("{}", json!({"ok":false,"error":e}));
+                std::process::exit(1)
+            }
+        },
         "list" => println!("{}", r.list()),
         "help" | "--help" | "-h" => println!("{HELP}"),
         _ => {
             let result = if cmd == "describe" {
                 let name = a.next().unwrap_or_default();
+                if name == "batch" {
+                    println!("{}", batch::description());
+                    return;
+                }
                 r.tools
                     .iter()
                     .find(|t| t.name == name)

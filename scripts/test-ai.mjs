@@ -20,7 +20,8 @@ function cli(name, args = {}, status = 0) {
 }
 try {
   const [catalog] = run(["list"]);
-  assert.equal(catalog.length, 55);
+  assert.equal(catalog.length, 56);
+  assert(catalog.some(t=>t.name==="chat_batch"));
   assert.equal(cli("health").data.db_path, join(dir, "router.db"));
   const jobs = [1, 2].map(i => ({company_name: "虚构公司" + i, job_title: "测试工程师", job_url: "https://example.invalid/" + i, external_id: "test-" + i}));
   assert(cli("import_jobs", {jobs}).ok);
