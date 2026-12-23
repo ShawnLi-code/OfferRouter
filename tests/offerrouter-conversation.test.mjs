@@ -32,12 +32,13 @@ function fixture(host="www.zhipin.com"){
   const conversation=vm.runInContext(code.split("const task=await")[0]+";conversation",context);
   const page={evaluate:(f,arg)=>f(arg),fill:(_,t)=>{editor.value=t},waitForTimeout:async()=>{},setInputFiles:(_,paths)=>{actions++;add("2",true,"",paths[0],paths[0]==="demo.png")}};
   const meta={hosts:[host],company:"虚构",title:"测试",accountId:boss?hash("demo|"+avatar):"demo",conversationId:"peer",jobId:"job",kind:"read"};
-  return {call:patch=>conversation(page,{...meta,...patch}),actions:()=>actions,document,add};
+  return {input,panel,page,messages,call:patch=>conversation(page,{...meta,...patch}),actions:()=>actions,document,add};
 }
-for(const host of ["www.zhipin.com","i.zhaopin.com","www.liepin.com","i.51job.com","www.nowcoder.com"]){
+for(const host of ["www.zhipin.com","i.zhaopin.com","www.liepin.com","i.51job.com","we.51job.com","www.nowcoder.com"]){
  for(const kind of ["text","image","pdf"])test(host+" "+kind+" verifies one outgoing item",async()=>{
    const f=fixture(host);
-   const {messages:expected,status}=await f.call({});
+   const {messages,status}=await f.call({});
+   const expected=messages.map(row=>Object.fromEntries(Object.entries(row).sort()));
    assert.equal(status,"READ");
    const filename=kind==="image"?"demo.png":"demo.pdf";
    const r=await f.call({expected,kind,filename,path:filename,text:"您好，附件已发。"});
@@ -58,4 +59,38 @@ test("wrong account, changed recipient, new HR message, platform challenge stop 
  f.document.body.innerText="安全验证";
  assert.equal((await f.call({kind:"text",expected})).status,"VERIFICATION_REQUIRED");
  assert.equal(f.actions(),0);
+});
+
+for(const [host,selector] of [["i.zhaopin.com",".im-session-item"],["www.liepin.com",".chat-session-item"],["www.nowcoder.com",".message-session"],["we.51job.com",".chat-item"]]){
+  test(host+" visible inbox is read only and account bound",async()=>{
+    const f=fixture(host),query=f.document.querySelectorAll;
+    assert.equal((await f.call({kind:"inbox"})).status,"NOT_READY");
+    f.document.querySelectorAll=s=>s.includes(selector)?[{offsetHeight:1,dataset:{sessionId:"session",jobId:"job",companyName:"demo",autoGreeting:"true"},
+      querySelector:q=>q.includes(".badge")?{innerText:"2"}:null}]:query(s);
+    const r=await f.call({kind:"inbox"});
+    assert.equal(r.status,"INBOX");
+    assert.equal(r.items[0].conversationId,"session");
+    assert.equal(r.items[0].automatic,true);
+    assert.equal(r.items[0].unread,2);
+    assert.equal((await f.call({kind:"inbox",accountId:"other"})).status,"CHECK_ACCOUNT");
+    assert.equal(f.actions(),0);
+  });
+}
+test("BOSS detects missing and ambiguous attachment controls before upload",async()=>{
+  const f=fixture();
+  f.input.accept=".png";
+  const {messages:expected,attachmentControls}=await f.call({});
+  assert.equal(attachmentControls.pdf,false);
+  assert.equal(attachmentControls.image,true);
+  assert.equal((await f.call({kind:"pdf",expected})).status,"CHECK_ATTACHMENT");
+  const query=f.panel.querySelectorAll;
+  f.panel.querySelectorAll=s=>s.startsWith("input")?[f.input,f.input]:query(s);
+  assert.equal((await f.call({kind:"image",expected})).status,"CHECK_ATTACHMENT");
+  assert.equal(f.actions(),0);
+});
+for(const kind of ["image","pdf"])test("BOSS wrong receipt "+kind,async()=>{
+  const f=fixture();
+  const {messages:expected}=await f.call({});
+  f.page.setInputFiles=()=>f.add("2",true,"","wrong",kind==="image");
+  assert.equal((await f.call({kind,expected,filename:"demo"})).status,"UNKNOWN");
 });

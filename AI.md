@@ -99,10 +99,10 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 | 平台 | 搜岗、新沟通 | 收件箱 | 已选会话 |
 | --- | --- | --- | --- |
 | BOSS | search、scrape、batch 先图后文 | sync_boss、chat_sync | send 或 conversation |
-| 智联 | search、batch | sync | conversation |
-| 猎聘 | search、batch，纯聊天岗位只可明确指定首招呼 | 尚无全量巡检 | conversation |
-| 牛客 | search、batch | sync | conversation |
-| 前程无忧 | search、batch | sync | conversation |
+| 智联 | search、batch | sync、conversation (inbox) | conversation |
+| 猎聘 | search、batch，纯聊天岗位只可明确指定首招呼 | conversation (inbox)，只读可见列表 | conversation |
+| 牛客 | search、batch | sync、conversation (inbox) | conversation |
+| 前程无忧 | search、batch | sync、conversation (inbox) | conversation |
 
 上述为程序入口。页面无有效账号标识、无已选简历、无附件上传控件、平台要求双方先沟通等情况会限制实际可用性。在线简历同步、保存本地副本和向平台写回是三件事。resume_save 仅保存本地副本。登录、平台验证与跨站在线简历写回不由这些接口代办。
 
@@ -113,7 +113,9 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 - batch 和 chat_batch 共用入口。用 UTF-8 标准输入传下方 JSON 到 offerrouter chat_batch -，默认只返回 PREVIEW 和 requestSha256。执行方核对范围后，在顶层带回原 requestSha256 并加 execute=true。不要把预览或授权当作成功。仅 COMPLETED 代表全部完成，部分完成查 outcomes 和投递日志。旧版 approvalSeq 仅用于兼容本机旧策略，不传时不进入旧版私聊校验。兼容 batch PLAN.json 文件预览，旧 --confirm 表示直接执行该文件，不再弹窗。
 - BOSS 新投递先图后文。保留账号、快照、简历、公司及岗位去重、限额、熔断和结果核验。停批或中断后保留 .attempt 和 chat-flight.sqlite，先核对实际历史，禁止自动重试。已核实的 BOSS 原会话接续仅限单岗原记录，continuation 填 logId、space、userHash。
 - 已有会话用 conversation。先传 id、space、accountId、conversationId、kind=read，读取当前唯一已选会话及 snapshot。BOSS 的 accountId 为姓名、竖线、头像标识拼接后的 SHA-256，conversationId 为选中招聘人的 encryptUid、encryptBossId 或 uid。其他平台依赖页面公开的账号、岗位和会话标识。写入时带回相同快照，kind=text 加 text，kind=image 或 pdf 加对应 assetSha256。仅使用已保存的 resume-image.png 或 resume-source.pdf。每次发送后重新读取。首次发图、文件上传和聊天回复是不同的外发动作。页面不能证明身份、收件人或结果时停止。仅在页面公开可靠标识和控件时可用，尚未逐站实测。
-- funnel 查询桌面漏斗。capabilities 展示平台入口和配置模型，不能证明实际模型或平台在线。BOSS 专项入口有 sync_boss、chat_sync、suggest、send。其他平台用 conversation 处理已有会话，猎聘尚无全量收信巡检适配。
+- funnel 查询桌面漏斗。capabilities 展示平台入口和配置模型，不能证明实际模型或平台在线。BOSS 专项入口有 sync_boss、chat_sync、suggest、send。其他平台用 conversation 处理已有会话。
+- 四平台可调用 `conversation`，例如 `{"kind":"inbox","platform":"liepin","space":"demo","accountId":"example"}`。仅检查已接管空间内单页的可见列表，不点击、不翻页、不写入岗位。未识别列表返回 NOT_READY。unread 为 null 表示数量未知。缺失会话标识时不能凭预览发消息。猎聘全量收信和四站真实页面均待验收。
+- read 返回 attachmentControls.image 和 pdf，表示检测到唯一空闲的对应文件控件。附件发送仍须另核验文件摘要、会话及回执。automatic 仅标记页面明确标识的自动招呼。首招呼遇到明确标记返回 AUTO_GREETING，无法区分的己方记录返回 AUTO_GREETING_OR_HISTORY，均暂停。智联优先核对已选简历，遇弹窗或选择冲突时暂停。
 
 #### 同一授权跨平台执行
 
@@ -133,7 +135,7 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 
 ## 首招呼和回复预览
 
-已配置本机 Magpie 时，settings 的 llm_model 可设为 group/free，供评分、背调补全、首招呼、回复和调优共用。draft_preview 也可单次指定 route 为 group/free。组路由由 Magpie 管理，应用不再叠加 WorkBuddy 备用。group/free 是路由名称，不保证所有成员零积分。核对实际响应及网关计费，遇异常暂停。首招呼的拟稿时间、模型和内容摘要保存在 group-draft.sqlite，不记录正文。
+已配置本机 Magpie 时，settings 的 llm_model 可设为 group/free，供评分、背调补全、首招呼、回复和调优共用。draft_preview 也可单次指定 route 为 group/free。draft_preview 的 model_identity 为 route_only 时仅披露组名，undisclosed 表示未披露，reported_model 表示响应给出了具体名称。仅组名不能通过 verified_free_model，模型名称也不证明实际费用。组路由由 Magpie 管理，应用不再叠加 WorkBuddy 备用。group/free 是路由名称，不保证所有成员零积分。核对实际响应及网关计费，遇异常暂停。首招呼的拟稿时间、模型和内容摘要保存在 group-draft.sqlite，不记录正文。
 
 
 用 `offerrouter describe draft_preview` 查看参数，`offerrouter draft_preview -` 从标准输入读取一个 JSON 对象。若设置工具清单，须包含 draft_preview。要求 OFFERROUTER_DATA_DIR 指向绝对路径。预览只读 router.db 中的模型和风格设置，将传入的素材提交给已配置的模型，请使用模拟或脱敏数据。不会读取已存简历、写岗位或发送聊天消息。

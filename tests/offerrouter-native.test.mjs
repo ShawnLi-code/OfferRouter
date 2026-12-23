@@ -10,7 +10,7 @@ for (const platform of ["liepin","job51","zhaopin","nowcoder"]) {
     new (Object.getPrototypeOf(async()=>{}).constructor)(script("native_batch")+"\n"+code);
   });
 }
-for (const [scenario,expected,clicks] of [["ok","SENT",1],["popup","CHECK_DIALOG",0],["limit","LIMIT",0],["wrong","CHECK_ACCOUNT",0],["missing","CHECK_RESUME",0],["unknown","UNKNOWN",1],["verify","VERIFICATION_REQUIRED",0]]) {
+for (const [scenario,expected,clicks] of [["ok","SENT",1],["popup","CHECK_DIALOG",0],["limit","LIMIT",0],["wrong","CHECK_ACCOUNT",0],["missing","CHECK_RESUME",0],["conflict","CHECK_RESUME",0],["unknown","UNKNOWN",1],["verify","VERIFICATION_REQUIRED",0]]) {
   test("native "+scenario,async()=>{
     let count=0;
     const target="https://www.liepin.com/job/123.shtml";
@@ -18,7 +18,7 @@ for (const [scenario,expected,clicks] of [["ok","SENT",1],["popup","CHECK_DIALOG
       querySelectorAll(s){
         const el={offsetHeight:1,dataset:{userId:scenario==="wrong"?"bad":"u",resumeId:"r"}};
         if(s.startsWith("[role"))return scenario==="popup"?[el]:[];
-        if(s.startsWith("[data"))return scenario==="missing"?[]:[el];
+        if(s.startsWith("[data"))return scenario==="missing"?[]:scenario==="conflict"?[el,el]:[el];
         if(s.startsWith("header"))return [el];
         return [{...el,innerText:count&&scenario!=="unknown"?"已投递":"立即投递",click(){count++}}];
       }};
@@ -38,7 +38,7 @@ async function simulate(platform,scenario,only=true){
   const el={offsetHeight:1};
   const editor={...el,value:"",setAttribute(){}};
   const message=mine=>({...el,innerText:job.greetingText,matches:()=>mine,querySelector:()=>null});
-  const list={...el,children:scenario==="auto"?[message(true)]:[]};
+  const list={...el,children:scenario==="marked"?[{...message(true),dataset:{autoGreeting:"true"}}]:scenario==="auto"?[message(true)]:[]};
   const panel={...el,dataset:{jobId:scenario==="wrong"?"other":"123",jobTitle:"测试",companyName:"示例"},
     querySelector:()=>null,
     querySelectorAll(s){
@@ -65,6 +65,7 @@ async function simulate(platform,scenario,only=true){
   return [r.status,r.applied,r.textSent,actions];
 }
 for(const platform of ["liepin","zhaopin","job51","nowcoder"]){
+  test(platform+" automatic greeting stops after application",async()=>assert.deepEqual(await simulate(platform,"marked",false),["AUTO_GREETING",true,false,["apply","open"]]));
   test(platform+" explicit greeting only",async()=>assert.deepEqual(await simulate(platform,"chatOnly"),["SENT",false,true,["open","text"]]));
   test(platform+" application then greeting",async()=>assert.deepEqual(await simulate(platform,"ok",false),["SENT",true,true,["apply","open","text"]]));
 }

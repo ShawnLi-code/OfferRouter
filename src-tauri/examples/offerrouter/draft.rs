@@ -60,6 +60,7 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
         group_settings(&mut settings)?;
         if mode != "greeting" {
             let mut result = generate(&settings, &input).await;
+            result["model_identity"] = json!(identity(&result));
             result["configured_model"] = json!("group/free");
             result["requested_model"] = json!("group/free");
             result["verified_free_model"] =
@@ -78,6 +79,7 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
         .map_err(|_| "无法登记拟稿")?;
         let attempt = db.last_insert_rowid();
         let mut result = generate(&settings, &input).await;
+        result["model_identity"] = json!(identity(&result));
         result["requested_model"] = json!("group/free");
         result["local_fallback"] = json!(false);
         result["cache_hit"] = json!(false);
@@ -167,6 +169,13 @@ fn group_settings(opts: &mut std::collections::HashMap<String, String>) -> Resul
     opts.insert("_preview_free".into(), String::new());
     Ok(())
 }
+fn identity(v: &Value) -> &'static str {
+    match v["response_model"].as_str().map(str::trim) {
+        None | Some("") => "undisclosed",
+        Some(m) if m.starts_with("group/") => "route_only",
+        Some(_) => "reported_model",
+    }
+}
 fn verified(v: &Value) -> bool {
     v["ok"] == true
         && v["used_llm"] == true
@@ -205,6 +214,9 @@ fn group_is_scoped() {
     assert!(verified(&v));
     v["response_model"] = json!("group/free");
     assert!(!verified(&v));
+    assert_eq!(identity(&v), "route_only");
+    v["response_model"] = Value::Null;
+    assert_eq!(identity(&v), "undisclosed");
     assert!(tool()
         .prepare(json!({"mode":"greeting","route":"other"}))
         .is_err());

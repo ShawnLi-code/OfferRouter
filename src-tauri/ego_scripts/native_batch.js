@@ -8,11 +8,12 @@ async function nativeBatch(page, targetUrl, guard) {
     if (location.origin !== target.origin || location.pathname !== target.pathname) return "CHECK_TARGET";
     if (/安全验证|验证码|扫码登录|拖动滑块|人机验证|操作频繁|账号异常/.test(body)) return "VERIFICATION_REQUIRED";
     if (/限额|次数不足|达到上限|今日已达|开通会员后|支付后/.test(body)) return "LIMIT";
-    if (all("[role=dialog],dialog,.el-dialog,.ant-modal,.dialog-wrap,.apply-component-resume-dialog").length) return "CHECK_DIALOG";
+    if (all("[role=dialog],dialog,.el-dialog,.ant-modal,.zp-dialog,.a-modal,.a-dialog,.dialog-wrap,.apply-component-resume-dialog").length) return "CHECK_DIALOG";
     if (guard) {
       if (!(Date.now() < guard.until * 1000)) return "EXPIRED";
       const users = all("header [data-user-id],.user-info[data-user-id],.user-avatar[data-user-id]");
-      const resumes = all("[data-resume-id].selected,[data-resume-id][aria-selected=true],[data-resume-id][data-default=true]");
+      const selected = all("[data-resume-id].selected,[data-resume-id][aria-selected=true],[data-resume-id][aria-checked=true],[data-resume-id]:checked,[data-resume-id]:has(input[type=radio]:checked)");
+      const resumes = selected.length ? selected : all("[data-resume-id][data-default=true]:not([aria-selected=false]):not([aria-checked=false]):not(:has(input[type=radio])):not(input)");
       if (users.length !== 1 || users[0].dataset.userId !== guard.accountId) return "CHECK_ACCOUNT";
       if (resumes.length !== 1 || resumes[0].dataset.resumeId !== guard.resumeId) return "CHECK_RESUME";
     }
@@ -54,7 +55,7 @@ async function nativeDelivery(page, args) {
     if (location.origin!==url.origin || location.pathname!==url.pathname) return "CHECK_TARGET";
     if (/安全验证|验证码|扫码登录|滑动验证|人机验证|操作频繁|账号异常/.test(body)) return "VERIFICATION_REQUIRED";
     if (/限额|次数不足|达到上限|今日已达|开通会员后|支付后/.test(body)) return "LIMIT";
-    if (all(document,"[role=dialog],dialog,.el-dialog,.ant-modal,.dialog-wrap").length) return "CHECK_DIALOG";
+    if (all(document,"[role=dialog],dialog,.el-dialog,.ant-modal,.zp-dialog,.a-modal,.a-dialog,.dialog-wrap").length) return "CHECK_DIALOG";
     if (!(Date.now()<guard.until*1000)) return "EXPIRED";
     const users=all(document,"header [data-user-id],.user-info[data-user-id],.user-avatar[data-user-id]");
     if (users.length!==1 || users[0].dataset.userId!==guard.accountId) return "CHECK_ACCOUNT";
@@ -79,6 +80,8 @@ async function nativeDelivery(page, args) {
     const items=[...lists[0].children];
     const mine=e=>e.matches(".item-myself,.message-self,[data-sender=self]") || e.querySelector(".im-message__bubble--me");
     if (items.some(e=>!mine(e))) return "CHECK_INCOMING";
+    if (items.some(e=>e.dataset?.autoGreeting==="true" || e.dataset?.messageType==="auto_greeting" ||
+        e.querySelector(".auto-greeting,[data-auto-greeting=true]"))) return "AUTO_GREETING";
     if (stage==="verify") {
       if (items.length!==1) return "UNKNOWN_TEXT";
       const text=(items[0].querySelector(".im-message__bubble-inner,.message-text")||items[0]).innerText.trim();

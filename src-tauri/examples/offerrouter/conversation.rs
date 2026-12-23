@@ -9,24 +9,61 @@ pub(super) fn tool() -> Tool {
         route: "",
         mode: "act",
         info: json!({
-        "name":"conversation","description":"读取已选会话或按原快照回复、发送已保存的 PNG/PDF。须唯一核实账号、公司、岗位、会话、消息与发送结果。仅限已接管的 Ego 空间。",
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["id","space","accountId","conversationId","kind"],"properties":{
-        "id":{"type":"integer","minimum":1},"space":{"type":"string"},"accountId":{"type":"string"},"conversationId":{"type":"string"},"kind":{"type":"string","enum":["read","text","image","pdf"]},"text":{"type":"string"},"snapshot":{"type":"string"},"assetSha256":{"type":"string"}
+        "name":"conversation","description":"inbox 传 platform、space、accountId 只读当前可见会话列表。其他操作另需 id 和 conversationId。读取已选会话或按原快照回复、发送已保存的 PNG/PDF。须唯一核实账号、公司、岗位、会话、消息与发送结果。仅限已接管的 Ego 空间。",
+        "inputSchema":{"type":"object","additionalProperties":false,"required":["space","accountId","kind"],"properties":{"platform":{"type":"string","enum":["liepin","job51","nowcoder","zhaopin"]},
+        "id":{"type":"integer","minimum":1},"space":{"type":"string"},"accountId":{"type":"string"},"conversationId":{"type":"string"},"kind":{"type":"string","enum":["inbox","read","text","image","pdf"]},"text":{"type":"string"},"snapshot":{"type":"string"},"assetSha256":{"type":"string"}
         }}}),
     }
+}
+fn page_job_id<'a>(platform: &str, external: &'a str) -> Option<&'a str> {
+    let id = external
+        .strip_prefix(&format!("{platform}:"))
+        .unwrap_or(external);
+    (!id.is_empty() && !id.contains(':') && !id.contains('/') && !id.contains(char::is_whitespace))
+        .then_some(id)
+}
+#[test]
+fn native_job_keys() {
+    for p in ["liepin", "job51", "nowcoder", "zhaopin"] {
+        assert_eq!(page_job_id(p, &format!("{p}:001")), Some("001"));
+        assert_eq!(page_job_id(p, "boss:001"), None);
+        assert_eq!(page_job_id(p, &format!("{p}:company::title")), None);
+    }
+    assert_eq!(page_job_id("boss", "abc"), Some("abc"));
 }
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
-    let id = a["id"].as_i64().ok_or("岗位编号缺失")?;
-    let j = state.db.get_job_by_id(id).ok_or("岗位不存在")?;
+    let inbox = a["kind"] == "inbox";
+    let id = a["id"].as_i64().unwrap_or(0);
+    if !inbox && id <= 0 {
+        return Err("岗位编号缺失".into());
+    }
+    let j = if inbox {
+        if a["platform"] == "boss" {
+            return Err("BOSS 请用 sync".into());
+        }
+        json!({"platform":a["platform"]})
+    } else {
+        state.db.get_job_by_id(id).ok_or("岗位不存在")?
+    };
+    for field in ["accountId", "conversationId"] {
+        if !(inbox && field == "conversationId")
+            && !a[field].as_str().is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(format!("缺少 {field}"));
+        }
+    }
     let platform = j["platform"].as_str().ok_or("无平台")?;
+    if a.get("platform").is_some_and(|p| p != platform) {
+        return Err("平台不匹配".into());
+    }
     let hosts = match platform {
         "boss" => vec!["www.zhipin.com"],
         "zhaopin" => vec!["i.zhaopin.com", "www.zhaopin.com"],
         "liepin" => vec!["www.liepin.com", "c.liepin.com"],
-        "job51" => vec!["i.51job.com", "jobs.51job.com"],
+        "job51" => vec!["we.51job.com", "i.51job.com", "jobs.51job.com"],
         "nowcoder" => vec!["www.nowcoder.com"],
         _ => return Err("非招聘平台".into()),
     };
@@ -44,11 +81,16 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
     {
         return Err("熔断中".into());
     }
-    let job_id = j["external_id"]
+    let external = j["external_id"].as_str().unwrap_or("");
+    let job_id = if inbox {
+        ""
+    } else {
+        page_job_id(platform, external).ok_or("无平台岗位编号")?
+    };
+    let space = a["space"]
         .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("无平台岗位编号")?;
-    let space = a["space"].as_str().ok_or("缺少空间")?;
+        .filter(|s| !s.is_empty())
+        .ok_or("缺少空间")?;
     if !space
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
@@ -61,6 +103,9 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
         .map(String::as_str)
         .unwrap_or("");
     let mut meta = json!({"space":space,"hosts":hosts,"company":j["company_name"],"title":j["job_title"],"jobId":job_id,"accountId":a["accountId"],"conversationId":a["conversationId"],"kind":"read"});
+    if inbox {
+        meta["kind"] = json!("inbox");
+    }
     let dir = &state.db.resume_assets_dir;
     let script = include_str!("../../ego_scripts/conversation.js");
     let scope = if platform == "boss" {
@@ -83,6 +128,11 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
     };
     let (log, _, _) = run(meta.clone()).await?;
     let r = parse_marked_json(&log).map_err(|_| "无法核实原会话")?;
+    if inbox {
+        return Ok(
+            json!({"ok":r["status"]=="INBOX" && r["items"].is_array(),"status":r["status"],"platform":platform,"coverage":"visible","items":r["items"]}),
+        );
+    }
     if r["status"] != "READ" || !r["messages"].is_array() {
         return Ok(json!({"ok":false,"status":r["status"]}));
     }
@@ -95,7 +145,7 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
     let asset = |file: &str| fs::read(dir.join(file)).ok().map(|b| hash(&b));
     if kind == "read" {
         return Ok(
-            json!({"ok":true,"status":"READ","snapshot":key,"messages":r["messages"],"pdf":asset("resume-source.pdf"),"image":asset("resume-image.png")}),
+            json!({"ok":true,"status":"READ","snapshot":key,"attachmentControls":r["attachmentControls"],"messages":r["messages"],"pdf":asset("resume-source.pdf"),"image":asset("resume-image.png")}),
         );
     }
     if a["snapshot"] != key {
@@ -106,12 +156,12 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
         .unwrap()
         .iter()
         .rev()
-        .find(|m| m["sender"] == "HR")
+        .find(|m| m["sender"] == "HR" && m["automatic"] != true)
         .ok_or("无已核实来信")?;
     let lock = hash(
         json!([
             platform,
-            job_id,
+            external,
             a["accountId"],
             a["conversationId"],
             last["id"],
@@ -135,6 +185,9 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
             "pdf" => "resume-source.pdf",
             _ => return Err("操作无效".into()),
         };
+        if r["attachmentControls"][kind] != true {
+            return Ok(json!({"ok":false,"status":"CHECK_ATTACHMENT","id":id,"kind":kind}));
+        }
         let path = dir.join(filename);
         let mut opts = fs::OpenOptions::new();
         opts.read(true);

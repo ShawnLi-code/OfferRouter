@@ -9,8 +9,39 @@ async function conversation(page,args) {
     const body=document.body.innerText;
     if(/安全验证|验证码|请登录|扫码登录|滑块|操作频繁|人机验证|账号异常|访问过于频繁/.test(body))return fail("VERIFICATION_REQUIRED");
     if(/次数不足|达到上限|今日已达|开通会员后|支付后/.test(body))return fail("LIMIT");
-    if(all(document,"dialog,[role=dialog],.dialog-wrap,.el-dialog,.ant-modal").length)return fail("CHECK_DIALOG");
+    if(all(document,"dialog,[role=dialog],.zp-dialog,.a-modal,.a-dialog,.dialog-wrap,.el-dialog,.ant-modal").length)return fail("CHECK_DIALOG");
     const boss=location.host==="www.zhipin.com";
+    const automatic=e=>e.dataset?.autoGreeting==="true" || e.dataset?.messageType==="auto_greeting" ||
+      !!e.querySelector(".auto-greeting,[data-auto-greeting=true]");
+    if(!boss){
+      const user=one(document,"header [data-user-id],.user-info[data-user-id],.user-avatar[data-user-id]");
+      if(!meta.accountId || user?.dataset.userId!==meta.accountId)return fail("CHECK_ACCOUNT");
+      if(meta.kind==="inbox"){
+        const selectors={
+          "i.zhaopin.com":".im-session-item",
+          "www.zhaopin.com":".im-session-item",
+          "we.51job.com":".chat-item,.session-item,.contact-item",
+          "www.nowcoder.com":".message-session,.conversation-item",
+          "www.liepin.com":".im-session-item,.chat-session-item",
+          "c.liepin.com":".im-session-item,.chat-session-item"
+        };
+        const rows=all(document,(selectors[location.host]||".session-item")+",[data-conversation-id][data-session-item]");
+        if(!rows.length)return fail("NOT_READY");
+        const items=rows.map(row=>{
+          const field=s=>row.querySelector(s)?.innerText?.trim()||"";
+          const count=field(".im-session-item__badge,.unread,.badge,[data-unread]");
+          return {conversationId:row.dataset.conversationId||row.dataset.sessionId||null,
+            jobId:row.dataset.jobId||null,
+            company:row.dataset.companyName||field(".im-session-item__company-name,.company-name,.company"),
+            title:row.dataset.jobTitle||field(".im-session-item__job,.job-title,.job"),
+            recruiter:field(".im-session-item__name,.recruiter-name,.name"),
+            preview:field(".im-session-item__preview-text,.last-message,.preview,.msg").slice(0,300),
+            automatic:automatic(row),unread:/^\d+$/.test(count)?Number(count):null};
+        });
+        if(items.some(i=>!i.company&&!i.recruiter&&!i.preview))return fail("CHECK_HISTORY");
+        return {status:"INBOX",items};
+      }
+    }
     const panel=one(document,".im-main-panel,.chat-conversation,.chat-panel,.im-chat-panel,[data-chat-panel]");
     if(!panel)return fail("CHECK_TARGET");
     if(boss){
@@ -27,8 +58,6 @@ async function conversation(page,args) {
           String(v.encryptUid||v.encryptBossId||v.uid||"")!==meta.conversationId) ||
           one(panel,".position-name")?.innerText.trim()!==meta.title)return fail("CHECK_TARGET");
     }else{
-    const user=one(document,"header [data-user-id],.user-info[data-user-id],.user-avatar[data-user-id]");
-    if(!user || user.dataset.userId!==meta.accountId)return fail("CHECK_ACCOUNT");
     if( panel.dataset.jobId!==meta.jobId || panel.dataset.conversationId!==meta.conversationId ||
        (panel.dataset.companyName||one(panel,".company-name,.im-chat-header__company")?.innerText.trim())!==meta.company ||
        (panel.dataset.jobTitle||one(panel,".job-title,.im-chat-header__job")?.innerText.trim())!==meta.title)return fail("CHECK_TARGET");
@@ -44,16 +73,26 @@ async function conversation(page,args) {
       const hr=boss?!msg.isSelf:e.matches(".item-other,.message-other,[data-sender=other],[data-sender=hr]");
       const id=String(e.dataset.messageId||msg?.mid||msg?.messageId||"");
       if(mine===hr || !id || messages.some(m=>m.id===id))return fail("CHECK_HISTORY");
-      messages.push({id,sender:mine?"ME":"HR",text:msg?.text??(e.querySelector(".message-text,.im-message__bubble-inner")||e).innerText.trim(),file:e.dataset.fileName||msg?.fileName||"",image:msg?.messageType==="image"||!!e.querySelector(".message-image,[data-image]")});
+      messages.push({id,automatic:automatic(e),sender:mine?"ME":"HR",text:msg?.text??(e.querySelector(".message-text,.im-message__bubble-inner")||e).innerText.trim(),file:e.dataset.fileName||msg?.fileName||"",image:msg?.messageType==="image"||!!e.querySelector(".message-image,[data-image]")});
     }
     if(!messages.length)return fail("CHECK_HISTORY");
-    if(stage==="read")return {status:"READ",messages};
+    const inputsFor=kind=>[...panel.querySelectorAll("input[type=file]")].filter(e=>!e.disabled &&
+      (e.accept||"").split(",").some(v=>(kind==="pdf"?["application/pdf",".pdf"]:["image/*","image/png",".png"]).includes(v.trim().toLowerCase())));
+    const available=kind=>{
+      const inputs=inputsFor(kind);
+      return inputs.length===1 && !inputs[0].files?.length;
+    };
+    if(stage==="read")return {status:"READ",messages,attachmentControls:{image:available("image"),pdf:available("pdf")}};
+    // Rust may serialize message keys in a different order. Preserve row order and every value.
+    const unchanged=rows=>Array.isArray(expected) && rows.length===expected.length &&
+      rows.every((row,i)=>expected[i] && Object.keys(row).length===Object.keys(expected[i]).length &&
+        Object.keys(row).every(k=>row[k]===expected[i][k]));
     if(stage==="verify"){
       const last=messages.at(-1);
-      if(messages.length!==expected.length+1 || JSON.stringify(messages.slice(0,-1))!==JSON.stringify(expected) || last.sender!=="ME")return fail("UNKNOWN");
-      return fail((meta.kind==="text"?last.text===meta.text:meta.kind==="image"?last.image:last.file===meta.filename)?"SENT":"UNKNOWN");
+      if(messages.length!==expected.length+1 || !unchanged(messages.slice(0,-1)) || last.sender!=="ME" || last.automatic)return fail("UNKNOWN");
+      return fail((meta.kind==="text"?last.text===meta.text:meta.kind==="image"?last.image && (!last.file || last.file===meta.filename):!last.image && last.file===meta.filename)?"SENT":"UNKNOWN");
     }
-    if(JSON.stringify(messages)!==JSON.stringify(expected))return fail("HISTORY_CHANGED");
+    if(!unchanged(messages))return fail("HISTORY_CHANGED");
     const editor=one(panel,"textarea,[contenteditable=true]");
     if(!editor)return fail("CHECK_EDITOR");
     const draft=editor.value??editor.innerText;
@@ -65,7 +104,7 @@ async function conversation(page,args) {
     if(draft.trim() || document.querySelector("[data-offer-target]"))return fail("CHECK_DRAFT");
     let target=editor;
     if(meta.kind!=="text"){
-      const inputs=[...panel.querySelectorAll("input[type=file]")].filter(e=>!e.disabled && e.accept.split(",").some(v=>(meta.kind==="pdf"?["application/pdf",".pdf"]:["image/*","image/png",".png"]).includes(v.trim().toLowerCase())));
+      const inputs=inputsFor(meta.kind);
       if(inputs.length!==1 || inputs[0].files?.length || messages.some(m=>m.sender==="ME" && (meta.kind==="image"?m.image:m.file===meta.filename)))return fail("CHECK_ATTACHMENT");
       target=inputs[0];
     }else if(messages.some(m=>m.sender==="ME"&&m.text===meta.text))return fail("DUPLICATE");
@@ -74,7 +113,7 @@ async function conversation(page,args) {
   }
   const {path,expected,...meta}=args;
   const check=stage=>page.evaluate(inspect,{stage,meta,expected});
-  if(meta.kind==="read")return check("read");
+  if(meta.kind==="read" || meta.kind==="inbox")return check("read");
   const ready=await check("prepare");
   if(ready.status!=="READY")return ready;
   const selector='[data-offer-target="'+meta.kind+'"]';

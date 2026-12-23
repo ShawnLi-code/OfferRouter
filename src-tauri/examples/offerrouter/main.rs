@@ -283,7 +283,7 @@ impl Router {
             let settings = state.db.get_settings();
             return Ok(
                 json!({"ok":true,"configuredModel":settings.get("llm_model"),"magpieLocal":settings.get("llm_base_url").is_some_and(|s|s.trim_end_matches('/')=="http://127.0.0.1:3425/v1"),
-                "authorization":"conversation","batchMaximum":null,"platforms":(["boss","liepin","zhaopin","job51","nowcoder"].map(|p|json!({"platform":p,"search":"search","apply":"chat_batch","firstGreeting":"chat_batch","inbox":(if p=="liepin"{Value::Null}else{json!("sync")}),"selectedChat":"conversation","attachments":["image","pdf"],"requiresVerifiedPage":true})))}),
+                "authorization":"conversation","batchMaximum":null,"platforms":(["boss","liepin","zhaopin","job51","nowcoder"].map(|p|json!({"platform":p,"search":"search","apply":"chat_batch","firstGreeting":"chat_batch","inbox":(if p=="boss"{"sync"}else{"conversation"}),"inboxKind":(p!="boss").then_some("inbox"),"inboxCoverage":(p!="boss").then_some("visible"),"selectedChat":"conversation","attachments":["image","pdf"],"requiresVerifiedPage":true})))}),
             );
         }
         if name == "settings"
