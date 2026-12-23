@@ -5,18 +5,36 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "仅重试单平台：已有版本标签（如 v1.2.6），必须已存在已发布 Release"
+        required: true
+        type: string
+      platform:
+        description: "仅构建并发布该平台；不会修改其他平台产物"
+        required: true
+        type: choice
+        default: linux
+        options:
+          - linux
+          - macos-arm64
+          - macos-intel
 
 permissions:
-  contents: write
+  contents: read
 
+# Public tests run once on Ubuntu in parallel with the three independent builds.
+# Publish jobs only depend on the shared test job and their own build.
+# Local desktop packaging is handled separately on the developer machine.
 jobs:
-  # Run Node & Rust unit tests in parallel with release builds so each matrix runner
-  # only compiles the release profile once (instead of debug + release).
   test:
+    name: test
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -37,257 +55,87 @@ jobs:
         with:
           workspaces: "./src-tauri -> target"
           key: linux-test
+          cache-on-failure: true
 
-      - name: Run frontend, Node & Rust tests
+      - name: Run frontend, Rust main and example tests
         run: |
           npm ci
           npm test
           node --check public/app.js
-          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
           cargo test --locked --manifest-path src-tauri/Cargo.toml --example offerrouter
 
-  build-desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            bundles: nsis,msi
-            is_windows: true
-            is_linux: false
-            is_macos: false
-          - platform: macos-latest
-            target: aarch64-apple-darwin
-            bundles: dmg
-            is_windows: false
-            is_linux: false
-            is_macos: true
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: deb,appimage
-            is_windows: false
-            is_linux: true
-            is_macos: false
+  build-linux:
+    if: github.event_name == 'push' || inputs.platform == 'linux'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
+    with:
+      platform: linux
+      runner: ubuntu-22.04
+      target: x86_64-unknown-linux-gnu
+      bundles: deb,appimage
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}
 
-    runs-on: ${{ matrix.platform }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+  build-macos-arm64:
+    if: github.event_name == 'push' || inputs.platform == 'macos-arm64'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
+    with:
+      platform: macos-arm64
+      runner: macos-latest
+      target: aarch64-apple-darwin
+      bundles: dmg
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Setup Node.js (syntax check & Tauri CLI)
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-          cache: "npm"
+  build-macos-intel:
+    if: github.event_name == 'push' || inputs.platform == 'macos-intel'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-build.yml
+    with:
+      platform: macos-intel
+      runner: macos-15-intel
+      target: x86_64-apple-darwin
+      bundles: dmg
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Install Linux Tauri system dependencies
-        if: matrix.is_linux
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+  publish-linux:
+    needs: [test, build-linux]
+    if: github.event_name == 'push' || inputs.platform == 'linux'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-publish.yml
+    with:
+      platform: linux
+      target: x86_64-unknown-linux-gnu
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.is_macos && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+  publish-macos-arm64:
+    needs: [test, build-macos-arm64]
+    if: github.event_name == 'push' || inputs.platform == 'macos-arm64'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-publish.yml
+    with:
+      platform: macos-arm64
+      target: aarch64-apple-darwin
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}
 
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-          key: ${{ matrix.target }}-release
-          cache-on-failure: true
-
-      - name: Install Tauri CLI & frontend syntax check
-        run: |
-          npm ci
-          node --check public/app.js
-
-      - name: Build pure Rust Tauri bundles & create GitHub Release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "OfferRouter v__VERSION__"
-          releaseBody: |
-            ## OfferRouter v__VERSION__（纯 Rust + Tauri 2 原生单文件版）
-
-            - **零本地监听端口 / 零 Node.js 运行时依赖**：完全基于纯 Rust 后端 + Tauri 2 IPC + 系统原生 WebView，安装包约 10–15MB。
-            - **Linux 命令行服务器无头自检**：支持 `./OfferRouter --self-test` 在无桌面环境的一线 Linux 服务器执行完整端到端自检。
-
-            ### 下载对应安装包
-            - **Windows (x64)**：`*-setup.exe`（安装包）、`*.msi` 或 `OfferRouter-portable-x64.exe`（单文件便携版）
-            - **macOS (Apple Silicon M1/M2/M3/M4)**：`*aarch64.dmg`
-            - **macOS (Intel)**：`*x64.dmg`
-            - **Linux (x64)**：`*.AppImage`（全发行版通用免安装，需 `chmod +x`）、`*.deb`（Ubuntu/Debian）或 `OfferRouter-linux-x64`（独立可执行文件）
-
-            > **macOS 首次打开提示“无法验证开发者 / 已损坏”？** 拖入「应用程序」后在终端执行一次：
-            > `xattr -cr /Applications/OfferRouter.app`
-
-            ### 使用前仅需一步
-            所有平台均已内置完整 Rust 引擎，启动即可直接使用；使用抓岗与自动沟通功能前请确认本机已安装并登录 **ego-browser**（打开软件点击左下角「环境自检」可一键校验）。
-          releaseDraft: false
-          prerelease: false
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
-
-      - name: Build macOS Intel (x86_64) Tauri bundle & upload
-        if: matrix.is_macos
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__
-          releaseName: "OfferRouter v__VERSION__"
-          releaseDraft: false
-          prerelease: false
-          args: --target x86_64-apple-darwin --bundles dmg
-
-      - name: Upload standalone Windows executable
-        if: matrix.is_windows
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag = "${{ github.ref_name }}"
-          if (-not $tag.StartsWith("v")) {
-            $ver = (Get-Content package.json -Raw | ConvertFrom-Json).version
-            $tag = "v$ver"
-          }
-          $exe = "src-tauri\target\${{ matrix.target }}\release\boss-ai-router.exe"
-          if (-not (Test-Path $exe)) {
-            $exe = "src-tauri\target\release\boss-ai-router.exe"
-          }
-          if (Test-Path $exe) {
-            Copy-Item $exe "OfferRouter-portable-x64.exe" -Force
-            gh release upload $tag "OfferRouter-portable-x64.exe" --clobber
-          }
-
-      - name: Upload standalone Linux executable
-        if: matrix.is_linux
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.ref_name }}"
-          if [[ ! "$TAG" == v* ]]; then
-            VER=$(node -p "require('./package.json').version")
-            TAG="v${VER}"
-          fi
-          BIN="src-tauri/target/${{ matrix.target }}/release/boss-ai-router"
-          if [ ! -f "$BIN" ]; then
-            BIN="src-tauri/target/release/boss-ai-router"
-          fi
-          if [ -f "$BIN" ]; then
-            cp "$BIN" OfferRouter-linux-x64
-            chmod +x OfferRouter-linux-x64
-            gh release upload "$TAG" OfferRouter-linux-x64 --clobber
-          fi
-
-      - name: Package AI CLI and MCP server
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          tag="v$(node -p "require('./package.json').version")"
-          targets=("${{ matrix.target }}")
-          if [[ "${{ matrix.is_macos }}" == "true" ]]; then targets+=(x86_64-apple-darwin); fi
-          for target in "${targets[@]}"; do
-            cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target "$target" --example offerrouter
-            ext=""
-            if [[ "$target" == *windows* ]]; then ext=".exe"; fi
-            stage="OfferRouter-AI-$target"
-            mkdir -p "$stage"
-            cp "src-tauri/target/$target/release/examples/offerrouter$ext" AI.md LICENSE "$stage/"
-            if [[ "$target" != x86_64-apple-darwin ]]; then
-              node scripts/test-ai.mjs "./$stage/offerrouter$ext"
-            fi
-            tar -czf "$stage.tar.gz" "$stage"
-            gh release upload "$tag" "$stage.tar.gz" --clobber
-          done
-
-  publish-manifest:
-    needs: [test, build-desktop]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Sync CHANGELOG release notes and upload latest.json manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ github.ref_name }}"
-          if [[ ! "$TAG" == v* ]]; then
-            VER=$(node -p "require('./package.json').version")
-            TAG="v${VER}"
-          fi
-          gh release view "$TAG" --json tagName,name,publishedAt,url,body,assets > raw_release.json
-          node - <<'EOF'
-          const fs = require("node:fs");
-          const raw = JSON.parse(fs.readFileSync("raw_release.json", "utf8"));
-          const tag = raw.tagName;
-          const version = String(tag || "").replace(/^v/i, "");
-
-          // Extract matching version section from CHANGELOG.md so GitHub Releases & in-app updater show real notes
-          let releaseBody = String(raw.body || "");
-          if (fs.existsSync("CHANGELOG.md")) {
-            const cl = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
-            const lines = cl.split("\n");
-            const headerPrefix = `## [${version}]`;
-            const startIdx = lines.findIndex((line) => line.startsWith(headerPrefix));
-            if (startIdx >= 0) {
-              let endIdx = lines.length;
-              for (let i = startIdx + 1; i < lines.length; i += 1) {
-                if (lines[i].startsWith("## [")) {
-                  endIdx = i;
-                  break;
-                }
-              }
-              const section = lines.slice(startIdx + 1, endIdx).join("\n").trim();
-              if (section) {
-                releaseBody = [
-                  `## OfferRouter ${tag}`,
-                  "",
-                  section,
-                  "",
-                  "### 下载对应安装包",
-                  "- **Windows (x64)**：`*-setup.exe`（安装包）、`*.msi` 或 `OfferRouter-portable-x64.exe`（单文件便携版）",
-                  "- **macOS (Apple Silicon / Intel)**：`*aarch64.dmg` / `*x64.dmg`（首次打开若提示未签名可执行 `xattr -cr /Applications/OfferRouter.app`）",
-                  "- **Linux (x64)**：`*.AppImage`、`*.deb` 或 `OfferRouter-linux-x64`",
-                ].join("\n");
-                fs.writeFileSync("release_notes.md", releaseBody + "\n", "utf8");
-              }
-            }
-          }
-
-          const assets = (raw.assets || [])
-            .filter((a) => a && a.name && a.name !== "latest.json")
-            .map((a) => {
-              const digest = String(a.digest || "");
-              const sha256 = digest.startsWith("sha256:") ? digest.slice(7) : "";
-              return {
-                name: a.name,
-                size: Number(a.size || 0),
-                url: a.url,
-                browser_download_url: a.url,
-                ...(sha256 ? { sha256 } : {}),
-              };
-            });
-          const manifest = {
-            repo: process.env.GITHUB_REPOSITORY || "ShawnLi-code/OfferRouter",
-            tag,
-            version,
-            name: raw.name || `OfferRouter ${tag}`,
-            published_at: raw.publishedAt || "",
-            html_url: raw.url || "",
-            body: releaseBody.slice(0, 4000),
-            assets,
-          };
-          fs.writeFileSync("latest.json", JSON.stringify(manifest, null, 2) + "\n", "utf8");
-          EOF
-          if [ -f release_notes.md ]; then
-            gh release edit "$TAG" --notes-file release_notes.md
-          fi
-          gh release upload "$TAG" latest.json --clobber
+  publish-macos-intel:
+    needs: [test, build-macos-intel]
+    if: github.event_name == 'push' || inputs.platform == 'macos-intel'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-publish.yml
+    with:
+      platform: macos-intel
+      target: x86_64-apple-darwin
+      tag: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+      manual: ${{ github.event_name == 'workflow_dispatch' }}

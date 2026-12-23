@@ -87,6 +87,84 @@ pub fn select_release_asset_for_platform(assets: &[Value], os_name: &str) -> Opt
     select_release_asset_for_platform_and_arch(assets, os_name, std::env::consts::ARCH, false)
 }
 
+fn normalize_arch_family(arch: &str) -> Option<&'static str> {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "x64" | "amd64" => Some("x64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        _ => None,
+    }
+}
+
+fn asset_name_lower(asset: &Value) -> String {
+    asset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+}
+
+fn asset_download_url(asset: &Value) -> Option<&str> {
+    ["download_url", "browser_download_url", "url"]
+        .iter()
+        .find_map(|key| {
+            asset
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn macos_name_matches_arch(name: &str, family: &str) -> bool {
+    let universal = name.contains("universal");
+    match family {
+        "arm64" => name.contains("aarch64") || name.contains("arm64") || universal,
+        "x64" => {
+            (name.contains("x64")
+                || name.contains("x86_64")
+                || name.contains("intel")
+                || universal)
+                && !name.contains("aarch64")
+                && !name.contains("arm64")
+        }
+        _ => false,
+    }
+}
+
+fn is_compatible_asset_name(name: &str, os_name: &str, arch: &str) -> bool {
+    let Some(family) = normalize_arch_family(arch) else {
+        return false;
+    };
+    match os_name {
+        "windows" => {
+            family == "x64"
+                && (name.ends_with(".exe") || name.ends_with(".msi"))
+                && !name.contains("arm64")
+                && !name.contains("aarch64")
+                && !name.contains("ia32")
+                && !name.contains("offerrouter-ai")
+        }
+        "macos" => name.ends_with(".dmg") && macos_name_matches_arch(name, family),
+        _ => {
+            family == "x64"
+                && !name.contains("arm64")
+                && !name.contains("aarch64")
+                && !name.contains("offerrouter-ai")
+                && (name.ends_with(".appimage")
+                    || name.ends_with(".deb")
+                    || name.ends_with("linux-x64"))
+        }
+    }
+}
+
+/// Defense-in-depth for /api/update/apply: reject artifacts for another OS/CPU architecture
+/// before downloading or launching them.
+pub fn is_asset_compatible_with_platform(file_name: &str, os_name: &str, arch: &str) -> bool {
+    let name = file_name.trim().to_lowercase();
+    !name.is_empty() && is_compatible_asset_name(&name, os_name, arch)
+}
+
 pub fn select_release_asset_for_platform_and_arch(
     assets: &[Value],
     os_name: &str,
@@ -96,56 +174,54 @@ pub fn select_release_asset_for_platform_and_arch(
     if assets.is_empty() {
         return None;
     }
-    let find_ext = |exts: &[&str], contains: Option<&str>| -> Option<Value> {
-        for ext in exts {
-            if let Some(found) = assets.iter().find(|a| {
-                let name = a
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let ext_ok = name.ends_with(ext);
-                let contains_ok = match contains {
-                    Some(c) => name.contains(c),
-                    None => true,
-                };
-                ext_ok && contains_ok
-            }) {
-                return Some(found.clone());
-            }
-        }
-        None
+    let find_asset = |predicate: &dyn Fn(&str) -> bool| -> Option<Value> {
+        assets
+            .iter()
+            .find(|asset| {
+                let name = asset_name_lower(asset);
+                name.len() > 0
+                    && is_compatible_asset_name(&name, os_name, arch)
+                    && predicate(&name)
+                    && asset_download_url(asset)
+                        .map(|url| validate_update_download_url(url).is_ok())
+                        .unwrap_or(false)
+            })
+            .cloned()
     };
 
     match os_name {
         "windows" => {
+            if normalize_arch_family(arch) != Some("x64") {
+                return None;
+            }
+            let portable = |n: &str| n.ends_with(".exe") && n.contains("portable");
+            let setup = |n: &str| n.ends_with(".exe") && n.contains("setup");
+            let msi = |n: &str| n.ends_with(".msi");
+            let any_exe = |n: &str| n.ends_with(".exe");
             if prefer_portable {
-                find_ext(&[".exe"], Some("portable"))
-                    .or_else(|| find_ext(&[".exe"], Some("setup")))
-                    .or_else(|| find_ext(&[".msi"], None))
-                    .or_else(|| find_ext(&[".exe"], None))
+                find_asset(&portable)
+                    .or_else(|| find_asset(&setup))
+                    .or_else(|| find_asset(&msi))
+                    .or_else(|| find_asset(&any_exe))
             } else {
-                find_ext(&[".exe"], Some("setup"))
-                    .or_else(|| find_ext(&[".msi"], None))
-                    .or_else(|| find_ext(&[".exe"], Some("portable")))
-                    .or_else(|| find_ext(&[".exe"], None))
+                find_asset(&setup)
+                    .or_else(|| find_asset(&msi))
+                    .or_else(|| find_asset(&portable))
+                    .or_else(|| find_asset(&any_exe))
             }
         }
-        "macos" => {
-            let arch_lower = arch.to_lowercase();
-            let preferred = if arch_lower.contains("aarch64") || arch_lower.contains("arm64") {
-                find_ext(&[".dmg"], Some("aarch64")).or_else(|| find_ext(&[".dmg"], Some("arm64")))
-            } else {
-                find_ext(&[".dmg"], Some("x64")).or_else(|| find_ext(&[".dmg"], Some("x86_64")))
-            };
-            preferred
-                .or_else(|| find_ext(&[".dmg"], None))
-                .or_else(|| find_ext(&[".app.tar.gz", ".zip"], None))
+        "macos" => find_asset(&|n: &str| n.ends_with(".dmg")),
+        _ => {
+            if normalize_arch_family(arch) != Some("x64") {
+                return None;
+            }
+            let appimage = |n: &str| n.ends_with(".appimage");
+            let deb = |n: &str| n.ends_with(".deb");
+            let linux_x64 = |n: &str| n.ends_with("linux-x64");
+            find_asset(&appimage)
+                .or_else(|| find_asset(&deb))
+                .or_else(|| find_asset(&linux_x64))
         }
-        _ => find_ext(&[".appimage"], None)
-            .or_else(|| find_ext(&[".deb"], None))
-            .or_else(|| find_ext(&["linux-x64"], None))
-            .or_else(|| find_ext(&[".tar.gz"], None)),
     }
 }
 
@@ -192,15 +268,24 @@ pub fn synthesize_official_assets_for_tag(repo_name: &str, tag: &str) -> Vec<Val
 }
 
 pub fn normalize_asset_json(mut a: Value) -> Value {
-    let dl = a
-        .get("download_url")
-        .or_else(|| a.get("browser_download_url"))
-        .or_else(|| a.get("url"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let dl = ["download_url", "browser_download_url", "url"]
+        .iter()
+        .find_map(|key| {
+            a.get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        });
     if let Some(url) = dl {
         a["download_url"] = json!(url.clone());
-        if a.get("browser_download_url").is_none() {
+        if a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
             a["browser_download_url"] = json!(url);
         }
     }
@@ -219,24 +304,56 @@ pub fn build_update_response(
     source: &str,
     install_mode: &str,
 ) -> Value {
+    build_update_response_for_platform(
+        repo_name,
+        current_version,
+        latest_tag,
+        release_name,
+        release_url,
+        published_at,
+        body_text,
+        assets,
+        source,
+        install_mode,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn build_update_response_for_platform(
+    repo_name: &str,
+    current_version: &str,
+    latest_tag: &str,
+    release_name: &str,
+    release_url: &str,
+    published_at: &str,
+    body_text: &str,
+    assets: &[Value],
+    source: &str,
+    install_mode: &str,
+    os_name: &str,
+    arch: &str,
+) -> Value {
     let latest_version = latest_tag
         .trim()
         .trim_start_matches('v')
         .trim_start_matches('V')
         .to_string();
-    let has_update =
+    let version_newer =
         !latest_version.is_empty() && compare_semver(&latest_version, current_version) > 0;
     let prefer_portable = install_mode == "portable";
-    let picked = select_release_asset_for_platform_and_arch(
-        assets,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        prefer_portable,
-    )
-    .map(normalize_asset_json);
+    let picked =
+        select_release_asset_for_platform_and_arch(assets, os_name, arch, prefer_portable)
+            .map(normalize_asset_json);
+    // Incremental releases publish only finished platform groups: never advertise an update
+    // when this OS/architecture has no verified, downloadable artifact in the manifest yet.
+    let has_update = version_newer && picked.is_some();
+    let waiting_for_platform = version_newer && picked.is_none();
 
     let message = if has_update {
         format!("发现新版本 v{latest_version}（当前 v{current_version}）")
+    } else if waiting_for_platform {
+        format!("新版本 v{latest_version} 尚未提供当前平台安装包，暂不提示更新（当前 v{current_version}）")
     } else {
         format!("当前已是最新版本 v{current_version}")
     };
@@ -251,6 +368,8 @@ pub fn build_update_response(
         "latest_version": latest_version,
         "latest_tag": latest_tag,
         "has_update": has_update,
+        "platform_asset_ready": picked.is_some(),
+        "waiting_for_platform": waiting_for_platform,
         "message": message,
         "release_name": if release_name.is_empty() { latest_tag } else { release_name },
         "release_url": if release_url.is_empty() {
@@ -272,22 +391,47 @@ pub fn parse_manifest_release_payload(
     source: &str,
     install_mode: &str,
 ) -> Option<Value> {
+    parse_manifest_release_payload_for_platform(
+        manifest,
+        repo_name,
+        current_version,
+        source,
+        install_mode,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+pub fn parse_manifest_release_payload_for_platform(
+    manifest: &Value,
+    repo_name: &str,
+    current_version: &str,
+    source: &str,
+    install_mode: &str,
+    os_name: &str,
+    arch: &str,
+) -> Option<Value> {
     let latest_tag = manifest
         .get("tag")
         .or_else(|| manifest.get("tag_name"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let assets_vec = manifest
+    // The manifest is the source of truth for completed platform groups. Never synthesize
+    // asset URLs from a tag or fall back to raw release metadata when assets are absent.
+    let mut effective_assets = manifest
         .get("assets")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let effective_assets = if assets_vec.is_empty() {
-        synthesize_official_assets_for_tag(repo_name, latest_tag)
-    } else {
-        assets_vec
-    };
+    // A staged site's fallback downloads may still belong to the previous tag.
+    if repo_name.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO) {
+        let prefix = format!("https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{latest_tag}/");
+        effective_assets.retain(|asset| {
+            asset_download_url(asset).and_then(|url| url.strip_prefix(&prefix))
+                .is_some_and(|file| !file.contains('/') && Some(file) == asset["name"].as_str())
+        });
+    }
     let release_name = manifest
         .get("name")
         .and_then(|v| v.as_str())
@@ -306,7 +450,7 @@ pub fn parse_manifest_release_payload(
         .or_else(|| manifest.get("release_notes"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    Some(build_update_response(
+    Some(build_update_response_for_platform(
         repo_name,
         current_version,
         latest_tag,
@@ -317,6 +461,8 @@ pub fn parse_manifest_release_payload(
         &effective_assets,
         source,
         install_mode,
+        os_name,
+        arch,
     ))
 }
 
@@ -334,41 +480,6 @@ async fn try_fetch_manifest_json(client: &reqwest::Client, url: &str) -> Option<
     resp.json::<Value>().await.ok()
 }
 
-async fn try_check_via_github_redirect(
-    repo_name: &str,
-    current_version: &str,
-    install_mode: &str,
-) -> Option<Value> {
-    let no_redirect_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(format!("OfferRouter-Updater/{current_version}"))
-        .build()
-        .ok()?;
-    let url = format!("https://github.com/{repo_name}/releases/latest");
-    let resp = no_redirect_client.get(&url).send().await.ok()?;
-    let loc = resp.headers().get("location")?.to_str().ok()?;
-    let tag = parse_redirect_location_tag(loc)?;
-    let ver = tag.trim_start_matches('v').trim_start_matches('V');
-    let assets = synthesize_official_assets_for_tag(repo_name, &tag);
-    let release_url = format!("https://github.com/{repo_name}/releases/tag/{tag}");
-    let notes = format!(
-        "已通过免限流镜像通道检测到最新版本 v{ver}。\n点击下方按钮即可直接下载并更新；也可点击「前往 GitHub」查看完整更新日志。"
-    );
-    Some(build_update_response(
-        repo_name,
-        current_version,
-        &tag,
-        &format!("OfferRouter {tag}"),
-        &release_url,
-        "",
-        &notes,
-        &assets,
-        "github-redirect",
-        install_mode,
-    ))
-}
-
 pub async fn check_github_update(repo: Option<&str>) -> Result<Value, String> {
     let repo_name = repo.unwrap_or(DEFAULT_GITHUB_REPO).trim();
     let current = get_current_version();
@@ -380,7 +491,8 @@ pub async fn check_github_update(repo: Option<&str>) -> Result<Value, String> {
         .build()
         .map_err(|e| format!("初始化网络客户端失败: {e}"))?;
 
-    // Tier 1A: Release-attached latest.json (zero GitHub REST API quota)
+    // Tier 1A: Release-attached latest.json (zero GitHub REST API quota).
+    // It is the authoritative list of finished platform groups for incremental releases.
     let release_manifest_url =
         format!("https://github.com/{repo_name}/releases/latest/download/latest.json");
     if let Some(manifest) = try_fetch_manifest_json(&client, &release_manifest_url).await {
@@ -395,7 +507,7 @@ pub async fn check_github_update(repo: Option<&str>) -> Result<Value, String> {
         }
     }
 
-    // Tier 1B: Official GitHub Pages static release.json (zero GitHub REST API quota)
+    // Tier 1B: Official GitHub Pages static release.json (same manifest schema/validation).
     if repo_name.eq_ignore_ascii_case(DEFAULT_GITHUB_REPO) {
         if let Some(manifest) = try_fetch_manifest_json(&client, OFFICIAL_SITE_MANIFEST_URL).await {
             if let Some(res) = parse_manifest_release_payload(
@@ -410,53 +522,12 @@ pub async fn check_github_update(repo: Option<&str>) -> Result<Value, String> {
         }
     }
 
-    // Tier 2: Direct HTTP 302 Location probe on github.com/.../releases/latest (immune to API 403)
-    if let Some(res) = try_check_via_github_redirect(repo_name, current, install_mode).await {
-        return Ok(res);
-    }
-
-    // Tier 3: Fallback to GitHub REST API
-    let url = format!("https://api.github.com/repos/{repo_name}/releases/latest");
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-        .map_err(|e| format!("检查更新失败（网络连接异常，请检查网络或代理设置）: {e}"))?;
-
-    let status = resp.status();
-    if status.as_u16() == 403 {
-        return Err(
-            "GitHub API 暂时触发匿名访问限流（HTTP 403），且镜像通道暂不可达，请稍后重试或点击下方前往 GitHub Releases 手动下载"
-                .to_string(),
-        );
-    }
-    if status.as_u16() == 404 {
-        return Ok(json!({
-            "ok": true,
-            "repo": repo_name,
-            "source": "github-api",
-            "install_mode": install_mode,
-            "current_version": current,
-            "latest_version": current,
-            "latest_tag": format!("v{current}"),
-            "has_update": false,
-            "release_url": format!("https://github.com/{repo_name}/releases"),
-            "message": format!("仓库暂未发布正式 Release（当前 v{current}）"),
-            "asset": null,
-        }));
-    }
-    if !status.is_success() {
-        return Err(format!("检查更新失败：GitHub API HTTP {}", status.as_u16()));
-    }
-
-    let rel: Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("解析 Release JSON 失败: {e}"))?;
-
-    parse_manifest_release_payload(&rel, repo_name, current, "github-api", install_mode)
-        .ok_or_else(|| "未能从 GitHub Release 中解析到版本号".to_string())
+    // Deliberately no raw GitHub Release fallback (302 tag synthesis / REST API assets):
+    // those paths bypass latest.json platform-group readiness and manifest checksum data.
+    Err(
+        "检查更新失败：暂时无法获取发布清单 latest.json（为避免绕过平台资产校验，已停用原始 Release 回退），请稍后重试或前往 GitHub Releases 查看"
+            .to_string(),
+    )
 }
 
 pub fn validate_update_download_url(download_url: &str) -> Result<String, String> {

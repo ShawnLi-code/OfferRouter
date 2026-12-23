@@ -200,6 +200,12 @@ cargo run --manifest-path src-tauri/Cargo.toml -- --cli precheck --platforms bos
 ```
 
 ### 3. 本地开发与跨平台打包
+
+日常改动默认运行 `pwsh -File scripts/windows-release.ps1 -RunTests`，复用本机 Cargo 缓存，按需更新本机。固定工作目录、Rust 工具链和目标目录，避免多个环境交替编译。普通提交不触发云端打包。
+
+需要向其他用户分发、交付重要修复或明确要求上线时，再准备正式版本。先统一版本号和更新日志，在干净提交上创建版本标签。推送标签后按 [Windows 发布说明](docs/windows-release.md) 在本机打包和上传。Linux、Apple 芯片 Mac、Intel Mac 分别在云端并行构建。各平台通过公共测试和自身验证后独立发布。缺少完整产物的平台在官网继续显示此前的可用版本。
+
+云端单个平台失败时，在 Release Desktop App 中选择对应标签和平台重试。Windows 可重新执行 Publish 复用已验证的本机包。发布后核对版本清单、官网下载链接和 SHA-256。
 ```bash
 npm install
 

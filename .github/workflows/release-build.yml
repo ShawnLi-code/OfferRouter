@@ -1,0 +1,218 @@
+name: Build One Platform
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "linux | macos-arm64 | macos-intel"
+        required: true
+        type: string
+      runner:
+        description: "Native GitHub runner for this platform"
+        required: true
+        type: string
+      target:
+        description: "Rust target triple"
+        required: true
+        type: string
+      bundles:
+        description: "Tauri bundle list"
+        required: true
+        type: string
+      tag:
+        description: "Existing release tag (v1.2.6)"
+        required: true
+        type: string
+      manual:
+        description: "True for workflow_dispatch single-platform retry"
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+
+      - name: Verify existing tag, source versions and release state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          PLATFORM: ${{ inputs.platform }}
+          TARGET: ${{ inputs.target }}
+          MANUAL: ${{ inputs.manual }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::release tag must look like v1.2.6 (got: $tag)"
+            exit 1
+          fi
+          case "$PLATFORM:$TARGET" in
+            linux:x86_64-unknown-linux-gnu) ;;
+            macos-arm64:aarch64-apple-darwin) ;;
+            macos-intel:x86_64-apple-darwin) ;;
+            *)
+              echo "::error::unsupported platform/target pair: $PLATFORM / $TARGET"
+              exit 1
+              ;;
+          esac
+          if ! git fetch --force --no-tags origin "refs/tags/$tag:refs/tags/$tag"; then
+            echo "::error::git tag $tag does not exist; refusing release"
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$(git rev-parse "refs/tags/$tag^{commit}")" ]]; then
+            echo "::error::checked-out commit does not match existing tag $tag; refusing release"
+            exit 1
+          fi
+          version="$(node -p "require('./package.json').version")"
+          tauri_version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [[ "$tag" != "v$version" || "$version" != "$tauri_version" ]]; then
+            echo "::error::source versions (package=$version, tauri=$tauri_version) do not match $tag"
+            exit 1
+          fi
+          if [[ "$MANUAL" == "true" ]]; then
+            release_json="$(gh release view "$tag" --json tagName,isDraft,publishedAt 2>/dev/null)" || {
+              echo "::error::published GitHub Release for $tag not found; manual retry only allows an existing tag/release"
+              exit 1
+            }
+            node -e '
+              const release = JSON.parse(process.argv[1]);
+              if (release.tagName !== process.argv[2] || release.isDraft || !release.publishedAt) process.exit(1);
+            ' "$release_json" "$tag" || {
+              echo "::error::Release $tag is not an existing published release; refusing manual overwrite"
+              exit 1
+            }
+          fi
+
+      - name: Setup Node.js (syntax check & Tauri CLI)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install Linux Tauri system dependencies
+        if: inputs.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ startsWith(inputs.platform, 'macos') && inputs.target || '' }}
+
+      # Keep the existing <target>-release key so each platform reuses its cache
+      # for both the Tauri desktop build and the AI executable build.
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ inputs.target }}-release
+          cache-on-failure: true
+
+      - name: Install frontend dependencies & syntax check
+        run: |
+          npm ci
+          node --check public/app.js
+
+      - name: Build Tauri bundles (temporary only, no Release writes)
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+          BUNDLES: ${{ inputs.bundles }}
+        run: npm run desktop:build -- --target "$TARGET" --bundles "$BUNDLES"
+
+      - name: Build, natively test and package AI executable
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --release --target "$TARGET" --example offerrouter
+          stage="OfferRouter-AI-$TARGET"
+          rm -rf "$stage" "$stage.tar.gz"
+          mkdir -p "$stage"
+          cp "src-tauri/target/$TARGET/release/examples/offerrouter" AI.md LICENSE "$stage/"
+          node scripts/test-ai.mjs "./$stage/offerrouter"
+          tar -czf "$stage.tar.gz" "$stage"
+
+      - name: Stage and verify complete platform artifacts
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          rm -rf dist
+          mkdir -p dist
+          base="src-tauri/target/$TARGET/release"
+          case "$PLATFORM" in
+            linux)
+              deb=("$base"/bundle/deb/*.deb)
+              appimage=("$base"/bundle/appimage/*.AppImage)
+              bin="$base/boss-ai-router"
+              if [[ ${#deb[@]} -ne 1 || ${#appimage[@]} -ne 1 || ! -f "$bin" ]]; then
+                echo "::error::incomplete Linux build outputs"
+                find "$base/bundle" -maxdepth 3 -type f 2>/dev/null || true
+                exit 1
+              fi
+              cp "${deb[0]}" dist/
+              cp "${appimage[0]}" dist/
+              cp "$bin" "dist/OfferRouter-linux-x64"
+              chmod +x "dist/OfferRouter-linux-x64"
+              ;;
+            macos-arm64|macos-intel)
+              dmg=("$base"/bundle/dmg/*.dmg)
+              if [[ ${#dmg[@]} -ne 1 ]]; then
+                echo "::error::incomplete macOS build outputs for $PLATFORM"
+                find "$base/bundle" -maxdepth 3 -type f 2>/dev/null || true
+                exit 1
+              fi
+              dmg_name="$(basename "${dmg[0]}")"
+              if [[ "$PLATFORM" == "macos-arm64" && "$dmg_name" != *_aarch64.dmg ]]; then
+                echo "::error::unexpected arm64 dmg name: $dmg_name"
+                exit 1
+              fi
+              if [[ "$PLATFORM" == "macos-intel" && "$dmg_name" != *_x64.dmg ]]; then
+                echo "::error::unexpected Intel dmg name: $dmg_name"
+                exit 1
+              fi
+              cp "${dmg[0]}" dist/
+              ;;
+            *)
+              echo "::error::unknown platform: $PLATFORM"
+              exit 1
+              ;;
+          esac
+          cp "OfferRouter-AI-$TARGET.tar.gz" dist/
+          files=(dist/*)
+          if [[ "$PLATFORM" == "linux" && ${#files[@]} -ne 4 ]]; then
+            ls -la dist
+            echo "::error::incomplete Linux artifact set"
+            exit 1
+          fi
+          if [[ "$PLATFORM" != "linux" && ${#files[@]} -ne 2 ]]; then
+            ls -la dist
+            echo "::error::incomplete macOS artifact set for $PLATFORM"
+            exit 1
+          fi
+          ls -la dist
+
+      - name: Upload temporary platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ inputs.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1

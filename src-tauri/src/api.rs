@@ -50,7 +50,7 @@ use crate::scoring::{
 };
 use crate::updater::{
     check_github_update, download_and_prepare_update_with_sha256, get_current_version,
-    launch_update_installer, DEFAULT_GITHUB_REPO,
+    is_asset_compatible_with_platform, launch_update_installer, DEFAULT_GITHUB_REPO,
 };
 
 pub trait EventSink: Send + Sync {
@@ -2145,6 +2145,16 @@ pub(crate) async fn dispatch_desktop(
         };
         if dl_url.is_empty() {
             return ApiResponse::err(400, "安装包下载地址为空");
+        }
+        if !is_asset_compatible_with_platform(
+            &fname,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        ) {
+            return ApiResponse::err(
+                400,
+                "更新包与当前操作系统或 CPU 架构不匹配，已拒绝下载安装",
+            );
         }
         let state_ev = state.clone();
         match download_and_prepare_update_with_sha256(

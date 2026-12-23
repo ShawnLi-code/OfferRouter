@@ -6072,22 +6072,32 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         ? info.release_url
         : "https://github.com/ShawnLi-code/OfferRouter/releases";
     els.updateReleaseLink.href = safeReleaseUrl;
-    if (info.has_update) {
+    const canOfferUpdate = Boolean(info.has_update && info.asset?.download_url);
+    if (canOfferUpdate) {
       els.updateBannerTitle.textContent = t("update.bannerNew", `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`, { latest: info.latest_version, current: info.current_version });
-      els.updateBannerDesc.textContent = info.asset ? t("update.bannerAsset", `可一键下载安装 (${info.asset.name})`, { name: info.asset.name }) : t("update.bannerNotes", "点击查看更新说明");
+      els.updateBannerDesc.textContent = t("update.bannerAsset", `可一键下载安装 (${info.asset.name})`, { name: info.asset.name });
       els.updateBanner.hidden = false;
+    } else {
+      els.updateBanner.hidden = true;
     }
     if (openModal || !silent) {
       const curVer = info.current_version || state.data?.version || "";
       const latVer = info.latest_version || curVer;
-      els.updateStatusText.textContent = info.has_update
+      const waitingForPlatform = Boolean(info.waiting_for_platform && !canOfferUpdate);
+      els.updateStatusText.textContent = canOfferUpdate
         ? t("update.statusNew", `发现新版本 v${latVer}`, { ver: latVer })
-        : t("update.statusLatest", `当前已是最新版本 v${curVer}`, { ver: curVer });
+        : waitingForPlatform
+          ? t("update.statusWaiting", `新版本 v${latVer} 尚未提供当前平台安装包，暂不提示更新`, { ver: latVer })
+          : t("update.statusLatest", `当前已是最新版本 v${curVer}`, { ver: curVer });
 
       if (els.updateStateBadge) {
         els.updateStateBadge.hidden = false;
-        els.updateStateBadge.textContent = info.has_update ? t("update.badge.available", "可更新") : t("update.badge.latest", "已是最新");
-        els.updateStateBadge.className = `update-state-badge ${info.has_update ? "is-available" : "is-latest"}`;
+        els.updateStateBadge.textContent = canOfferUpdate
+          ? t("update.badge.available", "可更新")
+          : waitingForPlatform
+            ? t("update.badge.waiting", "等待适配")
+            : t("update.badge.latest", "已是最新");
+        els.updateStateBadge.className = `update-state-badge ${canOfferUpdate ? "is-available" : "is-latest"}`;
       }
 
       if (els.updateMetaRow) {
@@ -6118,7 +6128,7 @@ async function checkUpdates({ openModal = false, silent = false } = {}) {
         els.updateNotesWrap.hidden = true;
       }
 
-      const canApply = Boolean(info.has_update && info.asset?.download_url);
+      const canApply = canOfferUpdate;
       els.btnApplyUpdate.hidden = !canApply;
       if (canApply) {
         const mode = info.install_mode || "";
@@ -6162,7 +6172,7 @@ els.updateReleaseLink?.addEventListener("click", (e) => {
 
 els.btnApplyUpdate.addEventListener("click", async () => {
   const info = state.latestUpdate;
-  if (!info?.asset?.download_url) return;
+  if (!info?.has_update || !info?.asset?.download_url) return;
   els.btnApplyUpdate.disabled = true;
   els.updateProgressWrap.hidden = false;
   els.updateProgress.value = 0;

@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -1157,7 +1157,7 @@ fn test_updater_semver_and_assets() {
         "tag": "v9.9.9",
         "html_url": "https://github.com/ShawnLi-code/OfferRouter/releases/tag/v9.9.9",
         "body": "Test release notes",
-        "assets": assets
+        "assets": assets.iter().map(|asset| gh_asset(&asset["name"].as_str().unwrap().replace("1.0.0", "9.9.9"))).collect::<Vec<_>>()
     });
     let parsed = crate::updater::parse_manifest_release_payload(
         &manifest,
@@ -1203,6 +1203,306 @@ fn test_updater_semver_and_assets() {
         crate::updater::sha256_hex(b"abc"),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
+}
+
+fn gh_asset(name: &str) -> Value {
+    json!({
+        "name": name,
+        "size": 12345,
+        "sha256": "a".repeat(64),
+        "url": format!("https://github.com/ShawnLi-code/OfferRouter/releases/download/v9.9.9/{name}"),
+        "browser_download_url": format!("https://github.com/ShawnLi-code/OfferRouter/releases/download/v9.9.9/{name}"),
+    })
+}
+
+#[test]
+fn test_updater_incremental_manifest_platform_groups() {
+    let win_assets = vec![
+        gh_asset("OfferRouter_9.9.9_x64-setup.exe"),
+        gh_asset("OfferRouter_9.9.9_x64_en-US.msi"),
+        gh_asset("OfferRouter-portable-x64.exe"),
+        gh_asset("OfferRouter-AI-x86_64-pc-windows-msvc.tar.gz"),
+    ];
+    let linux_assets = vec![
+        gh_asset("OfferRouter_9.9.9_amd64.AppImage"),
+        gh_asset("OfferRouter_9.9.9_amd64.deb"),
+        gh_asset("offerrouter-linux-x64"),
+        gh_asset("OfferRouter-AI-x86_64-unknown-linux-gnu.tar.gz"),
+    ];
+    let mac_arm_assets = vec![
+        gh_asset("OfferRouter_9.9.9_aarch64.dmg"),
+        gh_asset("OfferRouter-AI-aarch64-apple-darwin.tar.gz"),
+    ];
+    let mac_intel_assets = vec![
+        gh_asset("OfferRouter_9.9.9_x64.dmg"),
+        gh_asset("OfferRouter-AI-x86_64-apple-darwin.tar.gz"),
+    ];
+
+    let manifest = |assets: Vec<Value>| {
+        json!({
+            "tag": "v9.9.9",
+            "version": "9.9.9",
+            "name": "OfferRouter v9.9.9",
+            "html_url": "https://github.com/ShawnLi-code/OfferRouter/releases/tag/v9.9.9",
+            "published_at": "2026-12-23T00:00:00Z",
+            "body": "Incremental release notes",
+            "assets": assets,
+        })
+    };
+
+    // Windows group published first: Windows can update, other platforms must stay quiet.
+    let win_manifest = manifest(win_assets.clone());
+    let win = crate::updater::parse_manifest_release_payload_for_platform(
+        &win_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "installer",
+        "windows",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(win["has_update"], true);
+    assert_eq!(win["platform_asset_ready"], true);
+    assert_eq!(win["waiting_for_platform"], false);
+    assert_eq!(win["source"], "release-manifest");
+    assert_eq!(win["asset"]["name"], "OfferRouter_9.9.9_x64-setup.exe");
+    assert_eq!(win["asset"]["sha256"], "a".repeat(64));
+
+    let win_portable = crate::updater::parse_manifest_release_payload_for_platform(
+        &win_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "portable",
+        "windows",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(win_portable["has_update"], true);
+    assert_eq!(win_portable["asset"]["name"], "OfferRouter-portable-x64.exe");
+
+    for (os, arch) in [("linux", "x86_64"), ("macos", "aarch64"), ("macos", "x86_64")] {
+        let waiting = crate::updater::parse_manifest_release_payload_for_platform(
+            &win_manifest,
+            "ShawnLi-code/OfferRouter",
+            "1.2.6",
+            "release-manifest",
+            if os == "macos" { "dmg" } else { "linux" },
+            os,
+            arch,
+        )
+        .unwrap();
+        assert_eq!(waiting["has_update"], false, "must not advertise update for {os}/{arch}");
+        assert_eq!(waiting["asset"], Value::Null);
+        assert_eq!(waiting["platform_asset_ready"], false);
+        assert_eq!(waiting["waiting_for_platform"], true);
+    }
+
+    // macOS arm64 and Intel dmg groups are independent: never cross-install the other arch.
+    let arm_manifest = manifest(mac_arm_assets.clone());
+    let arm = crate::updater::parse_manifest_release_payload_for_platform(
+        &arm_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "dmg",
+        "macos",
+        "aarch64",
+    )
+    .unwrap();
+    assert_eq!(arm["has_update"], true);
+    assert_eq!(arm["asset"]["name"], "OfferRouter_9.9.9_aarch64.dmg");
+    let intel_waiting = crate::updater::parse_manifest_release_payload_for_platform(
+        &arm_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "dmg",
+        "macos",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(intel_waiting["has_update"], false);
+    assert_eq!(intel_waiting["asset"], Value::Null);
+    assert_eq!(intel_waiting["waiting_for_platform"], true);
+    assert!(crate::updater::select_release_asset_for_platform_and_arch(
+        &mac_arm_assets,
+        "macos",
+        "x86_64",
+        false
+    )
+    .is_none());
+
+    let intel_manifest = manifest(mac_intel_assets.clone());
+    let intel = crate::updater::parse_manifest_release_payload_for_platform(
+        &intel_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "dmg",
+        "macos",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(intel["has_update"], true);
+    assert_eq!(intel["asset"]["name"], "OfferRouter_9.9.9_x64.dmg");
+    assert!(crate::updater::select_release_asset_for_platform_and_arch(
+        &mac_intel_assets,
+        "macos",
+        "aarch64",
+        false
+    )
+    .is_none());
+
+    // Linux group picks AppImage/deb/standalone, never the AI CLI tar.gz archive.
+    let linux_manifest = manifest(linux_assets.clone());
+    let linux = crate::updater::parse_manifest_release_payload_for_platform(
+        &linux_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "linux",
+        "linux",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(linux["has_update"], true);
+    assert_eq!(linux["asset"]["name"], "OfferRouter_9.9.9_amd64.AppImage");
+    let deb_only = vec![
+        gh_asset("OfferRouter_9.9.9_amd64.deb"),
+        gh_asset("OfferRouter-AI-x86_64-unknown-linux-gnu.tar.gz"),
+    ];
+    assert_eq!(
+        crate::updater::select_release_asset_for_platform_and_arch(&deb_only, "linux", "x86_64", false)
+            .unwrap()["name"],
+        "OfferRouter_9.9.9_amd64.deb"
+    );
+    assert!(crate::updater::select_release_asset_for_platform_and_arch(
+        &[gh_asset("OfferRouter-AI-x86_64-unknown-linux-gnu.tar.gz")],
+        "linux",
+        "x86_64",
+        false
+    )
+    .is_none());
+    assert!(crate::updater::select_release_asset_for_platform_and_arch(
+        &linux_assets,
+        "linux",
+        "aarch64",
+        false
+    )
+    .is_none());
+
+    // Empty/unfinished manifest must not synthesize asset URLs from the tag.
+    let empty_manifest = manifest(vec![]);
+    let empty = crate::updater::parse_manifest_release_payload_for_platform(
+        &empty_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "installer",
+        "windows",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(empty["has_update"], false);
+    assert_eq!(empty["asset"], Value::Null);
+    assert_eq!(empty["waiting_for_platform"], true);
+
+    // Asset without a usable download URL is not considered ready.
+    let mut no_url = gh_asset("OfferRouter_9.9.9_x64-setup.exe");
+    no_url.as_object_mut().unwrap().remove("url");
+    no_url.as_object_mut().unwrap().remove("browser_download_url");
+    let no_url_manifest = manifest(vec![no_url]);
+    let no_url_res = crate::updater::parse_manifest_release_payload_for_platform(
+        &no_url_manifest,
+        "ShawnLi-code/OfferRouter",
+        "1.2.6",
+        "release-manifest",
+        "installer",
+        "windows",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(no_url_res["has_update"], false);
+    assert_eq!(no_url_res["asset"], Value::Null);
+
+    // Complete legacy-style manifest still works for every platform/arch.
+    let all_assets = vec![
+        gh_asset("OfferRouter_9.9.9_x64-setup.exe"),
+        gh_asset("OfferRouter-portable-x64.exe"),
+        gh_asset("OfferRouter_9.9.9_aarch64.dmg"),
+        gh_asset("OfferRouter_9.9.9_x64.dmg"),
+        gh_asset("OfferRouter_9.9.9_amd64.AppImage"),
+    ];
+    let full_manifest = manifest(all_assets);
+    for (os, arch, expected) in [
+        ("windows", "x86_64", "OfferRouter_9.9.9_x64-setup.exe"),
+        ("macos", "aarch64", "OfferRouter_9.9.9_aarch64.dmg"),
+        ("macos", "x86_64", "OfferRouter_9.9.9_x64.dmg"),
+        ("linux", "x86_64", "OfferRouter_9.9.9_amd64.AppImage"),
+    ] {
+        let res = crate::updater::parse_manifest_release_payload_for_platform(
+            &full_manifest,
+            "ShawnLi-code/OfferRouter",
+            "1.2.6",
+            "release-manifest",
+            "installer",
+            os,
+            arch,
+        )
+        .unwrap();
+        assert_eq!(res["has_update"], true);
+        assert_eq!(res["asset"]["name"], expected);
+        assert_eq!(res["waiting_for_platform"], false);
+    }
+
+    // Same version remains up to date.
+    let current_manifest = manifest(win_assets.clone());
+    let current = crate::updater::parse_manifest_release_payload_for_platform(
+        &current_manifest,
+        "ShawnLi-code/OfferRouter",
+        "9.9.9",
+        "release-manifest",
+        "installer",
+        "windows",
+        "x86_64",
+    )
+    .unwrap();
+    assert_eq!(current["has_update"], false);
+    assert_eq!(current["waiting_for_platform"], false);
+
+    // Apply-time defense-in-depth rejects other architectures/artifacts.
+    assert!(crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter_9.9.9_x64.dmg",
+        "macos",
+        "x86_64"
+    ));
+    assert!(!crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter_9.9.9_aarch64.dmg",
+        "macos",
+        "x86_64"
+    ));
+    assert!(crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter_9.9.9_aarch64.dmg",
+        "macos",
+        "aarch64"
+    ));
+    assert!(!crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter_9.9.9_x64.dmg",
+        "macos",
+        "aarch64"
+    ));
+    assert!(!crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter-AI-x86_64-unknown-linux-gnu.tar.gz",
+        "linux",
+        "x86_64"
+    ));
+    assert!(!crate::updater::is_asset_compatible_with_platform(
+        "OfferRouter_9.9.9_arm64-setup.exe",
+        "windows",
+        "x86_64"
+    ));
 }
 
 #[cfg(target_os = "windows")]

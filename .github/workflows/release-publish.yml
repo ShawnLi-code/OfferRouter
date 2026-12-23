@@ -1,0 +1,146 @@
+name: Publish One Platform
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: "linux | macos-arm64 | macos-intel"
+        required: true
+        type: string
+      target:
+        description: "Rust target triple"
+        required: true
+        type: string
+      tag:
+        description: "Existing release tag (v1.2.6)"
+        required: true
+        type: string
+      manual:
+        description: "True for workflow_dispatch single-platform retry"
+        required: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout release tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Setup Node.js (manifest refresh)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Download temporary platform artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-${{ inputs.platform }}
+          path: dist
+
+      - name: Verify complete platform artifact set
+        shell: bash
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(dist/*)
+          case "$PLATFORM" in
+            linux)
+              deb=(dist/*.deb)
+              appimage=(dist/*.AppImage)
+              if [[ ${#files[@]} -ne 4 || ${#deb[@]} -ne 1 || ${#appimage[@]} -ne 1 || ! -f "dist/OfferRouter-linux-x64" || ! -f "dist/OfferRouter-AI-$TARGET.tar.gz" ]]; then
+                ls -la dist
+                echo "::error::incomplete Linux artifact set"
+                exit 1
+              fi
+              ;;
+            macos-arm64|macos-intel)
+              dmg=(dist/*.dmg)
+              if [[ ${#files[@]} -ne 2 || ${#dmg[@]} -ne 1 || ! -f "dist/OfferRouter-AI-$TARGET.tar.gz" ]]; then
+                ls -la dist
+                echo "::error::incomplete macOS artifact set for $PLATFORM"
+                exit 1
+              fi
+              dmg_name="$(basename "${dmg[0]}")"
+              if [[ "$PLATFORM" == "macos-arm64" && "$dmg_name" != *_aarch64.dmg ]]; then
+                echo "::error::unexpected arm64 dmg artifact: $dmg_name"
+                exit 1
+              fi
+              if [[ "$PLATFORM" == "macos-intel" && "$dmg_name" != *_x64.dmg ]]; then
+                echo "::error::unexpected Intel dmg artifact: $dmg_name"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unknown platform: $PLATFORM"
+              exit 1
+              ;;
+          esac
+          ls -la dist
+
+      - name: Publish complete platform assets to the tag Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          PLATFORM: ${{ inputs.platform }}
+          MANUAL: ${{ inputs.manual }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            :
+          else
+            if [[ "$MANUAL" == "true" ]]; then
+              echo "::error::published release $TAG is missing; refusing manual overwrite"
+              exit 1
+            fi
+            latest="$(gh release list --exclude-drafts --limit 100 --json tagName,isLatest --jq '.[] | select(.isLatest == true) | .tagName')"
+            latest_flag="--latest=true"
+            if [[ -n "$latest" ]] && node scripts/release-manifest.mjs version-lt "$TAG" "$latest"; then
+              latest_flag="--latest=false"
+            fi
+            if ! gh release create "$TAG" --repo "$REPO" --verify-tag --title "OfferRouter $TAG" --notes "OfferRouter $TAG" "$latest_flag"; then
+              gh release view "$TAG" >/dev/null
+            fi
+          fi
+          shopt -s nullglob
+          files=(dist/*)
+          # A concurrent Windows first upload may still be verifying its draft.
+          for attempt in {1..30}; do
+            draft="$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft)"
+            [[ "$draft" == false ]] && break
+            sleep 10
+          done
+          [[ "$draft" == false ]] || { echo "::error::Release is still a draft"; exit 1; }
+          # Preserve uploaded assets on retry. Replacing a live installer would
+          # invalidate the digest in an already downloaded manifest.
+          existing="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[] | select(.state=="uploaded" and .size>0) | .name')"
+          missing=()
+          for file in "${files[@]}"; do
+            grep -Fqx -- "${file##*/}" <<<"$existing" || missing+=("$file")
+          done
+          if (( ${#missing[@]} )); then
+            files=("${missing[@]}")
+            gh release upload "$TAG" "${files[@]}" --repo "$REPO"
+          fi
+
+      - name: Refresh this tag's latest.json under a serialized lock
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_PLATFORM: ${{ inputs.platform }}
+        run: |
+          set -euo pipefail
+          node scripts/release-manifest.mjs refresh --tag "$RELEASE_TAG" --platform "$RELEASE_PLATFORM" --repo "$GITHUB_REPOSITORY"
