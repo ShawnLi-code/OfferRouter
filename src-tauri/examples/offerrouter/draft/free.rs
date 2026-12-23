@@ -142,7 +142,7 @@ async fn isolated_quota_and_cache() {
         ("llm_model".into(), primary.into()),
     ]);
     let worker = std::thread::spawn(move || {
-        for (expected, status) in [
+        for (index, (expected, status)) in [
             (primary, 429),
             (FREE, 200),
             (FREE, 200),
@@ -150,7 +150,7 @@ async fn isolated_quota_and_cache() {
             (primary, 401),
             (primary, 429),
             (FREE, 429),
-        ] {
+        ].into_iter().enumerate() {
             let mut stream = server.accept().unwrap().0;
             let mut reader = BufReader::new(&stream);
             let mut len = 0;
@@ -170,6 +170,15 @@ async fn isolated_quota_and_cache() {
                 serde_json::from_slice::<Value>(&bytes).unwrap()["model"],
                 expected
             );
+            if index == 2 {
+                let payload: Value = serde_json::from_slice(&bytes).unwrap();
+                let prompt = payload["messages"][1]["content"].as_str().unwrap();
+                assert!(prompt.contains("resume_request") && prompt.contains("请发简历"));
+                for i in 0..30 {
+                    assert!(prompt.contains(&format!("模拟消息<{i}>")));
+                }
+                assert!(prompt.contains("业务系统测试") && prompt.contains("demo.pdf 已送达"));
+            }
             let content = json!({"greeting":"您好，我想应聘测试岗位。","templates":[{"text":"好的，谢谢您。"}],"stylePrompt":"简短自然。"});
             let body =
                 json!({"model":expected,"choices":[{"message":{"content":content.to_string()}}]})
@@ -178,8 +187,11 @@ async fn isolated_quota_and_cache() {
         }
     });
     let a = json!({"mode":"greeting","job":{"job_title":"测试"},"resume":{}});
-    let b =
-        json!({"mode":"reply","job":{},"resume":{},"messages":[{"sender":"HR","text":"模拟消息"}]});
+    let mut rows = vec![json!({"sender":"HR","kind":"resume_request","text":"请发简历"})];
+    rows.extend((0..30).map(|i| json!({"sender":"ME","text":format!("模拟消息<{i}>")})));
+    rows.push(json!({"sender":"HR","text":"业务系统测试"}));
+    rows.push(json!({"sender":"ME","file":"demo.pdf","receipt":"已送达"}));
+    let b = json!({"mode":"reply","job":{},"resume":{},"messages":rows});
     let c = json!({"mode":"tune","target":"reply","reference":"虚构参考"});
     assert!(run(&dir, &opts, &a, "other").await.is_err());
     let first = run(&dir, &opts, &a, &pin).await.unwrap();

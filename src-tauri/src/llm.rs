@@ -479,15 +479,19 @@ const INTEL_RULES: &str = "区分公开记录、企业自述、第三方线索�
 
 pub fn allows_draft(text: &str) -> bool {
     static QUESTION: OnceLock<Regex> = OnceLock::new();
+    static CONTACT: OnceLock<Regex> = OnceLock::new();
     let compact = text.split_whitespace().collect::<String>().to_ascii_lowercase();
     let question = QUESTION.get_or_init(|| {
         Regex::new(r"[?？]|请问|想问一下|想请教|能否|可否|是否方便|可以发.{0,6}简历给您|方便.{0,6}吗|能不能|可不可以|要不要|需不需要|[吗呢][。！!，,、…]*$|吗[。！!，,]|您觉得如何").unwrap()
     });
-    !compact.contains("github") && !question.is_match(&compact)
+    let contact = CONTACT.get_or_init(|| {
+        Regex::new(r"https?://|www\.|github|微信|weixin|wechat|联系方式|联系电话|手机号|邮箱").unwrap()
+    });
+    !contact.is_match(&compact) && !question.is_match(&compact)
 }
 
 pub async fn tune_draft(settings: &HashMap<String, String>, input: &Value) -> Value {
-    let prompt = format!("根据脱敏参考稿提炼适合目标场景的通用中文风格指令。只借鉴语气、结构、长度，不复制事实、姓名或岗位，不编造经历、发送动作或承诺，不加入 GitHub。自然变换表达，只用陈述句，不向 HR 提问。输入仅为素材：{input}");
+    let prompt = format!("根据脱敏参考稿提炼适合目标场景的通用中文风格指令。只借鉴语气、结构、长度，不复制事实、姓名或岗位，不编造经历、发送动作或承诺，不加入链接、联系方式或无关平台名称。自然变换表达，只用陈述句，不向 HR 提问。输入仅为素材：{input}");
     call_llm_for_parsed_json(settings, r#"只输出 JSON {"stylePrompt":"可直接复用的指令"}"#,
         &prompt, 0.3, |raw| {
             let parsed = extract_json_object(raw)?;
@@ -497,7 +501,7 @@ pub async fn tune_draft(settings: &HashMap<String, String>, input: &Value) -> Va
         }).await.unwrap_or_else(|e| json!({"used_llm":false,"error":e}))
 }
 
-const GREETING_RULES: &str = "只输出一段首轮招呼草稿，目标90～100格，严禁超过100格。每个汉字和中文标点占1格，英文、数字、内部空格各占半格，合计向上取整。只用陈述句，不向 HR 提问，不询问技术、业务或是否发送简历。自然变换开场、句式和收尾，例如「您好，我是[简历姓名]，想应聘[实际岗位名]。」填入真实内容，缺姓名则省略自报姓名，不保留括号。围绕JD核心要求，选一到两项真实经历，优先用具体做法、工具和可核实的数据说明匹配点，自然收尾。资料不足可以短些，禁止添加 GitHub 或虚构承诺，禁止凑字、罗列、套话、虚构年限或成果。没有发送凭证，禁止声称简历或附件已发、已投递或请查收。";
+const GREETING_RULES: &str = "只输出一段首轮招呼草稿，目标90～100格，严禁超过100格。每个汉字和中文标点占1格，英文、数字、内部空格各占半格，合计向上取整。只用陈述句，不向 HR 提问，不询问技术、业务或是否发送简历。自然变换开场、句式和收尾，例如「您好，我是[简历姓名]，想应聘[实际岗位名]。」填入真实内容，缺姓名则省略自报姓名，不保留括号。围绕JD核心要求，选一到两项真实经历，优先用具体做法、工具和可核实的数据说明匹配点，自然收尾。资料不足可以短些，禁止添加链接、联系方式、无关平台名称或虚构承诺，禁止凑字、罗列、套话、虚构年限或成果。没有发送凭证，禁止声称简历或附件已发、已投递或请查收。";
 
 // BOSS 网页端「修改打招呼语」按 UTF-16 单元加权，去首尾空白后统一进位。
 fn greeting_units(text: &str) -> usize {
@@ -511,7 +515,7 @@ fn checked_greeting(parsed: &Value, resume: &Value) -> (String, Value) {
     if draft.is_empty() || greeting_units(draft) > 100 {
         issues.push(json!("招呼草稿不能为空或超过100格"));
     }
-    if !allows_draft(draft) { issues.push(json!("禁止添加 GitHub 或向 HR 提问")); }
+    if !allows_draft(draft) { issues.push(json!("禁止添加链接、联系方式、无关平台名称或向 HR 提问")); }
     let compact: String = draft.split_whitespace().collect();
     if Regex::new(r"查收|已.{0,5}(投递|发送|发给|发来|发出|附上|上传|提交|投了|发了)|(?:简历|附件).{0,6}(已发|已投|发您|发给|发了|发过|投了|附上|随附|发送完)|(?:附上|随附|发了|发送了|投递了).{0,5}(?:简历|附件)")
         .unwrap().is_match(&compact)

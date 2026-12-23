@@ -33,103 +33,11 @@ try {
     process.exit(0);
   }
 
-  const pickIdx = await page.evaluate((meta) => {
-    const nodes = [...document.querySelectorAll(".user-list .friend-content, .chat-user .friend-content, li.friend-content, .geek-item, [class*='friend-item']")];
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      const li = el.closest("li") || el.parentElement;
-      const vue = li?.__vue__ || el.__vue__ || {};
-      const src = vue._props?.source || vue.data || vue.source || vue.friend || {};
-      if (meta.externalId && src.encryptJobId === meta.externalId) return i;
-    }
-    for (let i = 0; i < nodes.length; i++) {
-      const el = nodes[i];
-      const li = el.closest("li") || el.parentElement;
-      const vue = li?.__vue__ || el.__vue__ || {};
-      const src = vue._props?.source || vue.data || vue.source || vue.friend || {};
-      const brand = String(src.brandName || src.companyName || el.innerText || "");
-      const pos = String(src.positionName || src.jobName || "");
-      if (meta.companyName && brand.includes(meta.companyName)) {
-        if (!meta.jobTitle || !pos || pos.includes(meta.jobTitle) || meta.jobTitle.includes(pos)) return i;
-      }
-    }
-    return -1;
-  }, targetMeta);
-
-  if (pickIdx < 0) {
-    await task.finish({ keep: [] });
-    console.log("RESULT_JSON:" + JSON.stringify({
-      status: "NOT_FOUND",
-      messages: [],
-      canSendImage: false,
-      message: "当前账号最近聊天列表中未找到该公司的会话，可能尚未开聊或需切换另一个账号。",
-    }));
-    process.exit(0);
-  }
-
-  await page.click(".user-list .friend-content >> nth=" + pickIdx, { label: "select target chat thread" });
-  await page.waitForTimeout(randDelay(1500, 2200));
-
-  const extracted = await page.evaluate(() => {
-    const msgEls = [...document.querySelectorAll(".chat-message .message-item, .message-content li.message-item, [class*='message-item']")].slice(-25);
-    const messages = [];
-    for (const el of msgEls) {
-      const cls = String(el.className || "");
-      if (cls.includes("item-system")) continue;
-      const sender = cls.includes("item-myself") ? "ME" : "HR";
-      const raw = (el.innerText || "").trim();
-      if (/与该职位竞争者PK情况|查看详细分析|你撤回了一条消息|正在加载/.test(raw)) continue;
-      const lines = raw ? raw.split(/\n+/).map((x) => x.trim()).filter(Boolean) : [];
-      let time = "";
-      if (lines[0] && /^(\d{1,2}:\d{2}|昨天|前天|\d+月\d+日)$/.test(lines[0])) {
-        time = lines.shift();
-      }
-      if (lines[0] && /^(已读|送达|未读)$/.test(lines[0])) {
-        lines.shift();
-      }
-      const chatImgEl = el.querySelector("img.message-image, .message-image-content img, .msg-img img, .image-content img, .item-image img, [class*='image'] img:not(.figure img):not(.avatar img)");
-      const imageUrl = chatImgEl?.getAttribute("src") || chatImgEl?.src || "";
-      const vue = el.__vue__ || el.closest("li")?.__vue__ || {};
-      const vMsg = vue.message || vue.data || vue.msg || vue._props?.message || {};
-      const vBody = vMsg.body || {};
-      const resumeCardEl = el.querySelector(".item-resume, [class*='resume'], .message-card-wrap, .message-card, .file-card, [class*='attach'], a[href*='resume']");
-      const cardTitle = (
-        el.querySelector(".message-card-top-title, .resume-name, .file-name, .card-title")?.innerText
-        || vBody.title
-        || vBody.fileName
-        || vMsg.pushText
-        || ""
-      ).trim();
-      const isResumeCard = Boolean(
-        resumeCardEl
-        || /resume/i.test(cls)
-        || /附件简历|微简历|已发送.*简历|\.pdf\b/i.test(`${raw} ${cardTitle}`)
-      );
-      let cleanText = lines.join("\n").trim();
-      if (isResumeCard && !cleanText) {
-        cleanText = cardTitle || (sender === "ME" ? "[已发送附件简历]" : "[对方发送的简历]");
-      }
-      if (!cleanText && !imageUrl) continue;
-      messages.push({
-        sender,
-        time,
-        text: cleanText || "[图片消息]",
-        ...(imageUrl ? { kind: "image", imageUrl } : isResumeCard ? { kind: "resume" } : {}),
-      });
-    }
-    const imgWrap = document.querySelector(".btn-sendimg, [aria-label='发送图片']");
-    const imgInp = imgWrap?.querySelector("input[type='file']");
-    const imgCls = [imgWrap?.className || "", imgWrap?.parentElement?.className || ""].join(" ");
-    const imgTip = (imgWrap?.innerText || imgWrap?.getAttribute("title") || "").trim();
-    const canSendImage = Boolean(imgInp && !imgInp.disabled && !/unable|disable/i.test(imgCls) && !/回复后/.test(imgTip));
-    return { messages, canSendImage };
-  });
-
-  await task.finish({ keep: [] });
+  const result = await readBossThread(page, {
+    external_id: targetMeta.externalId, job_title: targetMeta.jobTitle,
+  }, Date.now()+12000);
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: "OK",
-    messages: extracted.messages,
-    canSendImage: extracted.canSendImage,
+    status: result.contextComplete ? "OK" : "CHECK_HISTORY", ...result,
   }));
 } finally {
   if (!handedOff) {

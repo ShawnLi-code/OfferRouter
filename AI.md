@@ -135,6 +135,8 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 
 ## 首招呼和回复预览
 
+桌面端「本轮自动首招呼」依赖 Node.js 运行环境、已安装的本机 OfferRouter AI CLI（通过 `offerrouter draft_preview` 拟稿）以及已配置的 Magpie `group/free` 路由；缺少任一条件时不会开始发送。该功能只处理当前用户确认的本轮新增岗位，不固定城市、岗位、账号或本机路径，不附简历。
+
 已配置本机 Magpie 时，settings 的 llm_model 可设为 group/free，供评分、背调补全、首招呼、回复和调优共用。draft_preview 也可单次指定 route 为 group/free。draft_preview 的 model_identity 为 route_only 时仅披露组名，undisclosed 表示未披露，reported_model 表示响应给出了具体名称。仅组名不能通过 verified_free_model，模型名称也不证明实际费用。组路由由 Magpie 管理，应用不再叠加 WorkBuddy 备用。group/free 是路由名称，不保证所有成员零积分。核对实际响应及网关计费，遇异常暂停。首招呼的拟稿时间、模型和内容摘要保存在 group-draft.sqlite，不记录正文。
 
 

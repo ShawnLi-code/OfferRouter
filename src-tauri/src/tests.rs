@@ -1259,6 +1259,27 @@ fn test_portable_replace_ps1_source_locked_no_brick() {
 }
 
 #[test]
+fn test_boss_multiline_sync() {
+    let tmp = make_temp_dir("boss-thread");
+    let db = Database::open_in_dir(&tmp).unwrap();
+    let item = normalize_boss_chat_item(&json!({
+        "external_id":"test-job","company_name":"虚构公司","job_title":"测试","hr_replied":true,
+        "last_msg":"主要做业务系统测试","unread_count":2,
+        "thread":{"contextComplete":true,"messages":[
+            {"peer":"p","id":"1","sender":"ME","text":"您好"},
+            {"peer":"p","id":"2","sender":"HR","kind":"resume_request","text":"请发简历"},
+            {"peer":"p","id":"3","sender":"HR","text":"主要做业务系统测试"}
+        ]}
+    }));
+    let run = || reconcile_platform_items(&db, "boss", std::slice::from_ref(&item), "test");
+    let rec = run();
+    let replies:Vec<_> = rec["newEvents"].as_array().unwrap().iter().filter(|e| e["event_type"]=="NEW_REPLY").collect();
+    assert_eq!(replies.len(),2);
+    assert!(replies[0]["summary"].as_str().unwrap().contains("索要简历"));
+    assert!(run()["newEvents"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn test_platform_sync_normalization_and_reconcile() {
     assert_eq!(normalize_platform("email_163"), "email163");
     assert_eq!(normalize_platform("智联招聘"), "zhaopin");
@@ -1279,6 +1300,7 @@ fn test_platform_sync_normalization_and_reconcile() {
         "company_name": "智联公司B",
         "job_title": "前端开发",
         "last_msg": "安排视频面试",
+        "last_sender": "HR",
         "hr_replied": true
     }));
     assert_eq!(zp_item["mapped_status"], "INTERVIEW");
@@ -1295,7 +1317,14 @@ fn test_platform_sync_normalization_and_reconcile() {
     assert_eq!(zp_mine["hr_replied"], false);
     assert_eq!(zp_mine["mapped_status"], "DELIVERED");
 
-    // Unread messages are definitively from the other side.
+    for sender in ["SYSTEM", "ME", "UNKNOWN"] {
+        let preview = normalize_zhaopin_item(&json!({
+            "last_msg": "已发送附件简历", "last_sender": sender, "unread_count": 1
+        }));
+        assert_eq!(preview["mapped_status"], "DELIVERED");
+        assert_eq!(preview["hr_replied"], false);
+    }
+    // A verified HR message can also have an unread badge.
     let zp_unread = normalize_zhaopin_item(&json!({
         "company_name": "智联公司B",
         "job_title": "前端开发",
@@ -1353,6 +1382,18 @@ fn test_platform_sync_normalization_and_reconcile() {
 fn test_only_hr_sender_emits_new_reply_and_sender_is_preserved() {
     let tmp = make_temp_dir("sender_events");
     let db = Database::open_in_dir(&tmp).unwrap();
+
+    let mut preview = json!({"company_name":"测试预览公司","job_title":"测试岗位",
+        "last_msg":"可以安排面试吗","unread_count":1});
+    let first = reconcile_platform_items(&db, "zhaopin", &[normalize_zhaopin_item(&preview)], "Profile 1");
+    assert_eq!(first["newEvents"][0]["event_type"], "UNREAD_INCREASED");
+    preview["last_sender"] = json!("HR");
+    preview["last_msg"] = json!("方便联系吗");
+    let mut unknown = preview.clone();
+    unknown["last_sender"] = json!("UNKNOWN");
+    reconcile_platform_items(&db, "zhaopin", &[normalize_zhaopin_item(&unknown)], "Profile 1");
+    let verified = reconcile_platform_items(&db, "zhaopin", &[normalize_zhaopin_item(&preview)], "Profile 1");
+    assert_eq!(verified["newEvents"][0]["event_type"], "NEW_REPLY");
 
     // SYSTEM / UNKNOWN / ME must not raise NEW_REPLY; only a real HR message may.
     for sender in ["SYSTEM", "UNKNOWN", "ME"] {

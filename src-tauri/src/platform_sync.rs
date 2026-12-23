@@ -110,6 +110,7 @@ pub fn normalize_boss_chat_item(ch: &Value) -> Value {
 
     json!({
         "platform": "boss",
+        "thread": ch["thread"],
         "external_id": ext_id,
         "company_name": cname,
         "job_title": ch.get("job_title").and_then(|v| v.as_str()).unwrap_or("").trim(),
@@ -140,12 +141,16 @@ pub fn normalize_zhaopin_item(it: &Value) -> Value {
     // The script reports who wrote the last message; never assume HR when it is unknown.
     let last_sender = it.get("last_sender").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
 
-    let hay = format!("{stage_text} {last_msg}");
+    let hay = if last_sender == "HR" {
+        format!("{stage_text} {last_msg}")
+    } else {
+        stage_text.to_string()
+    };
     let (mapped_status, plat_stage, boss_stage) = if Regex::new(r"面试邀约|邀请面试|安排面试|约面|视频面试|现场面试").unwrap().is_match(&hay) {
         ("INTERVIEW", if stage_text.is_empty() { "面试邀约" } else { stage_text }, "INTERVIEW")
     } else if Regex::new(r"不合适|已结束|停止招聘|暂不匹配|已招满").unwrap().is_match(&hay) {
         ("REJECTED", if stage_text.is_empty() { "不合适" } else { stage_text }, "NOT_INTERESTED")
-    } else if last_sender == "HR" || unread > 0 || Regex::new(r"HR回复|有意向|沟通中|发来消息").unwrap().is_match(&hay) {
+    } else if last_sender == "HR" || Regex::new(r"HR回复|有意向|沟通中|发来消息").unwrap().is_match(&hay) {
         ("REPLIED", if stage_text.is_empty() { "HR已回复" } else { stage_text }, "CHATTING")
     } else if Regex::new(r"被查看|已查看").unwrap().is_match(&hay) {
         ("DELIVERED", if stage_text.is_empty() { "简历被查看" } else { stage_text }, "CHATTING")
@@ -170,7 +175,7 @@ pub fn normalize_zhaopin_item(it: &Value) -> Value {
         "boss_stage": boss_stage,
         "mapped_status": mapped_status,
         "unread_count": unread,
-        "hr_replied": last_sender == "HR" || mapped_status == "REPLIED" || mapped_status == "INTERVIEW",
+        "hr_replied": last_sender == "HR",
         "last_msg": last_msg,
         "last_msg_at": it.get("last_msg_at").and_then(|v| v.as_str()).unwrap_or("最新"),
         "last_sender": last_sender,
@@ -350,14 +355,19 @@ pub fn reconcile_platform_items(
         let mapped_status = item.get("mapped_status").and_then(|v| v.as_str()).unwrap_or("DELIVERED");
         let last_msg = item.get("last_msg").and_then(|v| v.as_str()).unwrap_or("").trim();
         let last_msg_at = item.get("last_msg_at").and_then(|v| v.as_str()).unwrap_or("最新");
-        let last_sender = item.get("last_sender").and_then(|v| v.as_str()).unwrap_or("HR");
+        let last_sender = item.get("last_sender").and_then(|v| v.as_str()).unwrap_or(if plat == "zhaopin" { "UNKNOWN" } else { "HR" });
         let unread_count = item.get("unread_count").and_then(|v| v.as_i64()).unwrap_or(0);
         let hr_replied = item.get("hr_replied").and_then(|v| v.as_bool()).unwrap_or(false);
         let next_plat_stage = item.get("platform_stage").and_then(|v| v.as_str()).unwrap_or("").trim();
         let next_boss_stage = item.get("boss_stage").and_then(|v| v.as_str()).unwrap_or("").trim();
         let recruiter_name = item.get("recruiter_name").and_then(|v| v.as_str()).unwrap_or("").trim();
 
-        let existing = db.pick_best_matched_job_for_chat(cname, jtitle);
+        let existing = if plat == "boss" && item["thread"].is_object() && !ext_id.is_empty() {
+            db.get_jobs(&Default::default()).into_iter()
+                .find(|j| j["platform"] == "boss" && j["external_id"] == ext_id)
+        } else {
+            db.pick_best_matched_job_for_chat(cname, jtitle)
+        };
         let is_new_record = existing.is_none();
 
         let mj = if let Some(j) = existing {
@@ -407,13 +417,52 @@ pub fn reconcile_platform_items(
             .unwrap_or_default();
 
         let mut next_msgs = prev_msgs.clone();
-        if !last_msg.is_empty() {
+        let thread = &item["thread"];
+        let detailed = plat == "boss" && thread.is_object();
+        let mut incoming = Vec::new();
+        if detailed {
+            let rows = thread["messages"].as_array().cloned().unwrap_or_default();
+            let same = |a: &Value, b: &Value| a["id"].as_str().is_some_and(|id| !id.is_empty())
+                && a["id"] == b["id"] && a["peer"] == b["peer"];
+            let cursor = prev_msgs.iter().rev().find_map(|old| rows.iter().position(|m| same(old, m)));
+            let start = cursor.map(|i| i + 1).unwrap_or_else(|| {
+                // First snapshot: include the whole latest exchange for review only.
+                rows.iter().rposition(|m| m["sender"] == "ME").map_or(0, |i| i + 1)
+            });
+            let start = if cursor.is_none() && unread_count == 0 {
+                if hr_replied && !prev_msgs.is_empty() && prev_msgs.last().is_some_and(|m| m["text"] != last_msg) {
+                    start
+                } else {
+                    rows.len()
+                }
+            } else { start };
+            for m in &rows[start..] {
+                if (m["sender"] == "HR" || m["kind"] == "resume_request")
+                    && !prev_msgs.iter().any(|old| same(old, m)) {
+                    incoming.push(m.clone());
+                }
+            }
+            if thread["contextComplete"] == true && !rows.is_empty() {
+                next_msgs = rows;
+            } else {
+                for m in rows {
+                    if let Some(old) = next_msgs.iter_mut().find(|old| same(old, &m)) {
+                        *old = m;
+                    } else if m["id"].as_str().is_some_and(|id| !id.is_empty()) {
+                        next_msgs.push(m);
+                    }
+                }
+            }
+        } else if !last_msg.is_empty() {
             let last_saved_text = next_msgs
                 .last()
                 .and_then(|m| m.get("text"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if last_saved_text != last_msg {
+            // A preview can later be verified as an HR bubble with identical text.
+            let verified_hr = plat == "zhaopin" && last_sender == "HR"
+                && next_msgs.last().is_some_and(|m| m["sender"] != "HR");
+            if last_saved_text != last_msg || verified_hr {
                 next_msgs.push(json!({
                     "sender": last_sender,
                     "text": last_msg,
@@ -432,7 +481,7 @@ pub fn reconcile_platform_items(
         if status_advance {
             patch.insert("status".to_string(), json!(next_status));
         }
-        if next_msgs.len() != prev_msgs.len() {
+        if next_msgs != prev_msgs {
             patch.insert("chat_messages".to_string(), json!(next_msgs));
         }
         if !next_boss_stage.is_empty() {
@@ -450,7 +499,7 @@ pub fn reconcile_platform_items(
             matched_job_ids.push(job_id);
         }
         let changed_this_round = is_new_record
-            || next_msgs.len() > prev_msgs.len()
+            || next_msgs != prev_msgs
             || status_advance
             || unread_count != prev_unread
             || (!next_plat_stage.is_empty() && next_plat_stage != prev_stage);
@@ -508,6 +557,10 @@ pub fn reconcile_platform_items(
                     "status": next_status,
                     "platform_stage": next_plat_stage,
                     "unread_count": unread_count,
+                    "contextComplete": thread["contextComplete"] == true,
+                    "truncated": thread["contextComplete"] != true,
+                    "reason": thread["reason"],
+                    "autoReplyAllowed": false,
                 }
             });
             if db.insert_sync_event(&evt).unwrap_or(false) {
@@ -515,19 +568,31 @@ pub fn reconcile_platform_items(
             }
         };
 
+        if detailed {
+            for msg in &incoming {
+                let text = msg["text"].as_str().unwrap_or("");
+                let sig = format!("{}:{}:{}:{}", profile_id, ext_id, msg["peer"], msg["id"]);
+                emit_evt("NEW_REPLY", &sig, format!("【BOSS】{mj_cname} · {mj_jtitle} {}：{}",
+                    if msg["kind"] == "resume_request" { "索要简历" } else { "收到新回复" }, text));
+            }
+            if thread["contextComplete"] != true && (unread_count > 0 || !incoming.is_empty() || is_new_record) {
+                emit_evt("CHECK_HISTORY", &format!("{ext_id}:{last_msg}:{unread_count}:{}",thread["reason"]),
+                    format!("【BOSS】{mj_cname} · {mj_jtitle} 会话未核全，需人工查看。列表预览：{last_msg}"));
+            }
+        }
         if next_status == "INTERVIEW" && prev_status != "INTERVIEW" {
             emit_evt(
                 "INTERVIEW_INVITE",
                 &format!("{next_plat_stage}:{}", last_msg.chars().take(40).collect::<String>()),
                 format!("【{}】{} · {} 收到面试/笔试进展（{}）", platform_label(&plat), mj_cname, mj_jtitle, next_plat_stage),
             );
-        } else if next_msgs.len() > prev_msgs.len() && last_sender == "HR" {
+        } else if !detailed && next_msgs.len() > prev_msgs.len() && last_sender == "HR" {
             emit_evt(
                 "NEW_REPLY",
                 &last_msg.chars().take(80).collect::<String>(),
                 format!("【{}】{} · {} 收到新回复：{}", platform_label(&plat), mj_cname, mj_jtitle, last_msg.chars().take(70).collect::<String>()),
             );
-        } else if unread_count > prev_unread {
+        } else if unread_count > prev_unread || (plat == "zhaopin" && is_new_record && unread_count > 0) {
             emit_evt(
                 "UNREAD_INCREASED",
                 &format!("{prev_unread}->{unread_count}"),

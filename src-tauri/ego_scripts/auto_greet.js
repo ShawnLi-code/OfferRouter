@@ -1,0 +1,440 @@
+// Strict text-only first greeting for one BOSS job. No attachments, no retries.
+const mode = String(__ARGS__.mode || "");
+const profileId = String(__ARGS__.profileId || "");
+const space = String(__ARGS__.space || "");
+const url = String(__ARGS__.url || "");
+const company = String(__ARGS__.company || "");
+const title = String(__ARGS__.title || "");
+const accountId = String(__ARGS__.accountId || "");
+const hrIdArg = String(__ARGS__.hrId || "").trim();
+const greetingText = String(__ARGS__.text ?? "");
+const stopFile = String(__ARGS__.stopFile || "");
+
+const randDelay = (min, max) => min + Math.floor(Math.random() * (max - min + 1));
+
+let parsedUrl = null;
+try { parsedUrl = new URL(url); } catch {}
+const validUrl = Boolean(parsedUrl && parsedUrl.protocol === "https:"
+  && !parsedUrl.username && !parsedUrl.password && !parsedUrl.port
+  && (parsedUrl.hostname === "www.zhipin.com" || parsedUrl.hostname === "zhipin.com"
+    || parsedUrl.hostname.endsWith(".zhipin.com"))
+  && parsedUrl.pathname.startsWith("/job_detail/")
+  && parsedUrl.pathname.length > "/job_detail/".length
+  && !/\/(?:search|login|security)(?:\/|$)/i.test(parsedUrl.pathname));
+
+async function fileExists(path) {
+  if (!path) return true;
+  try {
+    if (typeof process !== "undefined" && typeof process.getBuiltinModule === "function") {
+      return process.getBuiltinModule("node:fs").existsSync(path);
+    }
+  } catch {}
+  try {
+    const fs = await import("node:fs");
+    return fs.existsSync(path);
+  } catch {
+    return true;
+  }
+}
+
+async function wait(page, ms) {
+  if (typeof page?.waitForTimeout === "function") {
+    try { await page.waitForTimeout(ms); } catch {}
+  }
+}
+
+async function idle(page, timeout) {
+  if (typeof page?.waitForLoadState === "function") {
+    try { await page.waitForLoadState("networkidle", { timeout }); } catch {}
+  }
+}
+
+async function inspectJob({ owner, city, company, title, targetPath, targetHost }) {
+  const visible = e => Boolean(e) && e.offsetHeight > 0
+    && (typeof getComputedStyle !== "function" || getComputedStyle(e).visibility !== "hidden");
+  const qsa = (root, sel) => typeof root?.querySelectorAll === "function"
+    ? [...root.querySelectorAll(sel)].filter(visible) : [];
+  const qs = (root, sel) => typeof root?.querySelector === "function" ? root.querySelector(sel) : null;
+  const one = (root, sel) => { const xs = qsa(root, sel); return xs.length === 1 ? xs[0] : null; };
+  const text = e => String(e?.innerText ?? e?.textContent ?? "").trim();
+  const body = String(document.body?.innerText || "");
+  const hostOk = h => h === "www.zhipin.com" || h === "zhipin.com" || h.endsWith(".zhipin.com");
+  if (location.protocol !== "https:" || !hostOk(location.host) || !hostOk(targetHost)
+      || location.pathname !== targetPath) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  if (/verify-slider|security-check|\/security(?:\/|$)|\/web\/user/i.test(location.pathname)
+      || /安全验证|验证码|扫码登录|拖动滑块|点击按钮进行验证|访问异常|账号异常|操作频繁|人机验证|请完成安全验证/.test(body)) {
+    return { status: "RISK", reason: "VERIFICATION_REQUIRED" };
+  }
+  if (/今日沟通已达|沟通次数已达|达到上限|今日已达|次数不足|开通会员后|支付后|限额/.test(body)) {
+    return { status: "RISK", reason: "LIMIT" };
+  }
+  if (qsa(document, "[role=dialog],dialog,.el-dialog,.ant-modal,.zp-dialog,.a-modal,.a-dialog,.dialog-wrap,.boss-popup__wrapper,.greet-boss-dialog").length) {
+    return { status: "UNKNOWN", reason: "CHECK_DIALOG" };
+  }
+  const nav = one(document, ".user-nav .nav-figure");
+  if (!nav || String(nav.querySelector?.(".label-text")?.innerText || "").trim() !== owner || !owner || location.host !== "www.zhipin.com") {
+    return { status: "UNKNOWN", reason: "CHECK_ACCOUNT" };
+  }
+  if (/职位已关闭|该职位已下线|停止招聘|职位不存在|页面不存在/.test(body)) {
+    return { status: "SKIP", reason: "JOB_UNAVAILABLE" };
+  }
+  const titleEl = qs(document, ".job-banner h1") || qs(document, ".info-primary h1");
+  const companyEl = qs(document, ".sider-company .company-info") || qs(document, ".company-info");
+  if (!titleEl || text(titleEl) !== title || !companyEl || text(companyEl) !== company) {
+    return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  }
+  const buttons = qsa(document, ".job-banner .btn-startchat,.info-primary .btn-startchat,.btn-startchat,.op-btn-chat");
+  if (buttons.some(b => /已沟通|继续沟通|已聊过|已投递|已申请/.test(text(b)))) {
+    return { status: "SKIP", reason: "ALREADY_CONTACTED" };
+  }
+  const starts = buttons.filter(b => text(b) === "立即沟通");
+  if (!starts.length) return { status: "UNKNOWN", reason: "NO_CHAT_BUTTON" };
+  if (starts.length !== 1) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  const start = starts[0];
+  if (start.disabled || start.getAttribute?.("aria-disabled") === "true") {
+    return { status: "UNKNOWN", reason: "CHECK_ACTION" };
+  }
+  document.querySelectorAll("[data-ego-startchat]").forEach(e => e.removeAttribute?.("data-ego-startchat"));
+  start.setAttribute?.("data-ego-startchat", "1");
+  const box=qs(document,".job-detail-box");
+  const boss=box?.__vue__?.data?.bossInfo || box?.__vue__?.$data?.bossInfo || box?.__vue__?.bossInfo;
+  const hrId=String(boss?.encryptBossId || boss?.encryptUid || box?.dataset?.hrId || "").trim();
+  const place=qs(document,".job-banner .text-city,.job-banner .location-address");
+  if (!hrId || !place || !text(place).startsWith(city)) return {status:"UNKNOWN",reason:"CHECK_TARGET"};
+  const uid=String(window._PAGE?.userId || "");
+  if (!/^[1-9]\d*$/.test(uid)) return {status:"UNKNOWN",reason:"CHECK_ACCOUNT"};
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(uid));
+  return { status: "READY", reason: "", hrId, identity:Array.from(new Uint8Array(digest)).join("-") };
+}
+
+async function inspectGreeting({ identity, owner, jobKey, stage, company, title, hrIdArg, text: expectedText }) {
+  const visible = e => Boolean(e) && e.offsetHeight > 0
+    && (typeof getComputedStyle !== "function" || getComputedStyle(e).visibility !== "hidden");
+  const qsa = (root, sel) => typeof root?.querySelectorAll === "function"
+    ? [...root.querySelectorAll(sel)].filter(visible) : [];
+  const qs = (root, sel) => typeof root?.querySelector === "function" ? root.querySelector(sel) : null;
+  const one = (root, sel) => { const xs = qsa(root, sel); return xs.length === 1 ? xs[0] : null; };
+  const textOf = e => String(e?.innerText ?? e?.textContent ?? "").trim();
+  const body = String(document.body?.innerText || "");
+  const hostOk = h => h === "www.zhipin.com" || h === "zhipin.com" || h.endsWith(".zhipin.com");
+  if (location.protocol !== "https:" || !hostOk(location.host)) {
+    return { status: "UNKNOWN", reason: "CHECK_ORIGIN" };
+  }
+  if (/verify-slider|security-check|\/security(?:\/|$)|\/web\/user/i.test(location.pathname)
+      || /安全验证|验证码|扫码登录|拖动滑块|点击按钮进行验证|访问异常|账号异常|操作频繁|人机验证|请完成安全验证/.test(body)) {
+    return { status: "RISK", reason: "VERIFICATION_REQUIRED" };
+  }
+  if (/今日沟通已达|沟通次数已达|达到上限|今日已达|次数不足|开通会员后|支付后|限额/.test(body)) {
+    return { status: "RISK", reason: "LIMIT" };
+  }
+  const nav = one(document, ".user-nav .nav-figure");
+  if (!nav || String(nav.querySelector?.(".label-text")?.innerText || "").trim() !== owner || !owner || location.host !== "www.zhipin.com") {
+    return { status: "UNKNOWN", reason: "CHECK_ACCOUNT" };
+  }
+  const digest=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(String(window._PAGE?.userId || "")));
+  if (identity !== Array.from(new Uint8Array(digest)).join("-")) return {status:"UNKNOWN",reason:"CHECK_ACCOUNT"};
+  const greetDialogs = qsa(document, ".greet-boss-dialog");
+  const panels = qsa(document, ".im-main-panel,.chat-conversation,.chat-panel,.im-chat-panel,[data-chat-panel]");
+  if (greetDialogs.length > 1 || panels.length > 1 || (greetDialogs.length && panels.length)) {
+    return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  }
+  const scope = greetDialogs[0] || panels[0] || null;
+  const context = greetDialogs.length ? "dialog" : panels.length ? "panel" : "";
+  if (!scope) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  const dialogs = qsa(document, "[role=dialog],dialog,.el-dialog,.ant-modal,.zp-dialog,.a-modal,.a-dialog,.dialog-wrap,.boss-popup__wrapper")
+    .filter(d => d !== scope && !(typeof scope.contains === "function" && scope.contains(d))
+      && !(typeof d.contains === "function" && d.contains(scope)));
+  if (dialogs.length) return { status: "UNKNOWN", reason: "CHECK_DIALOG" };
+
+  const dataset = scope.dataset || {};
+  const vue = scope.__vue__ || null;
+  const hrKeys = ["encryptBossId", "encryptUid", "uid", "bossId", "hrId", "hr_id"];
+  const pickFromObject = (o, keys) => {
+    if (!o || typeof o !== "object") return "";
+    for (const k of keys) {
+      const v = o[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) return String(v);
+    }
+    return "";
+  };
+  const hrFromVue = node => {
+    const v = node?.__vue__;
+    if (!v) return "";
+    const source = v._props?.source || v.source || v.data || v.$data || {};
+    return pickFromObject(source, ["encryptUid", "encryptBossId", "uid", "bossId", "hrId"])
+      || pickFromObject(source.bossInfo, hrKeys)
+      || pickFromObject(v.bossInfo, hrKeys);
+  };
+  const hrFromAttrs = () => {
+    for (const sel of ["[data-hr-id]", "[data-boss-id]", "[data-encrypt-boss-id]", "[data-uid]", "[data-peer]"]) {
+      const el = qs(document, sel);
+      if (!el) continue;
+      const d = el.dataset || {};
+      const v = d.hrId || d.hr_id || d.bossId || d.boss_id || d.encryptBossId || d.encrypt_boss_id
+        || d.uid || d.peer || el.getAttribute?.("data-hr-id") || el.getAttribute?.("data-boss-id")
+        || el.getAttribute?.("data-encrypt-boss-id") || el.getAttribute?.("data-uid") || "";
+      if (String(v).trim()) return String(v).trim();
+    }
+    return "";
+  };
+  let hrId = "";
+  if (context === "panel") {
+    const active = one(document, ".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
+    if (!active) return {status:"UNKNOWN",reason:"CHECK_TARGET"};
+    if (active) {
+      const nodes = [active, active.parentElement, active.closest?.("li"), active.querySelector?.(".friend-content")].filter(Boolean);
+      const sources = [];
+      for (const n of nodes) {
+        const v = n.__vue__?._props?.source || n.__vue__?.source || n.__vue__?.data?.source;
+        if (v && typeof v === "object" && !sources.includes(v)) sources.push(v);
+      }
+      if (!sources.length || sources.some(s=>s.encryptJobId !== jobKey)) return {status:"UNKNOWN",reason:"CHECK_JOB"};
+      if (sources.length) {
+        const brands = sources.map(s => s.brandName ?? s.companyName ?? s.company_name).filter(v => typeof v === "string" && v.trim());
+        if (brands.length !== sources.length || brands.some(b => b.trim() !== company)) {
+          return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+        }
+        const peers = [...new Set(sources.map(s => String(s.encryptUid || s.encryptBossId || s.uid || "").trim()).filter(Boolean))];
+        if (peers.length !== 1) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+        hrId = peers[0];
+      }
+    }
+    const panelTitle = one(scope, ".position-name,.job-title,.im-chat-header__job");
+    const titleText = panelTitle ? textOf(panelTitle) : String(dataset.jobTitle || dataset.title || "").trim();
+    if (!titleText || titleText !== title) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+    const headerCompany = one(scope, ".company-name,.im-chat-header__company");
+    if (headerCompany && textOf(headerCompany) !== company) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+    const dsCompany = String(dataset.companyName || dataset.company || "").trim();
+    if (dsCompany && dsCompany !== company) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+    if (!hrId) {
+      hrId = hrFromVue(active) || pickFromObject(dataset, ["hrId", "hr_id", "bossId", "boss_id", "encryptBossId", "encrypt_boss_id", "uid", "peer"])
+        || hrFromVue(scope) || hrFromAttrs();
+    }
+  } else {
+    if (location.pathname !== "/job_detail/"+jobKey+".html") return {status:"UNKNOWN",reason:"CHECK_JOB"};
+    const titleEl = qs(document, ".job-banner h1") || qs(document, ".info-primary h1") || qs(scope, ".job-title,.position-name");
+    const companyEl = qs(document, ".sider-company .company-info") || qs(document, ".company-info") || qs(scope, ".company-name");
+    if (!titleEl || textOf(titleEl) !== title || !companyEl || textOf(companyEl) !== company) {
+      const dsTitle = String(dataset.jobTitle || dataset.title || "").trim();
+      const dsCompany = String(dataset.companyName || dataset.company || "").trim();
+      if (!dsTitle || dsTitle !== title || !dsCompany || dsCompany !== company) {
+        return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+      }
+    }
+    hrId = pickFromObject(dataset, ["hrId", "hr_id", "bossId", "boss_id", "encryptBossId", "encrypt_boss_id", "uid", "peer"])
+      || hrFromVue(scope) || hrFromAttrs()
+      || pickFromObject(qs(document, ".job-detail-box")?.__vue__?.data?.bossInfo
+        || qs(document, ".job-detail-box")?.__vue__?.data?.bossInfo || qs(document, ".job-detail-box")?.__vue__?.bossInfo, hrKeys)
+      || hrFromVue(qs(document, ".job-detail-box"));
+  }
+  if (!hrId) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+  if (hrIdArg && hrId !== hrIdArg) return { status: "UNKNOWN", reason: "CHECK_TARGET" };
+
+  const list = one(scope, ".chat-message .im-list,.im-main-panel__timeline-inner,.message-list,.chat-message-list,[data-message-list]");
+  if (!list) return { status: "UNKNOWN", reason: "CHECK_HISTORY" };
+  if (list && (list.querySelector?.(".loading,.sending,.failed,.send-fail,[aria-busy=true]") || scope.querySelector?.(".loading,.sending,.failed,.send-fail,[aria-busy=true]"))) {
+    return { status: "UNKNOWN", reason: "CHECK_HISTORY" };
+  }
+  const automatic = e => e.dataset?.autoGreeting === "true" || e.dataset?.messageType === "auto_greeting"
+    || Boolean(e.querySelector?.(".auto-greeting,[data-auto-greeting=true]"));
+  const mine = e => {
+    const msg = e.__vue__?._props?.message || e.__vue__?.message;
+    if (msg && typeof msg.isSelf === "boolean") return msg.isSelf;
+    if (typeof e.matches === "function") {
+      if (e.matches(".item-myself,.message-self,[data-sender=self]")) return true;
+      if (e.matches(".item-other,.message-other,[data-sender=other],[data-sender=hr]")) return false;
+    }
+    if (e.classList?.contains?.("item-myself") || e.classList?.contains?.("message-self")) return true;
+    return Boolean(e.querySelector?.(".im-message__bubble--me"));
+  };
+  const items = [];
+  if (list) {
+    for (const e of [...list.children]) {
+      const msg = e.__vue__?._props?.message || e.__vue__?.message || null;
+      if (msg?.messageType === "articles" && msg?.type === 4 && msg?.bodyType === 16 && msg?.templateId === 1
+          && /竞争者PK|PK情况/.test(String(msg?.text || e.innerText || ""))) continue;
+      const system = Boolean(typeof e.matches === "function" && e.matches(".item-system")
+        && !(typeof e.matches === "function" && e.matches(".item-myself")));
+      items.push({ el: e, msg, system, mine: mine(e), automatic: automatic(e) });
+    }
+  }
+  if (items.some(i => i.automatic)) {
+    return { status: stage === "probe" ? "SKIP" : "UNKNOWN", reason: "AUTO_GREETING" };
+  }
+  if (items.some(i => !i.system && !i.mine)) {
+    return { status: stage === "probe" ? "SKIP" : "UNKNOWN", reason: "CHECK_INCOMING" };
+  }
+  if (items.some(i => i.system)) {
+    return { status: stage === "probe" ? "SKIP" : "UNKNOWN", reason: "CHECK_INCOMING" };
+  }
+  if (stage !== "verify" && items.length) {
+    return { status: stage === "probe" ? "SKIP" : "UNKNOWN", reason: "AUTO_GREETING_OR_HISTORY" };
+  }
+
+  const editors = qsa(scope, "textarea,[contenteditable=true]");
+  if (editors.length !== 1) return { status: "UNKNOWN", reason: "CHECK_EDITOR" };
+  const editor = editors[0];
+  const editorText = () => String(editor.value ?? editor.innerText ?? "");
+  if (stage === "probe") {
+    if (editorText().trim()) return { status: "UNKNOWN", reason: "CHECK_DRAFT" };
+    return { status: "READY", reason: "", hrId };
+  }
+  if (stage === "prepare") {
+    if (editorText().trim()) return { status: "UNKNOWN", reason: "CHECK_DRAFT" };
+    const buttons = qsa(scope, "button,[role=button],.btn-send").filter(b => textOf(b) === "发送");
+    if (buttons.length !== 1 || buttons[0].disabled || buttons[0].getAttribute?.("aria-disabled") === "true") {
+      return { status: "UNKNOWN", reason: "CHECK_TEXT" };
+    }
+    editor.setAttribute?.("data-ego-autogreet-editor", "1");
+    buttons[0].setAttribute?.("data-ego-sendbtn", "1");
+    return { status: "READY", reason: "", hrId };
+  }
+  if (stage === "submit") {
+    if (editorText() !== expectedText) return { status: "UNKNOWN", reason: "CHECK_TEXT" };
+    const buttons = qsa(scope, "button,[role=button],.btn-send").filter(b => textOf(b) === "发送");
+    if (buttons.length !== 1 || buttons[0].disabled || buttons[0].getAttribute?.("aria-disabled") === "true") {
+      return { status: "UNKNOWN", reason: "CHECK_TEXT" };
+    }
+    return { status: "SUBMITTED", reason: "", hrId };
+  }
+  if (stage === "verify") {
+    if (!list || items.length !== 1) return { status: "UNKNOWN", reason: "UNKNOWN_TEXT" };
+    const item = items[0];
+    if (!item.mine || item.automatic || item.system) return { status: "UNKNOWN", reason: "UNKNOWN_TEXT" };
+    const msg = item.msg;
+    const raw = textOf(item.el);
+    const bubble = item.el.querySelector?.(".im-message__bubble-inner,.message-text");
+    const candidate = msg && typeof msg.text === "string" && msg.text !== "" ? msg.text
+      : bubble ? textOf(bubble) : raw;
+    if (candidate !== expectedText) return { status: "UNKNOWN", reason: "UNKNOWN_TEXT" };
+    if (msg?.messageType === "image" || item.el.dataset?.fileName || msg?.fileName
+        || item.el.querySelector?.(".message-image,.message-image-content img,.msg-img img,.image-content img,.item-image img")) {
+      return { status: "UNKNOWN", reason: "UNKNOWN_TEXT" };
+    }
+    if (typeof item.el.matches === "function" && item.el.matches(".sending,.failed,.send-fail")
+        || /发送失败|等待对方确认/.test(raw)) return { status: "UNKNOWN", reason: "UNKNOWN_TEXT" };
+    const receipt = item.el.querySelector?.(".read-status,.message-status,.status-read,.message-read")?.innerText?.trim();
+    if (!/^(已送达|送达|已读)$/.test(receipt || "") || item.el.querySelector?.(".sending,.failed,.send-fail")) return {status:"UNKNOWN",reason:"NO_RECEIPT"};
+    return { status: "SENT", reason: "", hrId };
+  }
+  return { status: "UNKNOWN", reason: "CHECK_STAGE" };
+}
+
+async function firstPage(task) {
+  const pages = await task.pages();
+  if (pages.length >= 1) return { page: pages[0], count: pages.length };
+  if (typeof task.adopt === "function" && typeof task.tabs === "function") {
+    const tabs = await task.tabs();
+    if (tabs && tabs[0]?.page) return { page: await task.adopt(tabs[0].page), count: 1 };
+  }
+  return { page: null, count: pages.length };
+}
+
+let activeTask = null;
+async function run() {
+  const base = { mode, jobId: String(__ARGS__.jobId || ""), company, title, textSent: false, imageSent: false };
+  const fail = (status, reason, cleanup) => ({
+    result: {
+      ...base,
+      status,
+      reason,
+      ...(mode === "send" ? { textSent: false, imageSent: false } : {}),
+    },
+    cleanup,
+  });
+  if (mode !== "probe" && mode !== "send") return fail("UNKNOWN", "CHECK_MODE", "none");
+  if (__ARGS__.attachments || !__ARGS__.owner || !stopFile || !profileId || !space || !url || !validUrl || !company || !title || !accountId || accountId !== profileId) {
+    return fail("UNKNOWN", "CHECK_ARGS", "none");
+  }
+  if (mode === "send" && (!hrIdArg || !greetingText.trim())) return fail("UNKNOWN", "CHECK_TEXT", "none");
+  if (await fileExists(stopFile)) {
+    return mode === "probe" ? fail("SKIP", "STOPPED", "finish") : fail("UNKNOWN", "STOPPED", "handoff");
+  }
+
+  let task = null;
+  try {
+    if (mode === "probe" || mode === "send") {
+      if (typeof taskSpace !== "function") return fail("UNKNOWN", "NO_TASK_SPACE", "none");
+      task = await taskSpace(space, { profileId }); activeTask = task;
+    } else {
+      if (typeof useTaskSpace !== "function") return fail("UNKNOWN", "NO_TASK_SPACE", "none");
+      task = await useTaskSpace(space); activeTask = task;
+    }
+  } catch {
+    return fail("UNKNOWN", "NO_TASK_SPACE", "none");
+  }
+
+  try {
+    const { page, count } = await firstPage(task);
+    if (!page || count !== 1) return fail("UNKNOWN", "CHECK_SPACE", mode === "probe" ? "finish" : "handoff");
+    base.taskSpaceId = task.spaceId ?? null;
+
+    if (mode === "probe" || mode === "send") {
+      try {
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+      } catch {
+        return fail("UNKNOWN", "CHECK_TARGET", "finish");
+      }
+      await idle(page, 12000);
+      await wait(page, randDelay(1400, 2200));
+      if (await fileExists(stopFile)) return fail("SKIP", "STOPPED", "finish");
+    }
+    const job = await page.evaluate(inspectJob, {
+        owner:__ARGS__.owner, city:__ARGS__.city,
+        company, title, targetPath: parsedUrl.pathname, targetHost: parsedUrl.hostname
+      });
+      if (job.status === "RISK") return fail("RISK", job.reason || "VERIFICATION_REQUIRED", "handoff");
+      if (job.status === "SKIP") return fail("SKIP", job.reason || "SKIP", "finish");
+      if (job.status !== "READY") return fail("UNKNOWN", job.reason || "CHECK_TARGET", "finish");
+
+    if(mode==="probe") return {result:{...base,status:"READY",hrId:job.hrId,identity:job.identity},cleanup:"finish"};
+    if(!__ARGS__.identity || __ARGS__.identity!==job.identity) return fail("UNKNOWN","CHECK_ACCOUNT","finish");
+    if(!job.hrId || job.hrId!==hrIdArg || await fileExists(stopFile)) return fail("UNKNOWN","CHECK_TARGET","finish");
+    await page.click("[data-ego-startchat='1']", {label:"open first greeting chat"});
+    await wait(page,randDelay(2200,3400));
+    const jobKey=parsedUrl.pathname.split("/").pop().replace(/\.html$/,"");
+    const prepare = await page.evaluate(inspectGreeting, { identity:job.identity, owner:__ARGS__.owner,jobKey, stage: "prepare", company, title, hrIdArg, text: greetingText });
+    if (prepare.status === "RISK") return fail("RISK", prepare.reason || "VERIFICATION_REQUIRED", "handoff");
+    if (prepare.status !== "READY") return fail("UNKNOWN", prepare.reason || "CHECK_TARGET", "finish");
+    if (await fileExists(stopFile)) return fail("UNKNOWN", "STOPPED", "handoff");
+    try {
+      await page.fill("[data-ego-autogreet-editor='1']", greetingText);
+    } catch {
+      return fail("UNKNOWN", "CHECK_TEXT", "handoff");
+    }
+    await wait(page, 350);
+    const submit = await page.evaluate(inspectGreeting, { identity:job.identity, owner:__ARGS__.owner,jobKey, stage: "submit", company, title, hrIdArg, text: greetingText });
+    if (submit.status === "RISK") return fail("RISK", submit.reason || "VERIFICATION_REQUIRED", "handoff");
+    if (submit.status !== "SUBMITTED") return fail("UNKNOWN", submit.reason || "CHECK_TEXT", "handoff");
+    if (await fileExists(stopFile)) return fail("UNKNOWN", "STOPPED", "handoff");
+    try {
+      await page.click("[data-ego-sendbtn='1']", { label: "send first greeting" });
+    } catch {
+      return fail("UNKNOWN", "UNKNOWN_TEXT", "handoff");
+    }
+    await wait(page, randDelay(1700, 2400));
+    const verified = await page.evaluate(inspectGreeting, { identity:job.identity, owner:__ARGS__.owner,jobKey, stage: "verify", company, title, hrIdArg, text: greetingText });
+    if (verified.status === "RISK") return fail("RISK", verified.reason || "VERIFICATION_REQUIRED", "handoff");
+    if (verified.status !== "SENT") return fail("UNKNOWN", verified.reason || "UNKNOWN_TEXT", "handoff");
+    return {
+      result: { ...base, status: "SENT", hrId: verified.hrId || hrIdArg, textSent: true, imageSent: false },
+      cleanup: "finish"
+    };
+  } catch {
+    return fail("UNKNOWN", mode === "probe" ? "PROBE_ERROR" : "UNKNOWN", mode === "probe" ? "finish" : "handoff");
+  } finally {
+    // The caller below owns finish/handOff so the result line is emitted exactly once.
+    void task;
+  }
+}
+
+const outcome = await run();
+// Both phases own a fresh isolated task space.
+if (outcome.cleanup === "handoff" && activeTask) {
+  try { await activeTask.handOff(); } catch {}
+} else if (outcome.cleanup === "finish" && activeTask) {
+  try { await activeTask.finish({ keep: [] }); } catch {}
+}
+console.log("RESULT_JSON:" + JSON.stringify(outcome.result));
+process.exit(0);

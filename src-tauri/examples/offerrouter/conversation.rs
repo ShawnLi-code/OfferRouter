@@ -145,8 +145,14 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
     let asset = |file: &str| fs::read(dir.join(file)).ok().map(|b| hash(&b));
     if kind == "read" {
         return Ok(
-            json!({"ok":true,"status":"READ","snapshot":key,"attachmentControls":r["attachmentControls"],"messages":r["messages"],"pdf":asset("resume-source.pdf"),"image":asset("resume-image.png")}),
+            json!({"ok":true,"status":"READ","snapshot":key,"needsReceipt":r["needsReceipt"],"contextComplete":r["contextComplete"],"truncated":r["truncated"],"reason":r["reason"],"attachmentControls":r["attachmentControls"],"messages":r["messages"],"pdf":asset("resume-source.pdf"),"image":asset("resume-image.png")}),
         );
+    }
+    if platform == "boss" && kind == "text" && r["contextComplete"] != true {
+        return Err("未核实完整历史，禁止发送文字".into());
+    }
+    if platform == "boss" && kind == "text" && r["needsReceipt"] != false {
+        return Err("尚未核实唯一的简历送达回执，禁止发送文字".into());
     }
     if a["snapshot"] != key {
         return Err("会话有变化，需重新读取".into());

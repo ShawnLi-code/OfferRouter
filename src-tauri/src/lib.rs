@@ -1,6 +1,8 @@
 #![recursion_limit = "256"]
 
 pub mod api;
+mod auto_candidate;
+mod auto_greet;
 pub mod commute;
 pub mod db;
 mod job_sections;
@@ -63,7 +65,7 @@ async fn api_dispatch(
     path: String,
     body: Option<String>,
 ) -> Result<Value, String> {
-    let resp = dispatch(state.inner().clone(), &method, &path, &body.unwrap_or_default()).await;
+    let resp = api::dispatch_desktop(state.inner().clone(), &method, &path, &body.unwrap_or_default()).await;
     Ok(json!({
         "status": resp.status,
         "ok": resp.status < 400,
@@ -326,6 +328,17 @@ pub fn run_self_test() -> Result<(), String> {
                 return Err(format!("GET /api/health failed: {:?}", health.body));
             }
             println!("[PASS] GET /api/health -> runtime={}", health.body["runtime"]);
+            let status = dispatch(state.clone(), "GET", "/api/auto-greet/status", "").await;
+            if status.status != 200 || status.body["running"] != false {
+                return Err("Automatic greeting must start idle".into());
+            }
+            // A deliberately nonexistent path tests the boundary without opening a browser.
+            let denied = dispatch(state.clone(), "POST", "/api/self-test-only",
+                r#"{"autoGreet":true}"#).await;
+            if denied.status != 403 {
+                return Err("Non-desktop authorization was accepted".into());
+            }
+            println!("[PASS] Automatic greeting idle, non-desktop authorization denied");
 
             let init_state = dispatch(state.clone(), "GET", "/api/state", "").await;
             if init_state.status != 200 {

@@ -9,14 +9,14 @@ export function makeZhaopinExternalId(companyName = "", jobTitle = "", jobNumber
 }
 
 export function classifyZhaopinStage(stageText = "", lastMsg = "", unreadCount = 0, hrReplied = false) {
-  const hay = `${stageText} ${lastMsg}`;
+  const hay = hrReplied ? `${stageText} ${lastMsg}` : stageText;
   if (/面试邀约|邀请面试|安排面试|约面|视频面试|现场面试/.test(hay)) {
     return { mapped_status: "INTERVIEW", platform_stage: stageText || "面试邀约", boss_stage: "INTERVIEW" };
   }
   if (/不合适|已结束|停止招聘|暂不匹配|已招满/.test(hay)) {
     return { mapped_status: "REJECTED", platform_stage: stageText || "不合适", boss_stage: "NOT_INTERESTED" };
   }
-  if (hrReplied || unreadCount > 0 || /HR回复|有意向|沟通中|发来消息/.test(hay)) {
+  if (hrReplied || /HR回复|有意向|沟通中|发来消息/.test(hay)) {
     return { mapped_status: "REPLIED", platform_stage: stageText || "HR已回复", boss_stage: "CHATTING" };
   }
   if (/被查看|已查看/.test(hay)) {
@@ -64,7 +64,7 @@ try {
 
   const imItems = await page.evaluate(() => {
     // 系统/己方自动消息，不算 HR 回复
-    const SYSTEM_PREVIEW_RE = /^(?:已发送附件简历|已发送简历|你投递了|已投递|\\[新招呼\\]|收到你的投递|感谢投递|对方已收到)/;
+    const SYSTEM_PREVIEW_RE = /^(?:已发送(?:附件)?简历[。！!]?$|你投递了|已投递|\\[新招呼\\]|收到你的投递|感谢投递|对方已收到)/;
     const nodes = [...document.querySelectorAll(".im-session-item")];
     const out = [];
     const seen = new Set();
@@ -90,10 +90,9 @@ try {
         last_msg: lastMsg.slice(0, 200),
         last_msg_at: timeStr || "最新",
         unread_count: unreadCount,
-        // unread > 0 is definitive: the other side wrote it. A zero-unread preview cannot tell
-        // who wrote it, so the sender stays unknown until read from the conversation below.
-        last_sender: unreadCount > 0 ? "HR" : (isSystem || !lastMsg ? "SYSTEM" : "UNKNOWN"),
-        hr_replied: unreadCount > 0,
+        // A badge counts unread messages in the thread, not the author of this preview.
+        last_sender: isSystem ? "SYSTEM" : "UNKNOWN",
+        hr_replied: false,
         stage_text: "",
         job_url: location.href,
       });
@@ -107,7 +106,7 @@ try {
   const MAX_DEEP_DIVE = 25;
   let deepDived = 0;
   for (const item of imItems) {
-    if (item.last_sender !== "UNKNOWN") continue;
+    if (item.unread_count > 0 || item.last_sender !== "UNKNOWN") continue;
     if (deepDived >= MAX_DEEP_DIVE) continue;
     const ok = await page.evaluate((target) => {
       const el = [...document.querySelectorAll(".im-session-item")].find((node) => {
@@ -126,18 +125,19 @@ try {
       if (!timeline) return null;
       // Guard against reading the previous conversation when the panel has not switched yet.
       const headerName = (document.querySelector(".im-chat-header__name")?.innerText || "").replace(/\\s+/g, " ").trim();
-      if (expectedName && headerName && headerName !== expectedName) return { mismatch: true };
+      if (!expectedName || headerName !== expectedName) return { mismatch: true };
       const msgs = [...timeline.querySelectorAll(":scope > .im-message:not(.im-message--tip)")];
       const last = msgs[msgs.length - 1];
       if (!last) return null;
       const bubble = last.querySelector(".im-message__bubble");
+      if (!bubble) return null;
       return {
         isMine: Boolean(bubble && bubble.classList.contains("im-message__bubble--me")),
         text: (last.querySelector(".im-message__bubble-inner")?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 200),
       };
     }, item.recruiter_name);
     // Leave the sender UNKNOWN rather than risk attributing another conversation's message.
-    if (!detail || detail.mismatch) continue;
+    if (!detail || detail.mismatch || !detail.text || detail.text !== item.last_msg) continue;
     item.last_sender = detail.isMine ? "ME" : "HR";
     item.hr_replied = !detail.isMine;
     if (detail.text) item.last_msg = detail.text;
@@ -191,7 +191,7 @@ export const zhaopinAdapter = {
               boss_stage: cls.boss_stage,
               mapped_status: cls.mapped_status,
               unread_count: Number(it.unread_count || 0),
-              hr_replied: lastSender === "HR" || cls.mapped_status === "REPLIED" || cls.mapped_status === "INTERVIEW",
+              hr_replied: lastSender === "HR",
               last_msg: String(it.last_msg || "").trim(),
               last_msg_at: String(it.last_msg_at || "最新"),
               last_sender: lastSender,

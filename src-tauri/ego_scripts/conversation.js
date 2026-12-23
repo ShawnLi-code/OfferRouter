@@ -30,12 +30,14 @@ async function conversation(page,args) {
         const items=rows.map(row=>{
           const field=s=>row.querySelector(s)?.innerText?.trim()||"";
           const count=field(".im-session-item__badge,.unread,.badge,[data-unread]");
+          const preview=field(".im-session-item__preview-text,.last-message,.preview,.msg").slice(0,300);
+          const receipt=/^已发送(?:附件)?简历[。！!]?$/.test(preview);
           return {conversationId:row.dataset.conversationId||row.dataset.sessionId||null,
             jobId:row.dataset.jobId||null,
             company:row.dataset.companyName||field(".im-session-item__company-name,.company-name,.company"),
             title:row.dataset.jobTitle||field(".im-session-item__job,.job-title,.job"),
             recruiter:field(".im-session-item__name,.recruiter-name,.name"),
-            preview:field(".im-session-item__preview-text,.last-message,.preview,.msg").slice(0,300),
+            preview,...(location.host.endsWith(".zhaopin.com")?{last_sender:receipt?"SYSTEM":"UNKNOWN"}:{}),
             automatic:automatic(row),unread:/^\d+$/.test(count)?Number(count):null};
         });
         if(items.some(i=>!i.company&&!i.recruiter&&!i.preview))return fail("CHECK_HISTORY");
@@ -68,12 +70,21 @@ async function conversation(page,args) {
     for(const e of list.children){
       const msg=boss?e.__vue__?._props?.message:null;
       if(boss && msg?.messageType==="articles" && msg.type===4 && msg.bodyType===16 && msg.templateId===1 && msg.text==="你与该职位竞争者PK情况")continue;
-      if(boss && (typeof msg?.isSelf!=="boolean" || msg.isSelf!==e.matches(".item-myself")))return fail("CHECK_HISTORY");
+      const system=boss && e.matches(".item-system") && !e.matches(".item-myself") && !e.matches(".item-other");
+      if(boss && !system && (typeof msg?.isSelf!=="boolean" || msg.isSelf!==e.matches(".item-myself")))return fail("CHECK_HISTORY");
       const mine=e.matches(".item-myself,.message-self,[data-sender=self]")||!!e.querySelector(".im-message__bubble--me");
-      const hr=boss?!msg.isSelf:e.matches(".item-other,.message-other,[data-sender=other],[data-sender=hr]");
+      const hr=boss?!system && !msg.isSelf:e.matches(".item-other,.message-other,[data-sender=other],[data-sender=hr]");
       const id=String(e.dataset.messageId||msg?.mid||msg?.messageId||"");
-      if(mine===hr || !id || messages.some(m=>m.id===id))return fail("CHECK_HISTORY");
-      messages.push({id,automatic:automatic(e),sender:mine?"ME":"HR",text:msg?.text??(e.querySelector(".message-text,.im-message__bubble-inner")||e).innerText.trim(),file:e.dataset.fileName||msg?.fileName||"",image:msg?.messageType==="image"||!!e.querySelector(".message-image,[data-image]")});
+      if((!system && mine===hr) || !id || messages.some(m=>m.id===id))return fail("CHECK_HISTORY");
+      const raw=(e.innerText||"").trim();
+      const file=e.dataset.fileName||msg?.fileName||msg?.body?.fileName||"";
+      const text=boss?[...new Set([msg?.text,msg?.body?.title,raw].filter(Boolean))].join("\n"):
+        (e.querySelector(".message-text,.im-message__bubble-inner")||e).innerText.trim();
+      const receipt=boss?raw.split(/\n/).map(s=>s.trim()).find(s=>/^(已读|送达|已送达|未读|等待对方确认|发送失败)$/.test(s))||"":"";
+      const image=msg?.messageType==="image"||!!e.querySelector(".message-image,[data-image]");
+      const kind=(hr || system) && /想要.*简历|请求.*简历|索要.*简历|请发.*简历/.test(text)?"resume_request":
+        file || /附件简历|\.pdf\b/i.test(text)?"resume":image?"image":"text";
+      messages.push({id,automatic:automatic(e),sender:system?"SYSTEM":mine?"ME":"HR",text,file,image,...(boss?{receipt,kind}:{})});
     }
     if(!messages.length)return fail("CHECK_HISTORY");
     const inputsFor=kind=>[...panel.querySelectorAll("input[type=file]")].filter(e=>!e.disabled &&
@@ -82,7 +93,17 @@ async function conversation(page,args) {
       const inputs=inputsFor(kind);
       return inputs.length===1 && !inputs[0].files?.length;
     };
-    if(stage==="read")return {status:"READ",messages,attachmentControls:{image:available("image"),pdf:available("pdf")}};
+    const contextComplete=!!(boss && (list.dataset?.historyComplete==="true" || list.__vue__?.hasMore===false ||
+      panel.querySelector("[data-history-start=true],.no-more-message")) &&
+      !panel.querySelector(".load-more,.virtual-list,[data-virtualized=true]") &&
+      messages.every(m=>!m.image && (m.text || m.file)));
+    const latestRequest=messages.findLastIndex(m=>m.kind==="resume_request" && !m.automatic);
+    const sentAfter=messages.slice(latestRequest+1).filter(m=>m.sender==="ME" && !m.automatic);
+    const receiptConfirmed=sentAfter.length===1 && /\.pdf$/i.test(sentAfter[0].file) &&
+      /^(已读|已送达|送达)$/.test(sentAfter[0].receipt) && !/等待对方确认|发送失败|待确认/.test(sentAfter[0].text);
+    const needsReceipt=boss && latestRequest>=0 && !receiptConfirmed;
+    if(stage==="read")return {status:"READ",messages,contextComplete,truncated:!contextComplete,needsReceipt,
+      reason:contextComplete?"":"CHECK_HISTORY",attachmentControls:{image:available("image"),pdf:available("pdf")}};
     // Rust may serialize message keys in a different order. Preserve row order and every value.
     const unchanged=rows=>Array.isArray(expected) && rows.length===expected.length &&
       rows.every((row,i)=>expected[i] && Object.keys(row).length===Object.keys(expected[i]).length &&
@@ -90,9 +111,21 @@ async function conversation(page,args) {
     if(stage==="verify"){
       const last=messages.at(-1);
       if(messages.length!==expected.length+1 || !unchanged(messages.slice(0,-1)) || last.sender!=="ME" || last.automatic)return fail("UNKNOWN");
-      return fail((meta.kind==="text"?last.text===meta.text:meta.kind==="image"?last.image && (!last.file || last.file===meta.filename):!last.image && last.file===meta.filename)?"SENT":"UNKNOWN");
+      if(boss && meta.kind==="pdf" && (!/^(已读|已送达|送达)$/.test(last.receipt) ||
+          /待确认|等待对方确认|发送失败/.test(last.text)))return fail("UNKNOWN");
+      return fail((meta.kind==="text"?(boss?(list.children[list.children.length-1].__vue__?._props?.message?.text || last.text):last.text)===meta.text:meta.kind==="image"?last.image && (!last.file || last.file===meta.filename):!last.image && last.file===meta.filename)?"SENT":"UNKNOWN");
     }
     if(!unchanged(messages))return fail("HISTORY_CHANGED");
+    if(boss && meta.kind==="text"){
+      if(!contextComplete)return fail("CHECK_HISTORY");
+      if(needsReceipt)return fail("CHECK_RECEIPT");
+      const attachment=messages.findLast(m=>m.sender==="ME" && m.kind==="resume");
+      if(attachment && (!/^(已读|已送达|送达)$/.test(attachment.receipt) ||
+          /等待对方确认|发送失败|待确认/.test(attachment.text)))return fail("CHECK_RECEIPT");
+      if(attachment && messages.indexOf(attachment)<messages.length-1 &&
+          messages.slice(messages.indexOf(attachment)+1).some(m=>m.sender==="ME") &&
+          messages.at(-1).sender==="ME")return fail("DUPLICATE");
+    }
     const editor=one(panel,"textarea,[contenteditable=true]");
     if(!editor)return fail("CHECK_EDITOR");
     const draft=editor.value??editor.innerText;

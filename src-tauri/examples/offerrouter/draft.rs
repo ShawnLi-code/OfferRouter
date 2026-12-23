@@ -1,7 +1,7 @@
 mod free;
 use super::{json, Database, Tool, Value};
 use boss_ai_router_lib::{llm, reply_advisor};
-use std::{env, path::PathBuf, time::Instant};
+use std::{env, path::{Path, PathBuf}, time::Instant};
 
 pub(super) fn tool() -> Tool {
     Tool {
@@ -21,13 +21,21 @@ pub(super) fn tool() -> Tool {
                 "customHint":{"type":"string","description":"HR 最新补充"},
                 "resume":{"type":"object","description":"模拟简历，summary、skills、years_label、experiences"},
                 "job":{"type":"object","description":"模拟岗位，job_title、company_name、jd_text"},
-                "messages":{"type":"array","minItems":0,"items":{"type":"object","description":"sender 为 HR 或 ME，text 为消息正文"}}
+                "messages":{"type":"array","minItems":0,"items":{"type":"object","description":"sender 为 HR、ME 或 SYSTEM，text 为正文，kind、file、receipt 为卡片类型、文件及回执。仅预览，无法验证历史完整性"}}
             }}
         }),
     }
 }
 
 pub(super) async fn preview(input: Value) -> Result<Value, String> {
+    let dir = env::var_os("OFFERROUTER_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or("请显式设置绝对路径 OFFERROUTER_DATA_DIR")?;
+    preview_at(&dir, input).await
+}
+
+async fn preview_at(dir: &Path, input: Value) -> Result<Value, String> {
     let mode = input["mode"].as_str().ok_or("缺少 mode")?;
     if mode == "tune" {
         if input["target"].is_null() || input["reference"].is_null() {
@@ -36,11 +44,8 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
     } else if !input["resume"].is_object() || !input["job"].is_object() {
         return Err("请提供模拟 resume 和 job".into());
     }
-    let dir = env::var_os("OFFERROUTER_DATA_DIR")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .ok_or("请显式设置绝对路径 OFFERROUTER_DATA_DIR")?;
-    let mut settings = Database::draft_settings(&dir)?;
+    let mut settings = Database::draft_settings(dir)?;
+    let configured_model = settings.get("llm_model").cloned();
     if let Some(style) = input["stylePrompt"].as_str() {
         let key = if mode == "reply" {
             "followup_reply_prompt"
@@ -51,7 +56,7 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
     }
     let start = Instant::now();
     let mut out = if let Some(route) = input.get("route").cloned().or_else(|| {
-        (settings.get("llm_model").map(String::as_str) == Some("group/free"))
+        (settings.get("llm_model").map(|s| s.trim()) == Some("group/free"))
             .then(|| json!("group/free"))
     }) {
         if route != "group/free" {
@@ -61,7 +66,7 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
         if mode != "greeting" {
             let mut result = generate(&settings, &input).await;
             result["model_identity"] = json!(identity(&result));
-            result["configured_model"] = json!("group/free");
+            result["configured_model"] = json!(configured_model);
             result["requested_model"] = json!("group/free");
             result["verified_free_model"] =
                 json!(result["ok"] == true && free_model(result["response_model"].as_str()));
@@ -80,6 +85,7 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
         let attempt = db.last_insert_rowid();
         let mut result = generate(&settings, &input).await;
         result["model_identity"] = json!(identity(&result));
+        result["configured_model"] = json!(configured_model);
         result["requested_model"] = json!("group/free");
         result["local_fallback"] = json!(false);
         result["cache_hit"] = json!(false);
@@ -99,12 +105,12 @@ pub(super) async fn preview(input: Value) -> Result<Value, String> {
         result
     } else {
         match env::var_os("OFFERROUTER_WORKBUDDY_BASE") {
-            Some(pin) => free::run(&dir, &settings, &input, pin.to_str().unwrap_or("")).await?,
+            Some(pin) => free::run(dir, &settings, &input, pin.to_str().unwrap_or("")).await?,
             None => generate(&settings, &input).await,
         }
     };
     out["elapsed_ms"] = json!(start.elapsed().as_millis());
-    out["configured_model"] = json!(settings.get("llm_model"));
+    out["configured_model"] = json!(configured_model);
     Ok(out)
 }
 
@@ -129,6 +135,10 @@ async fn generate(settings: &std::collections::HashMap<String, String>, input: &
         }
         _ => return json!({"ok":false,"error":"未知 mode"}),
     };
+    if input["mode"] == "reply" {
+        out["contextComplete"] = Value::Null;
+        out["autoReplyAllowed"] = json!(false);
+    }
     out["response_model"] = json!(out["response_model"].as_str());
     out["model"] = out["response_model"].clone();
     out["ok"] = json!(out["used_llm"] == true);
@@ -161,8 +171,9 @@ mod tests {
 }
 
 fn group_settings(opts: &mut std::collections::HashMap<String, String>) -> Result<(), String> {
-    let base = opts.get("llm_base_url").ok_or("缺少已配置的 Magpie 地址")?;
-    if base.trim_end_matches('/') != "http://127.0.0.1:3425/v1" || !llm::is_llm_configured(opts) {
+    let base = opts.get("llm_base_url").map(|s| s.trim()).ok_or("缺少已配置的 Magpie 地址")?;
+    let key = opts.get("llm_api_key").map(|s| s.trim()).unwrap_or("");
+    if base.trim_end_matches('/') != "http://127.0.0.1:3425/v1" || key.is_empty() {
         return Err("未核实本机 Magpie 入口".into());
     }
     opts.insert("llm_model".into(), "group/free".into());
@@ -210,6 +221,30 @@ fn group_is_scoped() {
     assert_eq!(opts["llm_model"], "demo");
     opts.insert("llm_base_url".into(), "https://example.invalid".into());
     assert!(group_settings(&mut opts).is_err());
+    let mut no_key = std::collections::HashMap::from([
+        ("llm_base_url".into(), "http://127.0.0.1:3425/v1".into()),
+        ("llm_model".into(), "group/free".into()),
+    ]);
+    assert!(group_settings(&mut no_key).is_err());
+    let mut route_only = std::collections::HashMap::from([
+        ("llm_base_url".into(), "http://127.0.0.1:3425/v1".into()),
+        ("llm_api_key".into(), "fiction".into()),
+    ]);
+    group_settings(&mut route_only).unwrap();
+    assert_eq!(route_only["llm_model"], "group/free");
+    assert!(route_only.contains_key("_preview_free"));
+    for base in [
+        "http://localhost:3425/v1",
+        "http://127.0.0.1:3425/v1/chat/completions",
+        "https://example.invalid/v1",
+    ] {
+        let mut bad = std::collections::HashMap::from([
+            ("llm_base_url".into(), base.into()),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "group/free".into()),
+        ]);
+        assert!(group_settings(&mut bad).is_err(), "应拒绝: {base}");
+    }
     let mut v = json!({"ok":true,"used_llm":true,"greeting":"您好，期待交流。","response_model":"hy4flash-free"});
     assert!(verified(&v));
     v["response_model"] = json!("group/free");
@@ -220,4 +255,116 @@ fn group_is_scoped() {
     assert!(tool()
         .prepare(json!({"mode":"greeting","route":"other"}))
         .is_err());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn preview_rejects_non_magpie_group_without_network() {
+    let dir = std::env::temp_dir().join(format!("offer-draft-guard-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::open_in_dir(&dir).unwrap();
+    db.set_setting("llm_base_url", "http://127.0.0.1:3426/v1").unwrap();
+    db.set_setting("llm_api_key", "fiction-key").unwrap();
+    db.set_setting("llm_model", "group/free").unwrap();
+    let input = json!({
+        "mode":"reply",
+        "job":{"job_title":"虚构测试岗位"},
+        "resume":{"summary":"做过订单接口测试"},
+        "messages":[{"sender":"HR","text":"请介绍一下测试经验"}]
+    });
+    let err = preview_at(&dir, input.clone()).await.unwrap_err();
+    assert!(err.contains("Magpie"), "{err}");
+    let mut other = input;
+    other["route"] = json!("other");
+    assert_eq!(preview_at(&dir, other).await.unwrap_err(), "仅支持 group/free");
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "requires loopback 127.0.0.1:3425; skips if occupied"]
+async fn group_reply_502_single_attempt_and_model_identity() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = match std::net::TcpListener::bind("127.0.0.1:3425") {
+        Ok(l) => l,
+        Err(_) => return,
+    };
+    let dir = std::env::temp_dir().join(format!("offer-draft-group-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::open_in_dir(&dir).unwrap();
+    db.set_setting("llm_base_url", "http://127.0.0.1:3425/v1").unwrap();
+    db.set_setting("llm_api_key", "fiction-key").unwrap();
+    db.set_setting("llm_model", "group/free").unwrap();
+    let worker = std::thread::spawn(move || {
+        for index in 0..2 {
+            let mut stream = listener.accept().unwrap().0;
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes).unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["model"], "group/free");
+            let prompt = payload["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("只能使用本次输入明确给出的事实"));
+            assert!(prompt.contains("虚构测试岗位") && prompt.contains("订单接口测试"));
+            assert!(!prompt.contains("PK") && !prompt.contains("竞争者"));
+            if index == 0 {
+                let body = "upstream failed";
+                write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                let content = json!({
+                    "intent_label":"回应测试经验",
+                    "strategy_tip":"只陈述本次简历事实",
+                    "templates":[
+                        {"label":"事实回复","tag":"推荐","text":"您好，我做过订单接口测试，熟悉 Python。"},
+                        {"label":"虚构雇主","tag":"稳健","text":"我之前在虚构蓝海公司做过测试。"},
+                        {"label":"误报附件","tag":"简洁","text":"简历已发您，请查收！"}
+                    ]
+                });
+                let body = json!({"model":"deepseek-v4.1-flash","choices":[{"message":{"content":content.to_string()}}]}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let input = json!({
+        "mode":"reply",
+        "route":"group/free",
+        "job":{"job_title":"虚构测试岗位","company_name":"虚构公司"},
+        "resume":{"years_label":"2年","skills":["Python"],"summary":"做过订单接口测试","experiences":[]},
+        "messages":[
+            {"sender":"HR","text":"请介绍一下测试经验"},
+            {"sender":"SYSTEM","kind":"card","text":"你与该职位竞争者PK情况"}
+        ]
+    });
+    let failed = preview_at(&dir, input.clone()).await.unwrap();
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["used_llm"], false);
+    assert_eq!(failed["llm_error"], "HTTP 502");
+    assert!(failed.get("templates").is_none(), "{failed}");
+    assert!(failed["response_model"].is_null() && failed["model"].is_null());
+    assert_eq!(failed["verified_free_model"], false);
+    assert_eq!(failed["local_fallback"], false);
+    assert_eq!(failed["configured_model"], "group/free");
+    assert_eq!(failed["requested_model"], "group/free");
+
+    let ok = preview_at(&dir, input).await.unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["response_model"], "deepseek-v4.1-flash");
+    assert_eq!(ok["model"], "deepseek-v4.1-flash");
+    assert_eq!(ok["model_identity"], "reported_model");
+    assert_eq!(ok["verified_free_model"], true);
+    assert_eq!(ok["local_fallback"], false);
+    assert_eq!(ok["configured_model"], "group/free");
+    assert_eq!(ok["requested_model"], "group/free");
+    let templates = ok["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 1, "{ok}");
+    assert_eq!(templates[0]["text"], "您好，我做过订单接口测试，熟悉 Python。");
+    worker.join().unwrap();
 }

@@ -164,6 +164,18 @@
           </div>
         </header>
 
+        <div id="auto-greet-panel" class="auto-greet-panel" hidden role="status" aria-live="polite">
+          <div class="auto-greet-head">
+            <strong data-i18n="autoGreet.title">本轮自动首招呼</strong>
+            <span id="auto-greet-status" class="auto-greet-status"></span>
+            <div class="auto-greet-actions">
+              <button type="button" id="btn-auto-greet-skip" class="btn btn-secondary btn-xs" title="跳过本轮自动首招呼" data-i18n="autoGreet.skip">跳过</button>
+              <button type="button" id="btn-auto-greet-stop" class="btn btn-danger btn-xs" data-i18n="autoGreet.stop">停止</button>
+            </div>
+          </div>
+          <div id="auto-greet-logs" class="auto-greet-logs"></div>
+        </div>
+
         <!-- 抽屉 1：巡检配置（多渠道勾选 + 关键词 + 5 列等宽参数） -->
         <div id="patrol-drawer" class="filters-drawer patrol-drawer" hidden>
           <div class="patrol-sec" style="margin-bottom:8px;">
@@ -236,7 +248,28 @@
             </label>
           </div>
 
+          <div class="patrol-sec patrol-manual-search">
+            <div class="patrol-sec-head">
+              <div class="patrol-sec-title-group">
+                <span class="patrol-sec-title" data-i18n="autoGreet.searchTitle">手动搜索</span>
+                <span class="muted patrol-kw-hint" data-i18n="autoGreet.searchHint">单关键词快采，不改巡检配置</span>
+              </div>
+              <div class="inline-add-group">
+                <input type="text" id="scrape-query" placeholder="输入岗位关键词" data-i18n-placeholder="autoGreet.searchPlaceholder" aria-label="手动搜索岗位关键词" data-i18n-aria="autoGreet.searchPlaceholder" class="input-compact input-kw">
+                <button type="button" id="btn-scrape" class="btn btn-secondary btn-xs" data-i18n="autoGreet.searchBtn">手动搜索</button>
+                <label class="auto-greet-opt">
+                  <input type="checkbox" id="scrape-auto-greet">
+                  <span data-i18n="autoGreet.scrapeOpt">本轮自动首招呼（一次性，默认关）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
           <div class="patrol-drawer-foot">
+            <label class="auto-greet-opt">
+              <input type="checkbox" id="patrol-auto-greet">
+              <span data-i18n="autoGreet.patrolOpt">本轮自动首招呼（一次性，默认关）</span>
+            </label>
             <span id="patrol-plan-hint" class="muted" data-i18n="patrol.planDefault">将按已选关键词开始巡检</span>
             <div class="patrol-drawer-actions">
               <button type="button" id="btn-close-patrol-drawer" class="btn btn-ghost btn-xs" data-i18n="patrol.collapse">收起</button>

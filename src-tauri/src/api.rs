@@ -810,6 +810,17 @@ async fn score_and_store_job(
     run_web_search: bool,
     use_llm: bool,
 ) -> Result<Value, String> {
+    score_and_store_job_ex(state, raw_job, run_web_search, use_llm)
+        .await
+        .map(|(job, _)| job)
+}
+
+async fn score_and_store_job_ex(
+    state: &AppState,
+    raw_job: &Value,
+    run_web_search: bool,
+    use_llm: bool,
+) -> Result<(Value, bool), String> {
     let settings = state.db.get_settings();
     let resume = state.db.get_primary_resume();
     let company_name = raw_job
@@ -982,7 +993,7 @@ async fn score_and_store_job(
             Err(e) => state.log_event(&format!("AI 深度分析未完成：{e}"), "warn"),
         }
     }
-    Ok(stored)
+    Ok((stored, is_new))
 }
 
 pub fn build_state_payload(state: &AppState) -> Value {
@@ -1432,12 +1443,78 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
     if state.patrol_running.swap(true, Ordering::SeqCst) {
         return Err("已有巡检任务正在执行中，请稍候".to_string());
     }
-    let res = run_daily_patrol_inner(state, opts).await;
-    state.patrol_running.store(false, Ordering::SeqCst);
-    res
+    let auto_greet = opts.get("autoGreet").and_then(Value::as_bool) == Some(true);
+    let mut run = if auto_greet {
+        match crate::auto_greet::begin() {
+            Ok(run) => Some(run),
+            Err(e) => {
+                state.patrol_running.store(false, Ordering::SeqCst);
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    let res = run_daily_patrol_inner(state, opts, auto_greet).await;
+    match res {
+        Ok((payload, jobs)) => {
+            if let Some(mut run) = run.take() {
+                let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
+                let mut risk = matches!(status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED");
+                let mut all_ok = status == "OK";
+                let mut failures: Vec<String> = Vec::new();
+                match payload.get("platformResults").and_then(|v| v.as_object()) {
+                    Some(results) => {
+                        for (plat, result) in results {
+                            let st = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            if matches!(st, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "SKIPPED_BREAKER") {
+                                risk = true;
+                            }
+                            if st != "OK" {
+                                all_ok = false;
+                                if st != "SKIPPED_BREAKER" {
+                                    failures.push(format!("{plat}:{st}"));
+                                }
+                            }
+                        }
+                    }
+                    None => all_ok = false,
+                }
+                if risk {
+                    run.risk();
+                } else if all_ok {
+                    crate::auto_greet::finish(&mut run, state.as_ref(), jobs).await;
+                } else {
+                    let reason = if failures.is_empty() {
+                        status.to_string()
+                    } else {
+                        failures.join("; ")
+                    };
+                    run.log(&reason);
+                }
+            }
+            state.patrol_running.store(false, Ordering::SeqCst);
+            Ok(payload)
+        }
+        Err(e) => {
+            if let Some(run) = run.take() {
+                if e.contains("熔断") {
+                    run.risk();
+                } else {
+                    run.log(&e);
+                }
+            }
+            state.patrol_running.store(false, Ordering::SeqCst);
+            Err(e)
+        }
+    }
 }
 
-async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<Value, String> {
+async fn run_daily_patrol_inner(
+    state: &Arc<AppState>,
+    opts: &Value,
+    collect_boss_new: bool,
+) -> Result<(Value, Vec<Value>), String> {
     let settings = state.db.get_settings();
     let tracks = state.db.get_tracks();
     let profile_id = opts
@@ -1576,6 +1653,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
     let mut total_filtered = 0usize;
     let mut details: Vec<Value> = Vec::new();
     let mut verification_hit: Option<Value> = None;
+    let mut new_boss_jobs: Vec<Value> = Vec::new();
 
     if let Some(first_kw) = keywords.first() {
         state.emit_event(
@@ -1785,20 +1863,32 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
                     if item.get("platform").and_then(|v| v.as_str()).unwrap_or("").is_empty() {
                         item["platform"] = json!(plat);
                     }
-                    if let Ok(saved) = score_and_store_job(state, &item, false, false).await {
-                        if let Some(id) = saved["id"].as_i64() {
-                            job_ids.push(id);
+                    match score_and_store_job_ex(state, &item, false, false).await {
+                        Ok((saved, is_new)) => {
+                            if let Some(id) = saved["id"].as_i64() {
+                                job_ids.push(id);
+                                if collect_boss_new && is_new && plat == "boss" {
+                                    if let Some(row) = state.db.get_job_by_id(id) {
+                                        if row.get("platform").and_then(|v| v.as_str()) == Some("boss")
+                                            && !new_boss_jobs.iter().any(|j| j["id"].as_i64() == Some(id))
+                                        {
+                                            new_boss_jobs.push(row);
+                                        }
+                                    }
+                                }
+                            }
+                            total_scanned += 1;
+                            total_new += 1;
+                            if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
+                                total_kept += 1;
+                                *kw_kept_map.entry(kw).or_insert(0) += 1;
+                            } else {
+                                total_filtered += 1;
+                            }
                         }
-                        total_scanned += 1;
-                        total_new += 1;
-                        if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
-                            total_kept += 1;
-                            *kw_kept_map.entry(kw).or_insert(0) += 1;
-                        } else {
-                            total_filtered += 1;
+                        Err(_) => {
+                            save_failed += 1;
                         }
-                    } else {
-                        save_failed += 1;
                     }
                 }
 
@@ -1869,7 +1959,7 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
     state.emit_event("patrol-progress", json!({ "done": true }));
 
     if let Some(vh) = verification_hit {
-        return Ok(json!({
+        return Ok((json!({
             "status": "VERIFICATION_REQUIRED",
             "taskSpaceId": vh.get("taskSpaceId").cloned().unwrap_or(Value::Null),
             "url": vh.get("url").cloned().unwrap_or(json!("")),
@@ -1877,20 +1967,29 @@ async fn run_daily_patrol_inner(state: &Arc<AppState>, opts: &Value) -> Result<V
             "savedCount": total_scanned,
             "kept": total_kept,
             "summary": summary_text,
-        }));
+        }), new_boss_jobs));
     }
 
-    Ok(json!({
+    Ok((json!({
         "status": "OK",
         "platformResults": platform_results, "scanned": total_scanned,
         "savedCount": total_scanned,
         "kept": total_kept,
         "filtered": total_filtered,
         "summary": summary_text,
-    }))
+    }), new_boss_jobs))
 }
 
 pub async fn dispatch(
+    state: Arc<AppState>, method: &str, raw_path: &str, body_str: &str,
+) -> ApiResponse {
+    if serde_json::from_str::<Value>(body_str).ok().is_some_and(|b| b["autoGreet"] == true) {
+        return ApiResponse::err(403, "自动首招呼只能从桌面端本轮授权入口启动");
+    }
+    dispatch_desktop(state, method, raw_path, body_str).await
+}
+
+pub(crate) async fn dispatch_desktop(
     state: Arc<AppState>,
     method: &str,
     raw_path: &str,
@@ -1912,6 +2011,12 @@ pub async fn dispatch(
         serde_json::from_str(body_str).unwrap_or_else(|_| json!({}))
     };
 
+    if m == "GET" && pathname == "/api/auto-greet/status" {
+        return ApiResponse::ok(crate::auto_greet::status());
+    }
+    if m == "POST" && pathname == "/api/auto-greet/stop" {
+        return ApiResponse::ok(crate::auto_greet::stop());
+    }
     // GET /api/health
     if m == "GET" && pathname == "/api/health" {
         return ApiResponse::ok(json!({
@@ -2756,6 +2861,15 @@ pub async fn dispatch(
             "minHrActive": body.get("minHrActive").and_then(|v| v.as_str()).unwrap_or("week"),
         });
 
+        let mut greeting = if body["autoGreet"] == true {
+            if breaker_active || pid.trim().is_empty() || state.patrol_running.load(Ordering::SeqCst) {
+                return ApiResponse::err(409, "本轮首招呼需要已选账号、无熔断且无并行巡检");
+            }
+            match crate::auto_greet::begin() {
+                Ok(run) => Some(run),
+                Err(e) => return ApiResponse::err(409, e),
+            }
+        } else { None };
         let started_single = now_iso();
         let click_budget = (single_max + 5).min(55) as u64;
         let run_res = run_ego_script_in_slot(
@@ -2770,23 +2884,33 @@ pub async fn dispatch(
             |l| state.log_event(l, "info"),
         ).await;
 
-        let Ok((combined, _, _)) = run_res else {
+        let Ok((combined, timed_out, aborted)) = run_res else {
+            if let Some(run) = &mut greeting { run.log("搜索失败，未发送"); }
             return ApiResponse::err(500, run_res.unwrap_err());
         };
-        let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "OK", "jobs": [] }));
+        let result = parse_marked_json(&combined);
+        let mut complete = !timed_out && !aborted && result.as_ref().is_ok_and(|r| r["status"] == "OK" && r["jobs"].is_array());
+        let parsed = result.unwrap_or_else(|_| json!({ "status": "OK", "jobs": [] }));
         let scrape_status = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
         let jobs = parsed.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
         let mut kept_cnt = 0usize;
+        let mut new_jobs = Vec::new();
         for item in &jobs {
             let mut item_mut = item.clone();
             item_mut["matched_query"] = json!(single_kw);
             item_mut["source_profile_id"] = json!(pid);
-            if let Ok(saved) = score_and_store_job(&state, &item_mut, false, false).await {
+            if let Ok((saved, inserted)) = score_and_store_job_ex(&state, &item_mut, false, false).await {
+                if greeting.is_some() && inserted {
+                    match saved["id"].as_i64().and_then(|id| state.db.get_job_by_id(id)) {
+                        Some(j) if j["platform"] == "boss" => new_jobs.push(j),
+                        _ => complete = false,
+                    }
+                }
                 if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
                     kept_cnt += 1;
                 }
-            }
+            } else { complete = false; }
         }
 
         let _ = state.db.insert_patrol_run(&json!({
@@ -2805,6 +2929,15 @@ pub async fn dispatch(
             "finished_at": now_iso(),
         }));
 
+        if let Some(run) = &mut greeting {
+            if matches!(scrape_status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "RATE_LIMITED" | "RISK") {
+                run.risk();
+            } else if complete {
+                crate::auto_greet::finish(run, state.as_ref(), new_jobs).await;
+            } else {
+                run.log("搜索中断或入库结果不完整，已停发");
+            }
+        }
         if scrape_status == "VERIFICATION_REQUIRED" {
             state.db.set_track_breaker(&pid, "采集岗位过程中触发安全验证");
             state.emit_event("verification", parsed.clone());
@@ -3480,6 +3613,14 @@ pub async fn dispatch(
                 out["state"] = build_state_payload(&state);
                 return ApiResponse::accepted(out);
             }
+            if chat_res["contextComplete"] != true {
+                return ApiResponse::ok(json!({
+                    "ok": false, "chatStatus":"CHECK_HISTORY", "contextComplete":false,
+                    "truncated":true, "autoReplyAllowed":false, "reason":chat_res["reason"],
+                    "message":"未确认完整会话，已暂停拟稿。", "messages":chat_res["messages"],
+                    "state":build_state_payload(&state)
+                }));
+            }
             let msgs: Vec<Value> = chat_res
                 .get("messages")
                 .and_then(|v| v.as_array())
@@ -3517,6 +3658,7 @@ pub async fn dispatch(
             }
             return ApiResponse::ok(json!({
                 "ok": true,
+                "contextComplete": true, "truncated": false, "autoReplyAllowed": false,
                 "chatStatus": chat_res.get("status").cloned().unwrap_or(json!("OK")),
                 "message": chat_res.get("message").cloned().unwrap_or(json!("")),
                 "messages": msgs,

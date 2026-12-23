@@ -152,8 +152,10 @@ export function reconcilePlatformItems(platform, items = [], { profileId = DEFAU
 
     const lastText = String(item.last_msg || "").trim();
     const isImgMsg = /^\[图片(?:消息|简历)?\]$/.test(lastText);
-    const hasLastInThread = lastText && prevMsgs.some((m) => m.text === lastText);
-    const nextSender = item.last_sender || (item.hr_replied ? "HR" : "ME");
+    const hasLastInThread = plat === "zhaopin"
+      ? prevMsgs.at(-1)?.text === lastText && (item.last_sender !== "HR" || prevMsgs.at(-1)?.sender === "HR")
+      : lastText && prevMsgs.some((m) => m.text === lastText);
+    const nextSender = item.last_sender || (plat === "zhaopin" ? "UNKNOWN" : item.hr_replied ? "HR" : "ME");
     const nextMsgs = lastText && !hasLastInThread
       ? [...prevMsgs, { sender: nextSender, time: item.last_msg_at || "最新", text: lastText, ...(isImgMsg ? { kind: "image" } : {}) }]
       : prevMsgs;
@@ -267,9 +269,9 @@ export function reconcilePlatformItems(platform, items = [], { profileId = DEFAU
       emit("INTERVIEW_INVITE", `${nextPlatformStage}:${lastText.slice(0, 40)}`, `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 收到面试/笔试进展（${nextPlatformStage}）${lastText ? `：${lastText.slice(0, 60)}` : ""}`);
     } else if (nextMsgs.length > prevMsgs.length && nextSender === "HR") {
       emit("NEW_REPLY", lastText.slice(0, 80), `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 收到新回复：${lastText.slice(0, 70)}`);
-    } else if (isNewRecord && (item.hr_replied || nextUnread > 0)) {
+    } else if (plat !== "zhaopin" && isNewRecord && (item.hr_replied || nextUnread > 0)) {
       emit("NEW_REPLY", lastText.slice(0, 80) || `${nextPlatformStage}:${nextUnread}`, `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 有待处理回复/未读（${nextUnread}）${lastText ? `：${lastText.slice(0, 70)}` : ""}`);
-    } else if (nextUnread > prevUnread) {
+    } else if (nextUnread > prevUnread || (plat === "zhaopin" && isNewRecord && nextUnread > 0)) {
       emit("UNREAD_INCREASED", `${prevUnread}->${nextUnread}:${lastText.slice(0, 40)}`, `【${platformLabel(plat)}】${mj.company_name} 未读消息增加至 ${nextUnread} 条`);
     } else if (nextPlatformStage && nextPlatformStage !== prevStage && !isNewRecord) {
       emit("STAGE_CHANGE", `${prevStage}->${nextPlatformStage}`, `【${platformLabel(plat)}】${mj.company_name} · ${mj.job_title} 进度变更为「${nextPlatformStage}」`);

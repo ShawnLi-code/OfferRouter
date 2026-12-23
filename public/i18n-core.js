@@ -108,6 +108,24 @@ export const I18N_EN = {
   "patrol.summaryWords": "{city} · {n} kw · {m}/kw",
   "patrol.summaryNoneSelected": "{city} · no keywords checked",
   "patrol.summaryNoWords": "{city} · no patrol words set",
+  "autoGreet.title": "Auto-greet new jobs this run",
+  "autoGreet.skip": "Skip",
+  "autoGreet.stop": "Stop",
+  "autoGreet.searchTitle": "Manual search",
+  "autoGreet.searchHint": "Single-keyword quick scrape; patrol settings unchanged",
+  "autoGreet.searchPlaceholder": "Enter a job keyword",
+  "autoGreet.searchBtn": "Search",
+  "autoGreet.scrapeOpt": "Auto-greet new jobs this run (one-time, off by default)",
+  "autoGreet.patrolOpt": "Auto-greet new jobs this run (one-time, off by default)",
+  "autoGreet.running": "Auto-greet running...",
+  "autoGreet.stopped": "Stop/skip requested",
+  "autoGreet.done": "Auto-greet finished",
+  "autoGreet.logsEmpty": "No logs yet",
+  "autoGreet.confirmTitle": "Confirm auto-greet for this run",
+  "autoGreet.confirmMessage": "Only newly added BOSS jobs matching the current filters this run will receive a text greeting; requires Node.js, OfferRouter AI CLI and the group/free route; clicking Chat now may send a message externally; 180-second interval; no resume attached; cancel sends nothing.",
+  "autoGreet.confirmOk": "Confirm and start",
+  "autoGreet.confirmCancel": "Cancel, do not send",
+  "autoGreet.stopRequested": "Skip/stop request sent",
   // ---------- filters drawer ----------
   "filters.listTitle": "List filters",
   "filters.platform": "Channel",
@@ -1315,6 +1333,17 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.2.5": `### Added
+- Optionally auto-greet new BOSS jobs once in the current desktop patrol or manual search run (off by default). Requires Node.js, the OfferRouter AI CLI and the group/free route. Only newly added BOSS jobs matching your filters are eligible. greetings are text-only without a resume, require confirmation before starting, and can be skipped or stopped.
+- The conversation tool can read the visible inbox list on Zhaopin, Liepin, Nowcoder and 51job without clicking, paging or writing. Reading a selected chat reports available image/PDF attachment controls; unclear lists or chat identity return not ready and stop.
+
+### Fixed
+- Suggested replies now read the full conversation, including resume requests, attachments and delivery receipts, and ignore competition PK cards. Incomplete or oversized history pauses for manual review instead of drafting from truncated messages.
+- Suggested replies are grounded in the supplied job, resume and conversation. Templates that invent employers or experience, or claim a resume was sent or delivered without a receipt, are filtered out. Fallback text no longer promises unconfirmed start dates, salary or attachments.
+- BOSS reply sending now rechecks the account, job, selected chat, dialogs and receipts before each image or text action, and stops if the page snapshot changes.
+- BOSS chat sync now preserves full messages, attachments, receipts and automatic-greeting markers; text sending stops unless complete history and a single verified resume receipt are confirmed.
+- Fixed multi-platform conversation checks for account, job, chat identity and message snapshots: automatic greetings do not count as HR replies, and attachments are sent only with a unique idle control and a verified delivery/read receipt.
+- Fixed Zhaopin unread badges or system previews being mistaken for HR replies; replied status and new-reply events now require the last message to be confirmed from HR.`,
   "1.2.4": `### Changed
 - CLI and MCP share 61 operations. Only connect trusted local clients. Use OFFERROUTER_TOOLS to restrict access.
 - Batch preview and execution no longer require a Windows dialog or a nine-job limit. Duplicate and platform safety checks remain.

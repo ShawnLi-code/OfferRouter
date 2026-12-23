@@ -83,6 +83,7 @@ try {
         idx: out.length,
         domIdx: nodes.indexOf(el),
         external_id: externalId,
+        peer: String(vueData.encryptUid || vueData.encryptBossId || vueData.uid || ""),
         company_name: companyName,
         job_title: jobTitle,
         salary_range: String(vueData.salaryDesc || "").trim(),
@@ -97,6 +98,16 @@ try {
     }
     return out;
   }, { limit: maxItems, syncMode });
+
+  if (syncMode === "incremental") {
+    const deadline = Date.now()+30000;
+    const ordered = [...chats].sort((a,b)=>b.unread_count-a.unread_count);
+    for (const ch of ordered) {
+      ch.thread = Date.now() >= deadline
+        ? {messages:[], contextComplete:false, truncated:true, reason:"TIME_BUDGET"}
+        : await readBossThread(page,ch,deadline).catch(()=>({messages:[],contextComplete:false,truncated:true,reason:"READ_FAILED"}));
+    }
+  }
 
   const stageKeys = { INTERVIEW: [], EXCHANGED: [], NOT_INTERESTED: [] };
   const tabDefs = [
@@ -151,7 +162,7 @@ try {
     else ch.boss_stage = "CHATTING";
   }
 
-  for (const ch of chats.slice(0, 12)) {
+  for (const ch of syncMode === "full" ? chats.slice(0, 12) : []) {
     if (ch.job_title && ch.salary_range) continue;
     await page.click(".user-list .friend-content >> nth=" + ch.domIdx, { label: "read chat header job info" }).catch(() => {});
     await page.waitForTimeout(750);

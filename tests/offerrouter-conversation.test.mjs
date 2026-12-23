@@ -19,18 +19,18 @@ function fixture(host="www.zhipin.com"){
     messages.push({innerText:text,matches:s=>s.includes("item-myself")?mine:!mine,querySelector:s=>image&&s.includes("message-image")?{}:null,
     dataset:{messageId:id,fileName:file},__vue__:{_props:{message:{isSelf:mine,text,mid:id,fileName:file}}}});
   }
-  add("1",false,"请发简历");
+  add("1",false,"您好");
   let actions=0;
   const button={...visible,getAttribute:()=>null,innerText:"发送",click(){actions++;add("2",true,editor.value)}};
-  const panel={...visible,dataset:{jobId:"job",conversationId:"peer",companyName:"虚构",jobTitle:"测试"},
+  const panel={...visible,dataset:{historyComplete:"true",jobId:"job",conversationId:"peer",companyName:"虚构",jobTitle:"测试"},
     querySelector:()=>null,querySelectorAll:s=>s.includes(".position-name")?[{...visible,innerText:"测试"}]:
-      s.includes(".im-list")?[{...visible,children:messages}]:s.startsWith("textarea")?[editor]:
+      s.includes(".im-list")?[{...visible,dataset:panel.dataset,children:messages}]:s.startsWith("textarea")?[editor]:
       s.startsWith("button")?[button]:s.startsWith("input")?[input]:[]};
   const document={body:{innerText:""},querySelector:()=>null,
     querySelectorAll:s=>s.includes(".chat-conversation")?[panel]:s.includes("nav-figure")?[nav]:s.includes("li.active")?[row]:s.includes("data-user-id")?[{...visible,dataset:{userId:"demo"}}]:[]};
   const context=vm.createContext({document,location:{host,protocol:"https:"},crypto:webcrypto,TextEncoder,window:{_PAGE:{userId:12}},getComputedStyle:()=>({visibility:"visible"})});
   const conversation=vm.runInContext(code.split("const task=await")[0]+";conversation",context);
-  const page={evaluate:(f,arg)=>f(arg),fill:(_,t)=>{editor.value=t},waitForTimeout:async()=>{},setInputFiles:(_,paths)=>{actions++;add("2",true,"",paths[0],paths[0]==="demo.png")}};
+  const page={evaluate:(f,arg)=>f(arg),fill:(_,t)=>{editor.value=t},waitForTimeout:async()=>{},setInputFiles:(_,paths)=>{actions++;add("2",true,"送达",paths[0],paths[0]==="demo.png")}};
   const meta={hosts:[host],company:"虚构",title:"测试",accountId:boss?hash("demo|"+avatar):"demo",conversationId:"peer",jobId:"job",kind:"read"};
   return {input,panel,page,messages,call:patch=>conversation(page,{...meta,...patch}),actions:()=>actions,document,add};
 }
@@ -66,12 +66,13 @@ for(const [host,selector] of [["i.zhaopin.com",".im-session-item"],["www.liepin.
     const f=fixture(host),query=f.document.querySelectorAll;
     assert.equal((await f.call({kind:"inbox"})).status,"NOT_READY");
     f.document.querySelectorAll=s=>s.includes(selector)?[{offsetHeight:1,dataset:{sessionId:"session",jobId:"job",companyName:"demo",autoGreeting:"true"},
-      querySelector:q=>q.includes(".badge")?{innerText:"2"}:null}]:query(s);
+      querySelector:q=>q.includes(".badge")?{innerText:"2"}:q.includes(".preview")?{innerText:"已发送附件简历"}:null}]:query(s);
     const r=await f.call({kind:"inbox"});
     assert.equal(r.status,"INBOX");
     assert.equal(r.items[0].conversationId,"session");
     assert.equal(r.items[0].automatic,true);
     assert.equal(r.items[0].unread,2);
+    if(host==="i.zhaopin.com")assert.equal(r.items[0].last_sender,"SYSTEM");
     assert.equal((await f.call({kind:"inbox",accountId:"other"})).status,"CHECK_ACCOUNT");
     assert.equal(f.actions(),0);
   });
@@ -93,4 +94,35 @@ for(const kind of ["image","pdf"])test("BOSS wrong receipt "+kind,async()=>{
   const {messages:expected}=await f.call({});
   f.page.setInputFiles=()=>f.add("2",true,"","wrong",kind==="image");
   assert.equal((await f.call({kind,expected,filename:"demo"})).status,"UNKNOWN");
+});
+
+test("BOSS blocks incomplete history and pending receipts",async()=>{
+  const f=fixture();
+  f.messages[0].innerText="请发简历";
+  f.add("2",false,"主要做业务系统测试");
+  f.add("3",true,"等待对方确认","demo.pdf");
+  f.panel.dataset.historyComplete="false";
+  const r=await f.call({});
+  assert.equal(r.messages[0].kind,"resume_request");
+  assert.equal(r.contextComplete,false);
+  assert.equal((await f.call({kind:"text",expected:r.messages})).status,"CHECK_HISTORY");
+  f.panel.dataset.historyComplete="true";
+  assert.equal((await f.call({kind:"text",expected:r.messages})).status,"CHECK_RECEIPT");
+  assert.equal(f.actions(),0);
+});
+test("BOSS requires PDF delivery before a single follow-up",async()=>{
+  const f=fixture();
+  f.messages[0].innerText="请发简历";
+  f.add("2",false,"主要做业务系统测试");
+  const before=await f.call({});
+  assert.equal(before.needsReceipt,true);
+  assert.equal((await f.call({kind:"text",expected:before.messages})).status,"CHECK_RECEIPT");
+  f.add("3",true,"已送达","demo.pdf");
+  const ready=await f.call({});
+  assert.equal(ready.needsReceipt,false);
+  f.page.fill=async()=>{};
+  f.add("4",true,"简历已发，请查收。");
+  const after=await f.call({});
+  assert.equal((await f.call({kind:"text",expected:after.messages})).status,"CHECK_RECEIPT");
+  assert.equal(f.actions(),0);
 });

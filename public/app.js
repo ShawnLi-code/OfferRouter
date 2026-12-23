@@ -138,6 +138,13 @@ const els = {
   scrapeMax: document.getElementById("scrape-max"),
   scrapeMode: document.getElementById("scrape-mode"),
   patrolAutoAi: document.getElementById("patrol-auto-ai"),
+  patrolAutoGreet: document.getElementById("patrol-auto-greet"),
+  scrapeAutoGreet: document.getElementById("scrape-auto-greet"),
+  autoGreetPanel: document.getElementById("auto-greet-panel"),
+  autoGreetStatus: document.getElementById("auto-greet-status"),
+  autoGreetLogs: document.getElementById("auto-greet-logs"),
+  btnAutoGreetSkip: document.getElementById("btn-auto-greet-skip"),
+  btnAutoGreetStop: document.getElementById("btn-auto-greet-stop"),
   btnPatrol: document.getElementById("btn-patrol"),
   btnScrape: document.getElementById("btn-scrape"),
   btnRecalcAll: document.getElementById("btn-recalc-all"),
@@ -488,6 +495,8 @@ function setWorkerBusy(busy, label = "") {
   if (els.btnScrape) els.btnScrape.disabled = busy;
   if (els.btnPatrol) els.btnPatrol.disabled = busy;
   if (els.btnPatrolRunDrawer) els.btnPatrolRunDrawer.disabled = busy || state.selectedWatchlist.size === 0;
+  if (els.btnAutoGreetSkip) els.btnAutoGreetSkip.disabled = false;
+  if (els.btnAutoGreetStop) els.btnAutoGreetStop.disabled = false;
   const stopTopBtn = document.getElementById("btn-stop-patrol");
   const stopSideBtn = document.getElementById("btn-cancel-task");
   if (stopTopBtn) stopTopBtn.hidden = !busy;
@@ -6129,10 +6138,119 @@ els.importJobForm?.addEventListener("submit", async (e) => {
   showToast(t("import.successToast", "已收录岗位并完成初筛评分"), { type: "success" });
 });
 
+// One-time auto-greet consent, progress polling and skip/stop controls
+let _autoGreetPollTimer = null;
+let _autoGreetPollInFlight = false;
+
+function keepAutoGreetButtonsEnabled() {
+  if (els.btnAutoGreetSkip) els.btnAutoGreetSkip.disabled = false;
+  if (els.btnAutoGreetStop) els.btnAutoGreetStop.disabled = false;
+}
+
+function renderAutoGreetStatus(st = {}) {
+  const panel = els.autoGreetPanel || document.getElementById("auto-greet-panel");
+  if (!panel) return;
+  panel.hidden = false;
+  const running = Boolean(st.running);
+  const stopped = Boolean(st.stopped);
+  if (els.autoGreetStatus) {
+    els.autoGreetStatus.textContent = stopped
+      ? t("autoGreet.stopped", "已请求停止/跳过")
+      : running
+        ? t("autoGreet.running", "自动首招呼进行中...")
+        : t("autoGreet.done", "自动首招呼已结束");
+  }
+  const logs = Array.isArray(st.logs) ? st.logs : [];
+  if (els.autoGreetLogs) {
+    if (!logs.length) {
+      els.autoGreetLogs.textContent = t("autoGreet.logsEmpty", "暂无日志");
+    } else {
+      els.autoGreetLogs.innerHTML = logs.map((line) => `<div class="auto-greet-log-line">${esc(String(line))}</div>`).join("");
+      els.autoGreetLogs.scrollTop = els.autoGreetLogs.scrollHeight;
+    }
+  }
+  keepAutoGreetButtonsEnabled();
+}
+
+async function pollAutoGreetStatus() {
+  if (_autoGreetPollInFlight) return;
+  _autoGreetPollInFlight = true;
+  try {
+    const st = await api("/api/auto-greet/status");
+    renderAutoGreetStatus(st || {});
+  } catch {
+    // Status polling is best-effort; the original request still owns completion.
+  } finally {
+    _autoGreetPollInFlight = false;
+  }
+}
+
+function startAutoGreetPolling() {
+  if (_autoGreetPollTimer) clearInterval(_autoGreetPollTimer);
+  renderAutoGreetStatus({ running: true, stopped: false, logs: [] });
+  pollAutoGreetStatus();
+  _autoGreetPollTimer = setInterval(pollAutoGreetStatus, 1000);
+}
+
+async function stopAutoGreetPolling() {
+  if (_autoGreetPollTimer) {
+    clearInterval(_autoGreetPollTimer);
+    _autoGreetPollTimer = null;
+  }
+  await pollAutoGreetStatus();
+}
+
+async function runRequestWithAutoGreet(runRequest, autoGreet) {
+  if (!autoGreet) return runRequest();
+  startAutoGreetPolling();
+  try {
+    return await runRequest();
+  } finally {
+    await stopAutoGreetPolling();
+  }
+}
+
+async function confirmAutoGreetOnce(checkbox) {
+  if (!checkbox?.checked) return { proceed: true, autoGreet: false };
+  // One-time authorization: clear the checkbox before asking, never persist it.
+  checkbox.checked = false;
+  const ok = await appConfirm(
+    t("autoGreet.confirmMessage", "仅本轮新增且符合当前筛选条件的 BOSS 岗位发送文字首招呼；需已安装 Node.js、OfferRouter AI CLI 并配置 group/free 路由；将点击「立即沟通」，可能外发；180秒间隔；不附简历；取消不发。"),
+    {
+      title: t("autoGreet.confirmTitle", "确认本轮自动首招呼"),
+      okText: t("autoGreet.confirmOk", "确认并开始"),
+      cancelText: t("autoGreet.confirmCancel", "取消不发"),
+      danger: true,
+    }
+  );
+  if (!ok) return { proceed: false, autoGreet: false };
+  return { proceed: true, autoGreet: true };
+}
+
+async function requestAutoGreetStop(kind = "stop") {
+  try {
+    await api("/api/auto-greet/stop", {
+      method: "POST",
+      body: JSON.stringify({ action: kind }),
+    });
+    if (els.autoGreetStatus) els.autoGreetStatus.textContent = t("autoGreet.stopRequested", "已发送跳过/停止请求");
+    await pollAutoGreetStatus();
+  } catch (err) {
+    appAlert(err.message, { type: "error" });
+  } finally {
+    keepAutoGreetButtonsEnabled();
+  }
+}
+
+els.btnAutoGreetSkip?.addEventListener("click", () => requestAutoGreetStop("skip"));
+els.btnAutoGreetStop?.addEventListener("click", () => requestAutoGreetStop("stop"));
+
 // Patrol & Quick Scrape & Re-score
 els.btnPatrol.addEventListener("click", async () => {
   const keywords = [...state.selectedWatchlist];
   if (keywords.length === 0) return showToast(t("patrol.noWordsToast", "请至少勾选 1 个巡检岗位词"), { type: "warn" });
+  const consent = await confirmAutoGreetOnce(els.patrolAutoGreet);
+  if (!consent.proceed) return;
   const modeVal = els.scrapeMode.value || "";
   const scanMode = "single";
   const profileId = modeVal.startsWith("single:") ? modeVal.slice("single:".length) : getPrimaryProfileId();
@@ -6140,7 +6258,7 @@ els.btnPatrol.addEventListener("click", async () => {
 
   setWorkerBusy(true, t("patrol.busy", `正在低速巡检 ${keywords.length} 类岗位...`, { n: keywords.length }));
   try {
-    const res = await api("/api/jobs/patrol", {
+    const res = await runRequestWithAutoGreet(() => api("/api/jobs/patrol", {
       method: "POST",
       body: JSON.stringify({
         keywords,
@@ -6150,8 +6268,9 @@ els.btnPatrol.addEventListener("click", async () => {
         maxPerKeyword: Number(els.scrapeMax.value) || 10,
         scanMode,
         profileId,
+        ...(consent.autoGreet ? { autoGreet: true } : {}),
       }),
-    });
+    }), consent.autoGreet);
     if (res.status === "VERIFICATION_REQUIRED") {
       showVerifyBanner(res);
     } else {
@@ -6194,13 +6313,15 @@ els.btnScrape?.addEventListener("click", async () => {
     els.scrapeQuery?.focus();
     return;
   }
+  const consent = await confirmAutoGreetOnce(els.scrapeAutoGreet);
+  if (!consent.proceed) return;
   const modeVal = els.scrapeMode.value || "";
   const profileId = modeVal.startsWith("single:")
     ? modeVal.slice("single:".length)
     : getPrimaryProfileId();
   setWorkerBusy(true, t("patrol.scraping", `正在采集「${query}」...`, { query }));
   try {
-    const res = await api("/api/jobs/scrape", {
+    const res = await runRequestWithAutoGreet(() => api("/api/jobs/scrape", {
       method: "POST",
       body: JSON.stringify({
         query,
@@ -6208,8 +6329,9 @@ els.btnScrape?.addEventListener("click", async () => {
         minHrActive: els.scrapeHrActive.value,
         maxJobs: Number(els.scrapeMax.value) || 10,
         profileId,
+        ...(consent.autoGreet ? { autoGreet: true } : {}),
       }),
-    });
+    }), consent.autoGreet);
     if (res.status === "VERIFICATION_REQUIRED") showVerifyBanner(res);
     await refreshState();
   } catch (err) {

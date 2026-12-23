@@ -35,16 +35,42 @@ try {
     process.exit(0);
   }
 
-  const pickIdx = await page.evaluate((meta) => {
-    const nodes = [...document.querySelectorAll(".user-list .friend-content")];
-    const matches=nodes.filter(el=>{
-      const li=el.closest("li")||el.parentElement;
-      const v=li?.__vue__||el.__vue__;
-      const src=v?._props?.source||v?.source;
-      return meta.externalId && src?.encryptJobId===meta.externalId && src.brandName===meta.companyName;
+  // Keep lookup and every subsequent check in the same browser-side function.
+  const inspectThread = ({meta, peer, confirmImage}) => {
+    if (location.origin !== "https://www.zhipin.com" || !meta.externalId || !meta.companyName || !meta.jobTitle) return null;
+    const sources = row => [...new Set([row, row.parentElement, row.closest("li"), row.querySelector(".friend-content")])]
+      .flatMap(node => [node?.__vue__?._props?.source, node?.__vue__?.source]).filter(Boolean);
+    const matches = v => v.encryptJobId === meta.externalId && v.brandName === meta.companyName;
+    const peerOf = v => String(v.encryptUid || v.encryptBossId || v.uid || "").trim();
+    const consistent = (values, id) => id && values.length && values.every(v => matches(v) && peerOf(v) === id);
+
+    const rows = [...document.querySelectorAll(".user-list .friend-content")];
+    const candidates = rows.map((row,index) => ({index, values:sources(row)}))
+      .filter(({values}) => values.some(matches));
+    if (candidates.length !== 1) return null;
+    const {index, values} = candidates[0];
+    const id = peerOf(values[0]);
+    if (!consistent(values, id)) return null;
+    if (!peer) return {index, peer:id};
+
+    const active = document.querySelectorAll(".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
+    const lists = document.querySelectorAll(".chat-conversation .chat-message .im-list");
+    if (id !== peer || active.length !== 1 || !consistent(sources(active[0]), peer) ||
+        document.querySelector(".chat-conversation .position-name")?.innerText.trim() !== meta.jobTitle ||
+        lists.length !== 1 || lists[0].querySelector(".sending,.failed,.send-fail") ||
+        /安全验证|验证码|滑块|操作频繁|达到上限/.test(document.body.innerText)) return null;
+    const dialogs = [...document.querySelectorAll(".dialog-wrap,.boss-popup__wrapper,[role=dialog]")].filter(e => e.offsetHeight);
+    if (confirmImage) {
+      if (dialogs.length !== 1 || !dialogs[0].querySelector("[data-ego-confirm-reply-img='1']") ||
+          !dialogs[0].querySelector("img[src^='blob:'],img[src^='data:image/']")) return null;
+    } else if (dialogs.length) return null;
+    return [...lists[0].children].map(el=>{
+      const m=el.__vue__?._props?.message;
+      return {id:String(m?.mid||m?.messageId||""),self:el.classList.contains("item-myself"),image:m?.messageType==="image"||!!el.querySelector(".message-image,.message-image-content img"),text:m?.text??el.innerText.trim()};
     });
-    return matches.length===1?nodes.indexOf(matches[0]):-1;
-  }, targetMeta);
+  };
+  const picked = await page.evaluate(inspectThread, {meta:targetMeta});
+  const pickIdx = picked?.index ?? -1;
 
   if (pickIdx < 0) {
     await task.finish({ keep: [] });
@@ -60,32 +86,15 @@ try {
   await page.click(".user-list .friend-content >> nth=" + pickIdx, { label: "open chat thread for reply" });
   await page.waitForTimeout(randDelay(1400, 2000));
 
-  const validThread=await page.evaluate(({meta,text})=>{
-    const active=document.querySelectorAll(".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
-    const row=active[0];
-    const src=row?.__vue__?._props?.source||row?.__vue__?.source;
-    const list=document.querySelectorAll(".chat-conversation .chat-message .im-list");
-    return location.origin==="https://www.zhipin.com" && active.length===1 && src?.encryptJobId===meta.externalId &&
-      src.brandName===meta.companyName && document.querySelector(".chat-conversation .position-name")?.innerText.trim()===meta.jobTitle &&
-      list.length===1 && !list[0].querySelector(".sending,.failed,.send-fail") &&
-      ![...list[0].children].some(e=>text && e.classList.contains("item-myself") && (e.__vue__?._props?.message?.text??e.innerText.trim())===text);
-  },{meta:targetMeta,text:replyText});
-  if(!validThread){await task.handOff();console.log('RESULT_JSON:'+JSON.stringify({status:"CHECK_TARGET",textSent:false,imageSent:false}));process.exit(0)}
-  const snapshot=async()=>page.evaluate(meta=>{
-    const active=document.querySelectorAll(".user-list li.active,.chat-user li.active,li.friend-content.active,.friend-content.selected");
-    const row=active[0],src=row?.__vue__?._props?.source||row?.__vue__?.source;
-    const lists=document.querySelectorAll(".chat-conversation .chat-message .im-list");
-    if(location.origin!=="https://www.zhipin.com" || active.length!==1 || src?.encryptJobId!==meta.externalId ||
-      src.brandName!==meta.companyName || document.querySelector(".chat-conversation .position-name")?.innerText.trim()!==meta.jobTitle ||
-      lists.length!==1 || lists[0].querySelector(".sending,.failed,.send-fail") ||
-      /安全验证|验证码|滑块|操作频繁|达到上限/.test(document.body.innerText) ||
-      [...document.querySelectorAll(".dialog-wrap,.boss-popup__wrapper,[role=dialog]")].some(e=>e.offsetHeight))return null;
-    return [...lists[0].children].map(el=>{
-      const m=el.__vue__?._props?.message;
-      return {id:String(m?.mid||m?.messageId||""),self:el.classList.contains("item-myself"),image:m?.messageType==="image"||!!el.querySelector(".message-image,.message-image-content img"),text:m?.text??el.innerText.trim()};
-    });
-  },targetMeta);
-  let history=await snapshot();
+  const snapshot = (confirmImage = false) => page.evaluate(inspectThread, {meta:targetMeta, peer:picked.peer, confirmImage});
+  let history = await snapshot();
+  if (!history || history.some(m => replyText && m.self && m.text === replyText)) {
+    handedOff = true;
+    await task.handOff();
+    console.log("RESULT_JSON:" + JSON.stringify({status:"CHECK_TARGET",textSent:false,imageSent:false}));
+    process.exit(0);
+  }
+  const unchanged = async (confirmImage = false) => JSON.stringify(await snapshot(confirmImage)) === JSON.stringify(history);
   const stopUnknown=async()=>{handedOff=true;await task.handOff();console.log("RESULT_JSON:"+JSON.stringify({status:"UNKNOWN",textSent:false,imageSent,taskSpaceId:task.spaceId}));process.exit(0)};
   const inputSelector = "div.chat-input[contenteditable='true'], textarea.input-area, .chat-conversation [contenteditable='true']";
   const hasInput = await page.waitForSelector(inputSelector, { state: "visible", timeout: 6000 }).then(() => true).catch(() => false);
@@ -109,6 +118,7 @@ try {
     });
 
     if (imgBtnState.found && imgBtnState.enabled) {
+      if (!await unchanged()) await stopUnknown();
       await page.setInputFiles("input[data-ego-reply-img='1']", [normalizedImagePath]);
       await page.waitForTimeout(1600);
       const afterSet = await page.evaluate(() => {
@@ -137,6 +147,7 @@ try {
         imageBlockedReason = afterSet.reason;
       } else {
         if (afterSet.needConfirm) {
+          if (!await unchanged(true)) await stopUnknown();
           await page.click("[data-ego-confirm-reply-img='1'] >> nth=0", { label: "confirm send reply image" }).catch(() => {});
         }
         await page.waitForTimeout(1600);
@@ -154,7 +165,9 @@ try {
   if (hasInput && replyText) {
     await page.click(inputSelector, { label: "focus reply input" });
     await page.waitForTimeout(400);
+    if (!await unchanged()) await stopUnknown();
     await page.fill(inputSelector, replyText).catch(async () => {
+      if (!await unchanged()) await stopUnknown();
       await page.keyboard.paste(replyText);
     });
     await page.waitForTimeout(randDelay(650, 1100));
@@ -165,7 +178,7 @@ try {
       btn.setAttribute("data-ego-reply-send", "1");
       return true;
     }).catch(() => false);
-    if(JSON.stringify(await snapshot())!==JSON.stringify(history))await stopUnknown();
+    if (!await unchanged()) await stopUnknown();
     if (hasReplySendBtn) {
       await page.click("[data-ego-reply-send='1']", { label: "click send reply" });
     } else {
