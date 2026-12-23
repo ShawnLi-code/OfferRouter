@@ -17,6 +17,9 @@ const state = {
   commuteMaxMin: "all",
   searchText: "",
   searchScope: "title", // "title" = 标题/公司（精准）, "all" = 含 JD 全文
+  patrolTab: "regular", // "regular" | "quick"
+  patrolAdvancedOpen: false,
+  moreMenuOpen: false,
   quickCustomer: false,
   dateMode: "all",
   dateFrom: "",
@@ -129,6 +132,23 @@ const els = {
   btnWatchlistClear: document.getElementById("btn-watchlist-clear"),
   btnClosePatrolDrawer: document.getElementById("btn-close-patrol-drawer"),
   btnPatrolRunDrawer: document.getElementById("btn-patrol-run-drawer"),
+  patrolTabs: [...document.querySelectorAll("[data-patrol-tab]")],
+  patrolPanelRegular: document.getElementById("patrol-panel-regular"),
+  patrolPanelQuick: document.getElementById("patrol-panel-quick"),
+  patrolHeadRegular: document.getElementById("patrol-head-regular"),
+  patrolHeadQuick: document.getElementById("patrol-head-quick"),
+  patrolTabBadge: document.getElementById("patrol-tab-badge"),
+  btnPatrolAdvanced: document.getElementById("btn-patrol-advanced"),
+  patrolAdvancedPanel: document.getElementById("patrol-advanced-panel"),
+  patrolPlanHintQuick: document.getElementById("quick-plan-hint"),
+  patrolGreetWrap: document.getElementById("patrol-greet-wrap"),
+  scrapeGreetWrap: document.getElementById("scrape-greet-wrap"),
+  patrolGreetNote: document.getElementById("patrol-greet-note"),
+  scrapeGreetNote: document.getElementById("scrape-greet-note"),
+  btnMore: document.getElementById("btn-more"),
+  moreMenu: document.getElementById("more-menu"),
+  filtersState: document.getElementById("filters-state"),
+  btnCloseFiltersDrawer: document.getElementById("btn-close-filters-drawer"),
   newWatchlistKw: document.getElementById("new-watchlist-kw"),
   btnAddWatchlist: document.getElementById("btn-add-watchlist"),
   btnSaveWatchlist: document.getElementById("btn-save-watchlist"),
@@ -738,23 +758,69 @@ document.getElementById("ui-locale-select")?.addEventListener("change", async (e
   }
 });
 
+function setMoreMenuOpen(open) {
+  state.moreMenuOpen = Boolean(open);
+  if (els.moreMenu) els.moreMenu.hidden = !state.moreMenuOpen;
+  if (els.btnMore) els.btnMore.setAttribute("aria-expanded", String(state.moreMenuOpen));
+}
+
+function syncPatrolDrawerUi() {
+  const patrolOpen = Boolean(els.patrolDrawer && !els.patrolDrawer.hidden);
+  const filtersOpen = Boolean(els.filtersDrawer && !els.filtersDrawer.hidden);
+  els.btnTogglePatrolCfg?.setAttribute("aria-expanded", String(patrolOpen));
+  els.btnTogglePatrolCfg?.classList.toggle("is-active", patrolOpen);
+  els.btnToggleFilters?.setAttribute("aria-expanded", String(filtersOpen));
+  els.btnToggleFilters?.classList.toggle("is-active", filtersOpen);
+}
+
+function closePatrolDrawer() {
+  if (els.patrolDrawer) els.patrolDrawer.hidden = true;
+  resetAutoGreetConsent("all");
+  syncPatrolDrawerUi();
+}
+
+function closeFiltersDrawer() {
+  if (els.filtersDrawer) els.filtersDrawer.hidden = true;
+  syncPatrolDrawerUi();
+}
+
 els.btnTogglePatrolCfg?.addEventListener("click", () => {
   const open = els.patrolDrawer.hidden;
   els.patrolDrawer.hidden = !open;
-  els.btnTogglePatrolCfg.setAttribute("aria-expanded", String(open));
-  if (open && els.filtersDrawer && !els.filtersDrawer.hidden) {
-    els.filtersDrawer.hidden = true;
-    els.btnToggleFilters?.setAttribute("aria-expanded", "false");
-  }
+  if (open && els.filtersDrawer && !els.filtersDrawer.hidden) els.filtersDrawer.hidden = true;
+  if (!open) resetAutoGreetConsent("all");
+  syncPatrolDrawerUi();
 });
 
 els.btnToggleFilters?.addEventListener("click", () => {
   const open = els.filtersDrawer.hidden;
   els.filtersDrawer.hidden = !open;
-  els.btnToggleFilters.setAttribute("aria-expanded", String(open));
   if (open && els.patrolDrawer && !els.patrolDrawer.hidden) {
     els.patrolDrawer.hidden = true;
-    els.btnTogglePatrolCfg?.setAttribute("aria-expanded", "false");
+    resetAutoGreetConsent("all");
+  }
+  syncPatrolDrawerUi();
+});
+
+els.btnCloseFiltersDrawer?.addEventListener("click", () => {
+  closeFiltersDrawer();
+  els.btnToggleFilters?.focus?.({ preventScroll: true });
+});
+
+els.btnMore?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setMoreMenuOpen(!state.moreMenuOpen);
+});
+els.moreMenu?.addEventListener("click", (e) => {
+  if (e.target.closest?.(".menu-item")) setMoreMenuOpen(false);
+});
+document.addEventListener("click", (e) => {
+  if (state.moreMenuOpen && !e.target.closest?.(".more-wrap")) setMoreMenuOpen(false);
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.moreMenuOpen) {
+    setMoreMenuOpen(false);
+    els.btnMore?.focus?.({ preventScroll: true });
   }
 });
 
@@ -1000,17 +1066,36 @@ els.jobSortSelect.addEventListener("change", () => {
   updateFilterIndicator();
 });
 
+function activeFilterCount() {
+  let n = 0;
+  if (state.quickCustomer) n += 1;
+  if (state.quickHighScore) n += 1;
+  if (state.quickIdealSalary) n += 1;
+  if (state.dateMode && state.dateMode !== "all") n += 1;
+  if (state.cityFilter && state.cityFilter !== "all") n += 1;
+  if (state.platformFilter && state.platformFilter !== "all") n += 1;
+  if (state.expFilter && state.expFilter !== "all") n += 1;
+  if (state.aiFilter && state.aiFilter !== "all") n += 1;
+  if (state.riskFilter && state.riskFilter !== "all") n += 1;
+  if (state.commuteMaxMin && state.commuteMaxMin !== "all") n += 1;
+  if (state.sortBy !== "match") n += 1;
+  return n;
+}
+
 function updateFilterIndicator() {
-  if (!els.filterCountDot) return;
-  const active = state.quickCustomer || state.quickHighScore || state.quickIdealSalary
-    || state.dateMode !== "all" || (state.cityFilter && state.cityFilter !== "all")
-    || (state.platformFilter && state.platformFilter !== "all")
-    || (state.expFilter && state.expFilter !== "all")
-    || (state.aiFilter && state.aiFilter !== "all")
-    || (state.riskFilter && state.riskFilter !== "all")
-    || state.commuteMaxMin !== "all"
-    || state.sortBy !== "match";
-  els.filterCountDot.hidden = !active;
+  const count = activeFilterCount();
+  const active = count > 0;
+  if (els.filterCountDot) els.filterCountDot.hidden = !active;
+  if (els.filtersState) {
+    els.filtersState.textContent = active
+      ? t("filters.stateActive", `已启用 ${count} 项条件`, { n: count })
+      : t("filters.stateNone", "未启用筛选条件");
+  }
+  if (els.btnToggleFilters) {
+    els.btnToggleFilters.title = active
+      ? t("filters.btnActiveTitle", `已启用 ${count} 项筛选条件`, { n: count })
+      : t("filters.btnTitle", "筛选岗位");
+  }
 }
 
 function syncWatchlistFromSettings(settings = {}) {
@@ -1184,6 +1269,8 @@ function updateBatchBarUi() {
 function renderAll() {
   if (!state.data) return;
   syncQuickSliceUi();
+  syncAutoGreetUi();
+  syncPatrolAdvancedUi();
   renderSidebarSummary();
   renderActiveView();
 }
@@ -1250,13 +1337,32 @@ function getUserCustomTags() {
   }
 }
 
-function updatePatrolSummaryPill() {
-    const cityOpt = cityDisplayName(els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim())
+function currentPatrolCityName() {
+  return cityDisplayName(els.scrapeCity?.selectedOptions?.[0]?.textContent?.trim())
     || cityDisplayName((state.data?.city_options || []).find((c) => c.code === state.data?.settings?.search_city)?.name)
     || t("common.national", "全国");
+}
+
+function currentPatrolMaxPer() {
+  return Math.max(1, Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10));
+}
+
+function updateQuickPlanHint() {
+  if (!els.patrolPlanHintQuick) return;
+  const q = (els.scrapeQuery?.value || "").trim() || state.watchlist[0] || "";
+  const cityOpt = currentPatrolCityName();
+  const maxPer = currentPatrolMaxPer();
+  els.patrolPlanHintQuick.textContent = q
+    ? t("patrol.quickPlanReady", `快采「${q}」· ${cityOpt} · 最多 ${maxPer} 条 · 不改巡检词`, { q, city: cityOpt, max: maxPer })
+    : t("patrol.quickPlanEmpty", "请输入岗位关键词后开始快采");
+  els.patrolPlanHintQuick.title = els.patrolPlanHintQuick.textContent;
+}
+
+function updatePatrolSummaryPill() {
+  const cityOpt = currentPatrolCityName();
   const selectedCount = state.selectedWatchlist.size;
   const totalCount = state.watchlist.length;
-  const maxPer = Math.max(1, Number(els.scrapeMax?.value || state.data?.settings?.scrape_max_jobs || 10));
+  const maxPer = currentPatrolMaxPer();
   if (els.patrolSummaryPill) {
     els.patrolSummaryPill.textContent = selectedCount > 0
       ? t("patrol.summaryWords", `${cityOpt} · ${selectedCount}词 · 每词${maxPer}条`, { city: cityOpt, n: selectedCount, m: maxPer })
@@ -1267,6 +1373,9 @@ function updatePatrolSummaryPill() {
   if (els.patrolKwCount) {
     els.patrolKwCount.textContent = t("patrol.kwSelected", `已选 ${selectedCount} / ${totalCount}`, { a: selectedCount, b: totalCount });
   }
+  if (els.patrolTabBadge) {
+    els.patrolTabBadge.textContent = t("patrol.tabBadge", `${selectedCount} 词`, { n: selectedCount });
+  }
   if (els.patrolPlanHint) {
     els.patrolPlanHint.textContent = selectedCount > 0
       ? t("patrol.planReady", `本次将巡检「${cityOpt}」的 ${selectedCount} 个关键词，每词最多 ${maxPer} 条（上限约 ${selectedCount * maxPer} 条）`, { city: cityOpt, n: selectedCount, max: maxPer, total: selectedCount * maxPer })
@@ -1275,6 +1384,7 @@ function updatePatrolSummaryPill() {
   if (els.btnPatrolRunDrawer) {
     els.btnPatrolRunDrawer.disabled = selectedCount === 0 || Boolean(els.btnPatrol?.disabled);
   }
+  updateQuickPlanHint();
 }
 
 // 自定义专题标签只在用户自己在设置里填了才出现；预设标签（语音/外呼等）不再展示。
@@ -1414,7 +1524,7 @@ function renderWatchlistChips() {
         `;
       })
       .join("")
-    : `<span class="muted">${t("watchlist.chipsEmpty", "暂无巡检关键词，请在右上角输入并添加")}</span>`;
+    : `<span class="muted">${t("watchlist.chipsEmpty", "暂无巡检关键词，请在右侧输入并添加")}</span>`;
 
   els.watchlistChips.querySelectorAll("[data-toggle-kw]").forEach((el) => {
     const toggleKw = () => {
@@ -6210,10 +6320,32 @@ async function runRequestWithAutoGreet(runRequest, autoGreet) {
   }
 }
 
+function syncAutoGreetUi() {
+  const pairs = [
+    [els.patrolAutoGreet, els.patrolGreetWrap, els.patrolGreetNote],
+    [els.scrapeAutoGreet, els.scrapeGreetWrap, els.scrapeGreetNote],
+  ];
+  for (const [input, wrap, note] of pairs) {
+    if (!input) continue;
+    const on = Boolean(input.checked);
+    wrap?.classList.toggle("is-on", on);
+    if (note) note.textContent = on ? t("autoGreet.onNote", "仅本轮") : t("autoGreet.offNote", "默认关");
+  }
+}
+
+function resetAutoGreetConsent(which = "all") {
+  if ((which === "all" || which === "patrol") && els.patrolAutoGreet) els.patrolAutoGreet.checked = false;
+  if ((which === "all" || which === "quick") && els.scrapeAutoGreet) els.scrapeAutoGreet.checked = false;
+  syncAutoGreetUi();
+}
+
 async function confirmAutoGreetOnce(checkbox) {
   if (!checkbox?.checked) return { proceed: true, autoGreet: false };
   // One-time authorization: clear the checkbox before asking, never persist it.
   checkbox.checked = false;
+  if (typeof syncAutoGreetUi === "function") syncAutoGreetUi();
+  // A checkbox left inside a hidden tab or collapsed drawer must never carry consent into a run.
+  if (checkbox.closest?.("[hidden]")) return { proceed: true, autoGreet: false };
   const ok = await appConfirm(
     t("autoGreet.confirmMessage", "仅本轮新增且符合当前筛选条件的 BOSS 岗位发送文字首招呼；需已安装 Node.js、OfferRouter AI CLI 并配置 group/free 路由；将点击「立即沟通」，可能外发；180秒间隔；不附简历；取消不发。"),
     {
@@ -6244,6 +6376,83 @@ async function requestAutoGreetStop(kind = "stop") {
 
 els.btnAutoGreetSkip?.addEventListener("click", () => requestAutoGreetStop("skip"));
 els.btnAutoGreetStop?.addEventListener("click", () => requestAutoGreetStop("stop"));
+els.patrolAutoGreet?.addEventListener("change", syncAutoGreetUi);
+els.scrapeAutoGreet?.addEventListener("change", syncAutoGreetUi);
+
+// Compact patrol drawer: regular / quick tabs, collapsible advanced options and quick suggestions
+function setPatrolTab(tab, { focus = false } = {}) {
+  if (tab !== "regular" && tab !== "quick") return;
+  state.patrolTab = tab;
+  const isRegular = tab === "regular";
+  (els.patrolTabs || []).forEach((btn) => {
+    const on = btn.dataset.patrolTab === tab;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", String(on));
+    btn.tabIndex = on ? 0 : -1;
+  });
+  if (els.patrolPanelRegular) els.patrolPanelRegular.hidden = !isRegular;
+  if (els.patrolPanelQuick) els.patrolPanelQuick.hidden = isRegular;
+  if (els.patrolHeadRegular) els.patrolHeadRegular.hidden = !isRegular;
+  if (els.patrolHeadQuick) els.patrolHeadQuick.hidden = isRegular;
+  if (els.patrolPlanHint) els.patrolPlanHint.hidden = !isRegular;
+  if (els.patrolPlanHintQuick) els.patrolPlanHintQuick.hidden = isRegular;
+  if (els.patrolGreetWrap) els.patrolGreetWrap.hidden = !isRegular;
+  if (els.scrapeGreetWrap) els.scrapeGreetWrap.hidden = isRegular;
+  if (els.btnPatrolRunDrawer) els.btnPatrolRunDrawer.hidden = !isRegular;
+  if (els.btnScrape) els.btnScrape.hidden = isRegular;
+  // Never let the hidden tab keep a one-time consent checked.
+  resetAutoGreetConsent(isRegular ? "quick" : "patrol");
+  updateQuickPlanHint();
+  if (focus) (els.patrolTabs || []).find((b) => b.dataset.patrolTab === tab)?.focus?.({ preventScroll: true });
+}
+
+function syncPatrolAdvancedUi() {
+  const open = Boolean(state.patrolAdvancedOpen);
+  if (els.patrolAdvancedPanel) els.patrolAdvancedPanel.hidden = !open;
+  if (els.btnPatrolAdvanced) {
+    els.btnPatrolAdvanced.setAttribute("aria-expanded", String(open));
+    els.btnPatrolAdvanced.classList.toggle("is-active", open);
+  }
+}
+
+function setPatrolAdvanced(open) {
+  state.patrolAdvancedOpen = Boolean(open);
+  syncPatrolAdvancedUi();
+}
+
+els.patrolTabs?.forEach((btn) => {
+  btn.addEventListener("click", () => setPatrolTab(btn.dataset.patrolTab, { focus: true }));
+  btn.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    e.preventDefault();
+    setPatrolTab(state.patrolTab === "regular" ? "quick" : "regular", { focus: true });
+  });
+});
+els.btnPatrolAdvanced?.addEventListener("click", () => setPatrolAdvanced(!state.patrolAdvancedOpen));
+
+function syncQuickSuggestionChips() {
+  const q = (els.scrapeQuery?.value || "").trim();
+  document.querySelectorAll(".mini-chip[data-quick-suggest]").forEach((btn) => {
+    const on = q === btn.dataset.quickSuggest;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", String(on));
+  });
+}
+
+document.querySelectorAll(".mini-chip[data-quick-suggest]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (els.scrapeQuery) {
+      els.scrapeQuery.value = btn.dataset.quickSuggest || "";
+      els.scrapeQuery.focus?.({ preventScroll: true });
+    }
+    syncQuickSuggestionChips();
+    updateQuickPlanHint();
+  });
+});
+els.scrapeQuery?.addEventListener("input", () => {
+  syncQuickSuggestionChips();
+  updateQuickPlanHint();
+});
 
 // Patrol & Quick Scrape & Re-score
 els.btnPatrol.addEventListener("click", async () => {
@@ -6295,15 +6504,15 @@ els.btnWatchlistClear?.addEventListener("click", () => {
 });
 
 els.btnClosePatrolDrawer?.addEventListener("click", () => {
-  if (els.patrolDrawer) els.patrolDrawer.hidden = true;
-  if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
+  closePatrolDrawer();
+  els.btnTogglePatrolCfg?.focus?.({ preventScroll: true });
 });
 
 els.btnPatrolRunDrawer?.addEventListener("click", () => {
   if (state.selectedWatchlist.size === 0) return showToast(t("patrol.noWordsToast", "请至少勾选 1 个巡检岗位词"), { type: "warn" });
-  if (els.patrolDrawer) els.patrolDrawer.hidden = true;
-  if (els.btnTogglePatrolCfg) els.btnTogglePatrolCfg.setAttribute("aria-expanded", "false");
+  // Trigger the run before collapsing so the visible one-time consent checkbox is read first.
   els.btnPatrol?.click();
+  closePatrolDrawer();
 });
 
 els.btnScrape?.addEventListener("click", async () => {
@@ -6315,6 +6524,9 @@ els.btnScrape?.addEventListener("click", async () => {
   }
   const consent = await confirmAutoGreetOnce(els.scrapeAutoGreet);
   if (!consent.proceed) return;
+  if (els.scrapeQuery && els.scrapeQuery.value.trim() !== query) els.scrapeQuery.value = query;
+  syncQuickSuggestionChips();
+  closePatrolDrawer();
   const modeVal = els.scrapeMode.value || "";
   const profileId = modeVal.startsWith("single:")
     ? modeVal.slice("single:".length)
@@ -6590,6 +6802,7 @@ function handleServerEvent(kind, p) {
   if (kind === "log" && p?.message) {
     const rawMsg = String(p.message);
     if (/^\s*RESULT_JSON:/i.test(rawMsg)) return;
+    if (/^\[\d+ "[^"]+" closed\]$/.test(rawMsg)) return;
     els.liveLogLatest.textContent = rawMsg.replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\s]+/u, "");
   } else if (kind === "patrol-progress" && p) {
     if (p.done) {

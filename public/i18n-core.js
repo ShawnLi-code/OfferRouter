@@ -72,8 +72,10 @@ export const I18N_EN = {
   "jobs.refreshedToast": "Job data refreshed ({n} jobs)",
   "jobs.refreshFail": "Refresh failed: {msg}",
   "jobs.refreshFailTitle": "Refresh failed",
-  "jobs.importBtn": "+ Add job",
+  "jobs.importBtn": "Add job manually",
   "jobs.importTitle": "Import an official site, Zhaopin or referral job for scoring & intel",
+  "jobs.more": "More",
+  "jobs.moreImportDesc": "Add official-site / referral jobs with instant scoring & intel",
   // ---------- patrol drawer ----------
   "patrol.channelsTitle": "Patrol channels",
   "patrol.channelsHint": "Serial per platform to avoid bans; up to 2 platforms concurrently with image blocking",
@@ -104,19 +106,36 @@ export const I18N_EN = {
   "patrol.planReady": "Will patrol {n} keyword(s) in \"{city}\", up to {max} per keyword (≈{total} total)",
   "patrol.planEmpty": "Select at least 1 patrol keyword to start",
   "patrol.collapse": "Collapse",
+  "patrol.collapseAria": "Collapse patrol config",
   "patrol.runBtn": "Start patrol with this config",
   "patrol.summaryWords": "{city} · {n} kw · {m}/kw",
   "patrol.summaryNoneSelected": "{city} · no keywords checked",
   "patrol.summaryNoWords": "{city} · no patrol words set",
+  "patrol.tabsAria": "Patrol mode",
+  "patrol.tabRegular": "Regular patrol",
+  "patrol.tabQuick": "Quick scrape",
+  "patrol.tabBadge": "{n} kw",
+  "patrol.cityShort": "City",
+  "patrol.maxShort": "Max/kw",
+  "patrol.advanced": "Advanced",
+  "patrol.advNote": "Serial per platform to avoid bans; up to 2 platforms concurrently with image blocking.",
+  "patrol.quickChannelNote": "BOSS only · patrol words & channels stay unchanged",
+  "patrol.quickSuggest": "Common",
+  "patrol.quickPlanReady": "Quick scrape \"{q}\" · {city} · up to {max} · patrol words unchanged",
+  "patrol.quickPlanEmpty": "Enter a job keyword to start quick scrape",
+  "patrol.saveDefaultDesc": "Save current patrol words as default",
   "autoGreet.title": "Auto-greet new jobs this run",
   "autoGreet.skip": "Skip",
   "autoGreet.stop": "Stop",
   "autoGreet.searchTitle": "Manual search",
   "autoGreet.searchHint": "Single-keyword quick scrape; patrol settings unchanged",
   "autoGreet.searchPlaceholder": "Enter a job keyword",
-  "autoGreet.searchBtn": "Search",
+  "autoGreet.searchBtn": "Start quick scrape",
   "autoGreet.scrapeOpt": "Auto-greet new jobs this run (one-time, off by default)",
   "autoGreet.patrolOpt": "Auto-greet new jobs this run (one-time, off by default)",
+  "autoGreet.optLabel": "Greet this run",
+  "autoGreet.offNote": "Off",
+  "autoGreet.onNote": "This run only",
   "autoGreet.running": "Auto-greet running...",
   "autoGreet.stopped": "Stop/skip requested",
   "autoGreet.done": "Auto-greet finished",
@@ -165,6 +184,11 @@ export const I18N_EN = {
   "filters.aria.city": "Filter by city",
   "filters.aria.commute": "Filter by commute",
   "filters.aria.sort": "Sort order",
+  "filters.done": "Done",
+  "filters.stateActive": "{n} filters active",
+  "filters.stateNone": "No filters active",
+  "filters.btnTitle": "Filter jobs",
+  "filters.btnActiveTitle": "{n} filters active",
   // ---------- subbar ----------
   "seg.all": "To review",
   "seg.favorites": "Favorited",
@@ -253,7 +277,7 @@ export const I18N_EN = {
   "telemetry.daysEmpty": "No per-day scrape records yet.",
   "telemetry.kwEmpty": "No keyword records under this filter.",
   "blacklist.empty": "No blacklisted companies.",
-  "watchlist.chipsEmpty": "No patrol keywords yet — enter one at the top right and add it",
+  "watchlist.chipsEmpty": "No patrol keywords yet — type on the right and add one",
   // ---------- inspector: head ----------
   "insp.salaryNA": "Salary negotiable",
   "insp.expAny": "Any experience",
@@ -1333,6 +1357,13 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
+  "1.2.6": `### Changed
+- Switch between patrol and single-keyword search in a compact panel. Filter saved jobs separately.
+- Automatic greetings are off by default and apply only to the current run. Switching modes clears your selection.
+- Open More to add a job manually or save your default keywords.
+
+### Fixed
+- Routine browser workspace closures no longer replace progress messages. Errors and verification prompts remain visible.`,
   "1.2.5": `### Added
 - Optionally auto-greet new BOSS jobs once in the current desktop patrol or manual search run (off by default). Requires Node.js, the OfferRouter AI CLI and the group/free route. Only newly added BOSS jobs matching your filters are eligible. greetings are text-only without a resume, require confirmation before starting, and can be skipped or stopped.
 - The conversation tool can read the visible inbox list on Zhaopin, Liepin, Nowcoder and 51job without clicking, paging or writing. Reading a selected chat reports available image/PDF attachment controls; unclear lists or chat identity return not ready and stop.

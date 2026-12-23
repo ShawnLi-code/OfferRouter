@@ -151,10 +151,24 @@
               <span id="patrol-summary-pill" class="patrol-summary-pill" data-i18n="patrol.summaryDefault">待配置</span>
               <span class="caret" aria-hidden="true">▾</span>
             </button>
-            <button type="button" id="btn-open-import-job" class="btn btn-secondary btn-sm" title="手动收录官网、智联或内推岗位并立即算分背调" data-i18n-title="jobs.importTitle" data-i18n="jobs.importBtn">+ 收录岗位</button>
             <div class="toolbar-search-wrap">
               <input type="search" id="job-search-input" placeholder="搜岗位 / 公司（按 / 快捷聚焦）" aria-label="搜索岗位" data-i18n-placeholder="search.placeholder" data-i18n-aria="search.aria" class="input-compact toolbar-search">
               <button type="button" id="btn-search-scope" class="search-scope-btn" title="当前仅匹配岗位标题与公司名，点击切换含 JD 全文搜索" data-i18n-title="search.scopeTipTitle" data-i18n="search.scopeTitle">标题/公司</button>
+            </div>
+            <div class="more-wrap">
+              <button type="button" id="btn-more" class="btn btn-secondary btn-sm" aria-haspopup="menu" aria-expanded="false" aria-controls="more-menu">
+                <span data-i18n="jobs.more">更多</span> <span class="caret" aria-hidden="true">▾</span>
+              </button>
+              <div class="menu" id="more-menu" role="menu" hidden>
+                <button type="button" class="menu-item" role="menuitem" id="btn-open-import-job" title="手动收录官网、智联或内推岗位并立即算分背调" data-i18n-title="jobs.importTitle">
+                  <svg class="mi-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                  <span class="mi-text"><strong data-i18n="jobs.importBtn">手动补录岗位</strong><small data-i18n="jobs.moreImportDesc">收录官网 / 内推岗位并立即算分背调</small></span>
+                </button>
+                <button type="button" class="menu-item" role="menuitem" id="btn-save-watchlist">
+                  <svg class="mi-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M6 4.5h12v15l-6-3.5-6 3.5v-15Z"/></svg>
+                  <span class="mi-text"><strong data-i18n="patrol.saveDefault">保存默认</strong><small data-i18n="patrol.saveDefaultDesc">保存当前巡检词为默认</small></span>
+                </button>
+              </div>
             </div>
           </div>
           <div class="toolbar-actions">
@@ -176,14 +190,29 @@
           <div id="auto-greet-logs" class="auto-greet-logs"></div>
         </div>
 
-        <!-- 抽屉 1：巡检配置（多渠道勾选 + 关键词 + 5 列等宽参数） -->
-        <div id="patrol-drawer" class="filters-drawer patrol-drawer" hidden>
-          <div class="patrol-sec" style="margin-bottom:8px;">
-            <div class="patrol-sec-head">
-              <div class="patrol-sec-title-group">
-                <span class="patrol-sec-title" data-i18n="patrol.channelsTitle">巡检渠道</span>
-                <span class="muted patrol-kw-hint" data-i18n="patrol.channelsHint">同平台串行防封，跨平台最多 2 路并发 + 无图节流</span>
-              </div>
+        <!-- 抽屉 1：巡检配置（紧凑版：常规巡检 / 单词快采 顶部切换） -->
+        <div id="patrol-drawer" class="filters-drawer patrol-drawer patrol-compact" hidden>
+          <div class="patrol-head">
+            <div class="tabs" role="tablist" aria-label="巡检方式" data-i18n-aria="patrol.tabsAria">
+              <button type="button" role="tab" class="tab-btn active" id="tab-regular" data-patrol-tab="regular" aria-selected="true" aria-controls="patrol-panel-regular">
+                <span data-i18n="patrol.tabRegular">常规巡检</span> <span class="tab-badge" id="patrol-tab-badge">0 词</span>
+              </button>
+              <button type="button" role="tab" class="tab-btn" id="tab-quick" data-patrol-tab="quick" aria-selected="false" aria-controls="patrol-panel-quick" tabindex="-1">
+                <span data-i18n="patrol.tabQuick">单词快采</span>
+              </button>
+            </div>
+            <label class="c-field c-field-city" title="采集城市" data-i18n-title="patrol.city">
+              <span data-i18n="patrol.cityShort">城市</span>
+              <select id="scrape-city" class="input-compact" aria-label="采集城市" data-i18n-aria="patrol.city">
+                <option value="100010000">全国</option>
+              </select>
+            </label>
+            <label class="c-field c-field-max" title="每词抓取上限" data-i18n-title="patrol.maxPer">
+              <span data-i18n="patrol.maxShort">每词上限</span>
+              <input type="number" id="scrape-max" min="1" max="50" value="10" class="input-compact" inputmode="numeric" aria-label="每词抓取上限" data-i18n-aria="patrol.maxPer">
+            </label>
+            <div id="patrol-head-regular" class="c-channels" title="同平台串行防封，跨平台最多 2 路并发 + 无图节流" data-i18n-title="patrol.channelsHint">
+              <span class="c-lab" data-i18n="patrol.channelsTitle">巡检渠道</span>
               <div id="patrol-platform-chips" class="watchlist-chips">
                 <button type="button" class="watch-chip active" data-patrol-plat="boss" aria-pressed="true"><span class="chip-check" aria-hidden="true">✓</span><span data-i18n="plat.boss">Boss直聘</span></button>
                 <button type="button" class="watch-chip" data-patrol-plat="zhaopin" aria-pressed="false"><span class="chip-check" aria-hidden="true">✓</span><span data-i18n="plat.zhaopin">智联招聘</span></button>
@@ -191,96 +220,104 @@
                 <button type="button" class="watch-chip" data-patrol-plat="nowcoder" aria-pressed="false"><span class="chip-check" aria-hidden="true">✓</span><span data-i18n="plat.nowcoder">牛客网</span></button>
                 <button type="button" class="watch-chip" data-patrol-plat="liepin" aria-pressed="false"><span class="chip-check" aria-hidden="true">✓</span><span data-i18n="plat.liepin">猎聘</span></button>
               </div>
+              <button type="button" id="btn-patrol-advanced" class="c-adv-btn" aria-expanded="false" aria-controls="patrol-advanced-panel">
+                <svg class="adv-chevron" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 2.5 7.5 6 4 9.5"/></svg>
+                <span data-i18n="patrol.advanced">高级选项</span>
+              </button>
             </div>
+            <div id="patrol-head-quick" class="quick-channel-note c-quick-note" hidden>
+              <i aria-hidden="true"></i><span data-i18n="patrol.quickChannelNote">Boss直聘单渠道 · 不改巡检词与渠道勾选</span>
+            </div>
+            <button type="button" id="btn-close-patrol-drawer" class="drawer-close" aria-label="收起巡检配置" data-i18n-aria="patrol.collapseAria">
+              <span data-i18n="patrol.collapse">收起</span> <span aria-hidden="true">▴</span>
+            </button>
           </div>
-          <div class="patrol-sec">
-            <div class="patrol-sec-head">
-              <div class="patrol-sec-title-group">
-                <span class="patrol-sec-title" data-i18n="patrol.kwTitle">巡检关键词</span>
+
+          <div id="patrol-panel-regular" class="patrol-panel" role="tabpanel" aria-labelledby="tab-regular">
+            <div class="c-kwrow" title="点标签勾选或取消本次巡检" data-i18n-title="patrol.kwHint">
+              <div class="c-kw-lead">
+                <strong data-i18n="patrol.kwTitle">巡检关键词</strong>
                 <span id="patrol-kw-count" class="patrol-kw-count">已选 0 / 0</span>
-                <span class="muted patrol-kw-hint" data-i18n="patrol.kwHint">点标签勾选或取消本次巡检</span>
                 <button type="button" id="btn-watchlist-all" class="btn-text" data-i18n="patrol.all">全选</button>
                 <button type="button" id="btn-watchlist-clear" class="btn-text" data-i18n="patrol.clear">清空</button>
               </div>
-              <div class="inline-add-group">
-                <input type="text" id="new-watchlist-kw" placeholder="新增岗位词，回车添加" data-i18n-placeholder="patrol.newKwPlaceholder" class="input-compact input-kw">
+              <div id="watchlist-chips" class="watchlist-chips"></div>
+              <div class="inline-add-group c-add-kw">
+                <input type="text" id="new-watchlist-kw" placeholder="新增岗位词，回车添加" data-i18n-placeholder="patrol.newKwPlaceholder" class="input-compact input-kw" maxlength="24" autocomplete="off">
                 <button type="button" id="btn-add-watchlist" class="btn btn-secondary btn-xs" data-i18n="patrol.add">添加</button>
-                <button type="button" id="btn-save-watchlist" class="btn btn-ghost btn-xs" data-i18n="patrol.saveDefault">保存默认</button>
               </div>
             </div>
-            <div id="watchlist-chips" class="watchlist-chips"></div>
+            <div id="patrol-advanced-panel" class="adv-body" hidden>
+              <label class="field">
+                <span data-i18n="patrol.hrActive">HR 活跃度</span>
+                <select id="scrape-hr-active" class="input-compact">
+                  <option value="week" data-i18n="patrol.hrActive.week">本周内活跃</option>
+                  <option value="3days" data-i18n="patrol.hrActive.3days">3日内活跃</option>
+                  <option value="today" data-i18n="patrol.hrActive.today">仅今日活跃</option>
+                  <option value="month" data-i18n="patrol.hrActive.month">本月内活跃</option>
+                  <option value="all" data-i18n="patrol.hrActive.all">不限</option>
+                </select>
+              </label>
+              <label class="field">
+                <span data-i18n="patrol.account">采集账号</span>
+                <select id="scrape-mode" class="input-compact">
+                  <option value="single:Profile 1">主力账号</option>
+                </select>
+              </label>
+              <label class="field" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）" data-i18n-title="patrol.autoAiTooltip">
+                <span data-i18n="patrol.autoAi">新岗 AI 策略</span>
+                <select id="patrol-auto-ai" class="input-compact">
+                  <option value="false" data-i18n="patrol.autoAi.off">关闭（按需手动）</option>
+                  <option value="selective" data-i18n="patrol.autoAi.selective">仅精选高分自动</option>
+                  <option value="true" data-i18n="patrol.autoAi.on">全量自动分析</option>
+                </select>
+              </label>
+              <div class="adv-note" data-i18n="patrol.advNote">同平台串行防封，跨平台最多 2 路并发 + 无图节流。</div>
+            </div>
           </div>
 
-          <div class="patrol-params-grid">
-            <label class="patrol-param-field">
-              <span data-i18n="patrol.city">采集城市</span>
-              <select id="scrape-city" class="input-compact">
-                <option value="100010000">全国</option>
-              </select>
-            </label>
-            <label class="patrol-param-field">
-              <span data-i18n="patrol.hrActive">HR 活跃度</span>
-              <select id="scrape-hr-active" class="input-compact">
-                <option value="week" data-i18n="patrol.hrActive.week">本周内活跃</option>
-                <option value="3days" data-i18n="patrol.hrActive.3days">3日内活跃</option>
-                <option value="today" data-i18n="patrol.hrActive.today">仅今日活跃</option>
-                <option value="month" data-i18n="patrol.hrActive.month">本月内活跃</option>
-                <option value="all" data-i18n="patrol.hrActive.all">不限</option>
-              </select>
-            </label>
-            <label class="patrol-param-field">
-              <span data-i18n="patrol.maxPer">每词抓取上限</span>
-              <input type="number" id="scrape-max" min="1" max="50" value="10" class="input-compact">
-            </label>
-            <label class="patrol-param-field">
-              <span data-i18n="patrol.account">采集账号</span>
-              <select id="scrape-mode" class="input-compact">
-                <option value="single:Profile 1">主力账号</option>
-              </select>
-            </label>
-            <label class="patrol-param-field" title="控制新抓取岗位入库后是否自动调用 AI 深度分析（默认关闭以节省 Token 并加快抓岗）" data-i18n-title="patrol.autoAiTooltip">
-              <span data-i18n="patrol.autoAi">新岗 AI 策略</span>
-              <select id="patrol-auto-ai" class="input-compact">
-                <option value="false" data-i18n="patrol.autoAi.off">关闭（按需手动）</option>
-                <option value="selective" data-i18n="patrol.autoAi.selective">仅精选高分自动</option>
-                <option value="true" data-i18n="patrol.autoAi.on">全量自动分析</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="patrol-sec patrol-manual-search">
-            <div class="patrol-sec-head">
-              <div class="patrol-sec-title-group">
-                <span class="patrol-sec-title" data-i18n="autoGreet.searchTitle">手动搜索</span>
-                <span class="muted patrol-kw-hint" data-i18n="autoGreet.searchHint">单关键词快采，不改巡检配置</span>
+          <div id="patrol-panel-quick" class="patrol-panel patrol-manual-search" role="tabpanel" aria-labelledby="tab-quick" aria-label="手动搜索" data-i18n-aria="autoGreet.searchTitle" title="单关键词快采，不改巡检配置" data-i18n-title="autoGreet.searchHint" hidden>
+            <div class="c-quickrow">
+              <div class="quick-input-wrap">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+                <input type="text" id="scrape-query" placeholder="输入岗位关键词" data-i18n-placeholder="autoGreet.searchPlaceholder" aria-label="手动搜索岗位关键词" data-i18n-aria="autoGreet.searchPlaceholder" class="input-compact input-kw" maxlength="30" autocomplete="off">
               </div>
-              <div class="inline-add-group">
-                <input type="text" id="scrape-query" placeholder="输入岗位关键词" data-i18n-placeholder="autoGreet.searchPlaceholder" aria-label="手动搜索岗位关键词" data-i18n-aria="autoGreet.searchPlaceholder" class="input-compact input-kw">
-                <button type="button" id="btn-scrape" class="btn btn-secondary btn-xs" data-i18n="autoGreet.searchBtn">手动搜索</button>
-                <label class="auto-greet-opt">
-                  <input type="checkbox" id="scrape-auto-greet">
-                  <span data-i18n="autoGreet.scrapeOpt">本轮自动首招呼（一次性，默认关）</span>
-                </label>
+              <div class="quick-suggest-row">
+                <span data-i18n="patrol.quickSuggest">常用</span>
+                <button type="button" class="mini-chip" data-quick-suggest="测试开发" aria-pressed="false">测试开发</button>
+                <button type="button" class="mini-chip" data-quick-suggest="AI应用测试" aria-pressed="false">AI应用测试</button>
+                <button type="button" class="mini-chip" data-quick-suggest="自动化测试" aria-pressed="false">自动化测试</button>
+                <button type="button" class="mini-chip" data-quick-suggest="软件测试" aria-pressed="false">软件测试</button>
               </div>
             </div>
           </div>
 
-          <div class="patrol-drawer-foot">
-            <label class="auto-greet-opt">
-              <input type="checkbox" id="patrol-auto-greet">
-              <span data-i18n="autoGreet.patrolOpt">本轮自动首招呼（一次性，默认关）</span>
-            </label>
-            <span id="patrol-plan-hint" class="muted" data-i18n="patrol.planDefault">将按已选关键词开始巡检</span>
+          <div class="patrol-foot">
+            <span id="patrol-plan-hint" class="muted patrol-plan-hint" data-i18n="patrol.planDefault">将按已选关键词开始巡检</span>
+            <span id="quick-plan-hint" class="muted patrol-plan-hint" hidden></span>
             <div class="patrol-drawer-actions">
-              <button type="button" id="btn-close-patrol-drawer" class="btn btn-ghost btn-xs" data-i18n="patrol.collapse">收起</button>
+              <label class="auto-greet-opt greet-toggle" id="patrol-greet-wrap" for="patrol-auto-greet" title="本轮自动首招呼（一次性，默认关）" data-i18n-title="autoGreet.patrolOpt">
+                <input type="checkbox" id="patrol-auto-greet">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="greet-label" data-i18n="autoGreet.optLabel">本次首招呼</span>
+                <span class="greet-note" id="patrol-greet-note">默认关</span>
+              </label>
+              <label class="auto-greet-opt greet-toggle" id="scrape-greet-wrap" for="scrape-auto-greet" title="本轮自动首招呼（一次性，默认关）" data-i18n-title="autoGreet.scrapeOpt" hidden>
+                <input type="checkbox" id="scrape-auto-greet">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="greet-label" data-i18n="autoGreet.optLabel">本次首招呼</span>
+                <span class="greet-note" id="scrape-greet-note">默认关</span>
+              </label>
               <button type="button" id="btn-patrol-run-drawer" class="btn btn-primary btn-xs" data-i18n="patrol.runBtn">按此配置开始巡检</button>
+              <button type="button" id="btn-scrape" class="btn btn-primary btn-xs" data-i18n="autoGreet.searchBtn" hidden>开始单词快采</button>
             </div>
           </div>
         </div>
 
         <!-- 抽屉 2：岗位列表筛选、排序与已有库批处理 -->
-        <div id="filters-drawer" class="filters-drawer" hidden>
-          <div class="filter-group">
+        <div id="filters-drawer" class="filters-drawer filters-compact" hidden>
+          <div class="filter-group fd-row">
+            <div class="fd-controls">
             <span class="filter-label" data-i18n="filters.listTitle">列表筛选</span>
             <label class="inline-ctrl">
               <span data-i18n="filters.platform">渠道</span>
@@ -348,6 +385,11 @@
               <button type="button" id="btn-recalc-all" class="btn btn-ghost btn-xs" data-i18n="filters.recalc">重算匹配分</button>
               <button type="button" id="btn-toggle-batch" class="btn btn-secondary btn-xs" data-i18n="filters.batch">多选批量投递</button>
               <button type="button" id="btn-purge-filtered" class="btn btn-ghost btn-xs" hidden data-i18n="filters.purge">清空杂岗</button>
+            </div>
+            </div>
+            <div class="fd-actions">
+              <span id="filters-state" class="fd-state" data-i18n="filters.stateNone">未启用筛选条件</span>
+              <button type="button" id="btn-close-filters-drawer" class="btn btn-secondary btn-xs" data-i18n="filters.done">完成</button>
             </div>
           </div>
 

@@ -4,6 +4,20 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.6] - 2026-12-23
+
+### Changed
+- 巡检配置改为紧凑布局，常规巡检与单词快采拆分为独立标签页：「常规巡检」保留巡检词、渠道与高级选项；「单词快采」仅针对 BOSS 单关键词，不修改巡检词和渠道勾选。
+- 岗位筛选抽屉改为紧凑布局，集中展示已启用的筛选条件数量并提供「完成」按钮收起；底部筛选按钮同步显示已启用条件数。
+- 「本轮自动首招呼」改为紧凑的单次开关，默认关闭，仅对本轮生效；收起或关闭巡检、筛选抽屉时重置为关闭。
+
+### Added
+- 岗位栏新增「更多」菜单，支持手动补录官网、智联或内推岗位并立即算分背调。
+- 「更多」菜单支持一键将当前巡检词保存为默认。
+
+### Fixed
+- 隐藏正常关闭清理任务时产生的常规日志（如 `[211 "official-contact-..." closed]`），仅过滤整行匹配的常规关闭记录，不影响其他日志。
+
 ## [1.2.5] - 2026-12-23
 
 ### Added
