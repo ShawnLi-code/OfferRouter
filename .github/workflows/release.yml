@@ -107,7 +107,8 @@ jobs:
             stage="OfferRouter-AI-$target"
             mkdir -p "$stage"
             cp "src-tauri/target/$target/release/examples/offerrouter$ext" AI.md LICENSE "$stage/"
-            lipo -verify_arch "${target%%-*}" "./$stage/offerrouter$ext"
+            arch="${target%%-*}"
+            lipo "./$stage/offerrouter$ext" -verify_arch "${arch/aarch64/arm64}"
             if [[ "$target" == "$(uname -m)-apple-darwin" ]]; then
               node scripts/test-ai.mjs "./$stage/offerrouter$ext"
             fi
