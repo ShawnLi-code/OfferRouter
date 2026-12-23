@@ -51,25 +51,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: windows-latest
-            target: x86_64-pc-windows-msvc
-            bundles: nsis,msi
-            is_windows: true
-            is_linux: false
-            is_macos: false
-          - platform: macos-latest
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
             bundles: dmg
             is_windows: false
             is_linux: false
             is_macos: true
-          - platform: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            bundles: deb,appimage
-            is_windows: false
-            is_linux: true
-            is_macos: false
-
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
