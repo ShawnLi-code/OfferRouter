@@ -51,7 +51,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-15
+          - platform: macos-15-intel
             target: aarch64-apple-darwin
             bundles: dmg
             is_windows: false
@@ -107,7 +107,8 @@ jobs:
             stage="OfferRouter-AI-$target"
             mkdir -p "$stage"
             cp "src-tauri/target/$target/release/examples/offerrouter$ext" AI.md LICENSE "$stage/"
-            if [[ "$target" != x86_64-apple-darwin ]]; then
+            lipo -verify_arch "${target%%-*}" "./$stage/offerrouter$ext"
+            if [[ "$target" == "$(uname -m)-apple-darwin" ]]; then
               node scripts/test-ai.mjs "./$stage/offerrouter$ext"
             fi
             tar -czf "$stage.tar.gz" "$stage"
