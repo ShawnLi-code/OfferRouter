@@ -543,6 +543,12 @@ pub fn parse_patrol_progress_line(line: &str) -> Option<Value> {
     serde_json::from_str::<Value>(raw.trim()).ok()
 }
 
+pub fn parse_patrol_info_line(line: &str) -> Option<Value> {
+    let trimmed = line.trim_start();
+    let raw = trimmed.strip_prefix("PATROL_INFO:")?;
+    serde_json::from_str::<Value>(raw.trim()).ok()
+}
+
 pub fn wrap_ego_script(script_body: &str, args: &Value) -> String {
     let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
     let blocked_json =
@@ -617,7 +623,14 @@ where
         return Err(get_ego_install_hint().to_string());
     }
 
-    let wrapped = wrap_ego_script(script_body, &args);
+    let greeting = script_body == crate::auto_greet::AUTO_GREET_JS;
+    // ego-browser 2.3.1 routes nodejs output (even stdout.write) to stderr.
+    // Bind the result to this invocation so diagnostics cannot act as receipts.
+    let greeting_tag = greeting.then(|| format!("OR_RESULT_{:032x}:", rand::random::<u128>()));
+    let wrapped = match &greeting_tag {
+        Some(tag) => wrap_ego_script(&script_body.replace("RESULT_JSON:", tag), &args),
+        None => wrap_ego_script(script_body, &args),
+    };
 
     let mut cmd = Command::new(&resolved.bin);
     cmd.arg("nodejs")
@@ -686,6 +699,12 @@ where
             maybe = rx.recv() => {
                 match maybe {
                     Some((line, _is_err)) => {
+                        if let Some(tag) = &greeting_tag {
+                            if let Some(result) = line.trim_start().strip_prefix(tag) {
+                                combined_lines.push(format!("RESULT_JSON:{result}"));
+                            }
+                            continue;
+                        }
                         if !line.trim_start().starts_with("RESULT_JSON:") {
                             on_line(&line);
                         }
@@ -717,6 +736,9 @@ where
         return Ok((combined, true, false));
     }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
+    if greeting && !exit_ok {
+        return Err("首招呼脚本异常退出，结果未确认".into());
+    }
     if !exit_ok && !combined.contains("RESULT_JSON:") {
         let code = status.and_then(|s| s.code()).unwrap_or(-1);
         return Err(format!("ego-browser exited with code {code}\n{combined}"));

@@ -6,6 +6,7 @@ pub fn cancel() {
 }
 mod approval;
 mod campaign;
+pub(crate) use campaign::recovery::{recover, recover_incoming};
 use approval::*;
 use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::Path, time::Instant};
@@ -549,6 +550,17 @@ async fn execute_in(
             json!({"id":j.id,"status":status,"http":res.status,"imageSent":d["imageSent"],"textSent":d["textSent"]})
         );
         outcomes.push(json!({"id":j.id,"platform":j.platform,"status":status,"applied":d["applied"],"imageSent":d["imageSent"],"textSent":d["textSent"]}));
+        if boss && j.continuation.is_none() && res.status == 200
+            && d["status"] == "JOB_UNAVAILABLE"
+            && ["imageSent", "textSent", "applied"].iter().all(|k| d[*k].is_null() || d[*k] == false)
+        {
+            if flight.is_some() {
+                let preview = campaign::recovery::resolve(&dir, j.id, None)?;
+                let log = preview["log"].as_i64().ok_or("无法核实关闭记录")?;
+                campaign::recovery::resolve(&dir, j.id, Some((log, &local_hash)))?;
+                continue;
+            }
+        }
         let confirmed = if !boss {
             d["status"] == "SENT"
                 && d["applied"] == (!j.greeting_only)

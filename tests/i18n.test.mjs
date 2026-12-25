@@ -12,6 +12,7 @@ const { I18N_EN, resolveUiLocale, makeTranslator, LOCALE_ZH, LOCALE_EN } = await
 );
 const indexHtml = fs.readFileSync(path.join(ROOT, "public/index.html"), "utf8");
 const appJs = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8") + "\n" + fs.readFileSync(path.join(ROOT, "public/i18n.js"), "utf8");
+const patrolReviewJs = fs.readFileSync(path.join(ROOT, "public/patrol-review.js"), "utf8");
 
 test("1. resolveUiLocale fallback chain (pref > system > navigator)", () => {
   // Explicit preference always wins
@@ -80,6 +81,7 @@ test("6. reverse parity: no stale dict entries (every key is referenced)", () =>
   const referenced = new Set();
   for (const m of indexHtml.matchAll(/data-i18n(?:-title|-aria|-placeholder|-html)?="([^"]+)"/g)) referenced.add(m[1]);
   for (const m of appJs.matchAll(/\bt\("([a-zA-Z0-9_.]+)"/g)) referenced.add(m[1]);
+  for (const m of patrolReviewJs.matchAll(/\bt\("([a-zA-Z0-9_.]+)"/g)) referenced.add(m[1]);
   // dynamic patterns
   for (const s of ["new", "draft", "skip", "prepared", "delivered", "replied", "interview", "rejected"]) referenced.add(`status.${s}`);
   for (const a of ["DIRECT_APPLY", "REVISE_FIRST", "LOW_FIT"]) referenced.add(`advice.${a}`);

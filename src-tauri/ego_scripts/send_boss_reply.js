@@ -8,6 +8,29 @@ const targetMeta = {
 const replyText = String(__ARGS__.replyText || "").trim();
 const hasImage = Boolean(__ARGS__.hasImage);
 const normalizedImagePath = String(__ARGS__.normalizedImagePath || "");
+const expectedMessages = __ARGS__.expectedMessages;
+const hasExpectedSnapshot = expectedMessages !== undefined && expectedMessages !== null;
+const receiptLine = s => /^(已读|送达|已送达|未读|等待对方确认|发送失败)$/.test(s);
+const normalizeChatText = raw => String(raw || "").replace(/\r\n?/g, "\n").split("\n")
+  .map(s => s.trim()).filter(s => s && !receiptLine(s)).join("\n");
+const snapshotKey = msgs => {
+  if (!Array.isArray(msgs) || !msgs.length) return "";
+  const seen = new Set();
+  const out = [];
+  for (const m of msgs) {
+    if (!m || typeof m !== "object") return "";
+    const id = String(m.id || "").trim();
+    const sender = String(m.sender || "").trim().toUpperCase();
+    const kind = String(m.kind || "").trim();
+    const text = normalizeChatText(m.snapshotText ?? m.text ?? "");
+    const file = String(m.file || "").trim();
+    if (!id || seen.has(id) || !["ME", "HR", "SYSTEM"].includes(sender) || !kind || !text) return "";
+    seen.add(id);
+    out.push(JSON.stringify([id, sender, kind, text, file]));
+  }
+  return JSON.stringify(out);
+};
+const expectedSnapshotKey = hasExpectedSnapshot ? snapshotKey(expectedMessages) : "";
 
 const task = await taskSpace("boss-reply-" + Date.now(), { profileId });
 let handedOff = false;
@@ -64,9 +87,22 @@ try {
       if (dialogs.length !== 1 || !dialogs[0].querySelector("[data-ego-confirm-reply-img='1']") ||
           !dialogs[0].querySelector("img[src^='blob:'],img[src^='data:image/']")) return null;
     } else if (dialogs.length) return null;
-    return [...lists[0].children].map(el=>{
-      const m=el.__vue__?._props?.message;
-      return {id:String(m?.mid||m?.messageId||""),self:el.classList.contains("item-myself"),image:m?.messageType==="image"||!!el.querySelector(".message-image,.message-image-content img"),text:m?.text??el.innerText.trim()};
+    return [...lists[0].children].flatMap(el=>{
+      const m=el.__vue__?._props?.message || el.__vue__?.message || {};
+      if (m.messageType==="articles" && m.text==="你与该职位竞争者PK情况") return [];
+      const raw=(el.innerText||"").trim();
+      const self=el.classList.contains("item-myself");
+      const id=String(el.dataset?.messageId || m.mid || m.messageId || "").trim();
+      const system=typeof el.matches==="function" && el.matches(".item-system");
+      const sender=system?"SYSTEM":(typeof m.isSelf==="boolean" && m.isSelf===self ? (m.isSelf?"ME":"HR") : "UNKNOWN");
+      const file=String(el.dataset?.fileName || m.fileName || m.body?.fileName || "").trim();
+      const image=m.messageType==="image" || !!el.querySelector?.(".message-image,.message-image-content img,.message-image img,img.message-image,.image-content img");
+      const composite=[...new Set([m.text,m.body?.title,file,raw].filter(s=>typeof s==="string" && s.trim()))].join("\n");
+      const fullText=composite || raw || "[未解析消息]";
+      const kind=/想要.*简历|请求.*简历|索要.*简历|请发.*简历|发.*简历.*[吗么？?]/.test(fullText) && sender!=="ME" ? "resume_request":
+        file || /附件简历|\.pdf\b/i.test(fullText) ? "resume":image ? "image":
+        el.querySelector?.(".message-card,.message-card-wrap") ? "card" : "text";
+      return [{id,self,image,text:m?.text??raw,sender,kind,file,snapshotText:fullText}];
     });
   };
   const picked = await page.evaluate(inspectThread, {meta:targetMeta});
@@ -87,20 +123,49 @@ try {
   await page.waitForTimeout(randDelay(1400, 2000));
 
   const snapshot = (confirmImage = false) => page.evaluate(inspectThread, {meta:targetMeta, peer:picked.peer, confirmImage});
+  let textSent = false;
+  let imageSent = false;
+  let imageBlockedReason = "";
+  const stopHistory = async reason => {
+    await task.finish({ keep: [] });
+    console.log("RESULT_JSON:" + JSON.stringify({
+      status: "CHECK_HISTORY", textSent: false, imageSent, reason,
+      message: "聊天记录已变化或不完整，请重新同步会话后再发送",
+    }));
+    process.exit(0);
+  };
   let history = await snapshot();
-  if (!history || history.some(m => replyText && m.self && m.text === replyText)) {
+  if (!history) {
+    if (hasExpectedSnapshot) await stopHistory("LIVE_INCOMPLETE");
     handedOff = true;
     await task.handOff();
     console.log("RESULT_JSON:" + JSON.stringify({status:"CHECK_TARGET",textSent:false,imageSent:false}));
     process.exit(0);
   }
+  if (history.some(m => replyText && m.self && m.text === replyText)) {
+    handedOff = true;
+    await task.handOff();
+    console.log("RESULT_JSON:" + JSON.stringify({status:"CHECK_TARGET",textSent:false,imageSent:false}));
+    process.exit(0);
+  }
+  if (hasExpectedSnapshot) {
+    const liveKey = snapshotKey(history);
+    if (!expectedSnapshotKey || !liveKey || liveKey !== expectedSnapshotKey) {
+      await stopHistory(!expectedSnapshotKey ? "EXPECTED_INCOMPLETE" : !liveKey ? "LIVE_INCOMPLETE" : "HISTORY_CHANGED");
+    }
+  }
   const unchanged = async (confirmImage = false) => JSON.stringify(await snapshot(confirmImage)) === JSON.stringify(history);
-  const stopUnknown=async()=>{handedOff=true;await task.handOff();console.log("RESULT_JSON:"+JSON.stringify({status:"UNKNOWN",textSent:false,imageSent,taskSpaceId:task.spaceId}));process.exit(0)};
+  const stopUnknown=async(reason="")=>{handedOff=true;await task.handOff();console.log("RESULT_JSON:"+JSON.stringify({status:"UNKNOWN",textSent:false,imageSent,taskSpaceId:task.spaceId,...(reason?{reason,message:"聊天记录已变化，请重新同步会话后再发送"}:{})}));process.exit(0)};
+  const requireUnchanged = async (confirmImage = false) => {
+    if (await unchanged(confirmImage)) return;
+    if (hasExpectedSnapshot) {
+      if (!imageSent && !textSent) await stopHistory("HISTORY_CHANGED");
+      await stopUnknown("HISTORY_CHANGED");
+    }
+    await stopUnknown();
+  };
   const inputSelector = "div.chat-input[contenteditable='true'], textarea.input-area, .chat-conversation [contenteditable='true']";
   const hasInput = await page.waitForSelector(inputSelector, { state: "visible", timeout: 6000 }).then(() => true).catch(() => false);
-  let textSent = false;
-  let imageSent = false;
-  let imageBlockedReason = "";
 
   if(!history?.length || (hasImage && history.some(m=>m.self&&m.image)))await stopUnknown();
   if (hasImage) {
@@ -118,7 +183,7 @@ try {
     });
 
     if (imgBtnState.found && imgBtnState.enabled) {
-      if (!await unchanged()) await stopUnknown();
+      await requireUnchanged();
       await page.setInputFiles("input[data-ego-reply-img='1']", [normalizedImagePath]);
       await page.waitForTimeout(1600);
       const afterSet = await page.evaluate(() => {
@@ -147,7 +212,7 @@ try {
         imageBlockedReason = afterSet.reason;
       } else {
         if (afterSet.needConfirm) {
-          if (!await unchanged(true)) await stopUnknown();
+          await requireUnchanged(true);
           await page.click("[data-ego-confirm-reply-img='1'] >> nth=0", { label: "confirm send reply image" }).catch(() => {});
         }
         await page.waitForTimeout(1600);
@@ -165,9 +230,9 @@ try {
   if (hasInput && replyText) {
     await page.click(inputSelector, { label: "focus reply input" });
     await page.waitForTimeout(400);
-    if (!await unchanged()) await stopUnknown();
+    await requireUnchanged();
     await page.fill(inputSelector, replyText).catch(async () => {
-      if (!await unchanged()) await stopUnknown();
+      await requireUnchanged();
       await page.keyboard.paste(replyText);
     });
     await page.waitForTimeout(randDelay(650, 1100));
@@ -178,7 +243,7 @@ try {
       btn.setAttribute("data-ego-reply-send", "1");
       return true;
     }).catch(() => false);
-    if (!await unchanged()) await stopUnknown();
+    await requireUnchanged();
     if (hasReplySendBtn) {
       await page.click("[data-ego-reply-send='1']", { label: "click send reply" });
     } else {

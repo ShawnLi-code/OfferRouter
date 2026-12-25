@@ -10,16 +10,20 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, "..");
 
-// 隔离测试环境：必须在导入 db.mjs 前指向临时目录副本，绝不触碰正式 data/router.db
+// 用虚构记录构造缺少 platform 列的旧库，重新初始化时验证迁移。
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "boss-router-mp-test-"));
 const tmpDbPath = path.join(tmpDir, "router.db");
-const liveDbPath = path.join(PROJECT_ROOT, "data", "router.db");
-if (fs.existsSync(liveDbPath)) {
-  fs.copyFileSync(liveDbPath, tmpDbPath);
-}
+process.env.OFFERROUTER_DATA_DIR = tmpDir;
 process.env.BOSS_ROUTER_DATA_DIR = tmpDir;
 process.env.ROUTER_DB_PATH = tmpDbPath;
 
+const legacy = await import("../src/db.mjs?legacy-fixture");
+try {
+  legacy.upsertJob({ external_id: "fixture-legacy", job_title: "虚构岗位", company_name: "虚构迁移公司" });
+  legacy.db.exec("DROP INDEX idx_jobs_platform_status; ALTER TABLE jobs DROP COLUMN platform");
+} finally {
+  legacy.db.close();
+}
 const dbMod = await import("../src/db.mjs");
 const { selectTopBatchJobIds } = await import("../src/matcher.mjs");
 const { syncPlatforms, reconcilePlatformItems } = await import("../src/platform-sync.mjs");
@@ -46,6 +50,7 @@ test("1. DB 向下兼容迁移：扩展列、5 平台预置状态与历史 Boss 
   );
 
   // 所有既有历史记录自动归为 boss
+  assert.equal(dbMod.db.prepare("SELECT platform FROM jobs WHERE external_id = 'fixture-legacy'").get()?.platform, "boss");
   const badPlatform = dbMod.db.prepare("SELECT COUNT(*) AS c FROM jobs WHERE platform = '' OR platform IS NULL").get().c;
   assert.equal(badPlatform, 0);
 });
@@ -374,7 +379,6 @@ test("6. 基线导入脚本（如提供本地 fixture）：dry-run + 首次导�
   if (!sourceFile || !fs.existsSync(sourceFile) || !fs.existsSync(scriptPath)) return;
 
   const importDbPath = path.join(tmpDir, "import-test.db");
-  if (fs.existsSync(liveDbPath)) fs.copyFileSync(liveDbPath, importDbPath);
 
   const dryOut = JSON.parse(execFileSync(process.execPath, [scriptPath, "--dry-run", `--db=${importDbPath}`], { encoding: "utf8" }));
   assert.equal(dryOut.dry_run, true);

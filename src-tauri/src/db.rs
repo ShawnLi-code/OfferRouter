@@ -490,6 +490,15 @@ impl Database {
               notified INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS event_email_log (
+              event_id INTEGER PRIMARY KEY,
+              event_type TEXT NOT NULL DEFAULT '',
+              job_id INTEGER,
+              status TEXT NOT NULL DEFAULT 'PENDING',
+              error TEXT NOT NULL DEFAULT '',
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
             "#,
         )
         .map_err(|e| format!("create schema failed: {e}"))?;
@@ -531,6 +540,7 @@ impl Database {
             ("delivery_logs", "image_status", "TEXT NOT NULL DEFAULT 'NONE'"),
             ("delivery_logs", "platform", "TEXT NOT NULL DEFAULT 'boss'"),
             ("delivery_logs", "proof_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("delivery_logs", "hr_key", "TEXT NOT NULL DEFAULT ''"),
         ];
 
         for (table, col, def_sql) in migrations {
@@ -2135,9 +2145,7 @@ impl Database {
         Ok(count)
     }
 
-    pub fn insert_delivery_log(&self, log: &Value) -> Result<i64, String> {
-        let conn = self.conn.lock().unwrap();
-        let now = now_iso();
+    fn insert_delivery_log_on(conn: &Connection, log: &Value, now: &str) -> Result<i64, String> {
         let job_id = log.get("job_id").and_then(|v| v.as_i64()).unwrap_or(0);
         let company_name = log.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
         let norm_company = {
@@ -2156,17 +2164,37 @@ impl Database {
         let image_status = log.get("image_status").and_then(|v| v.as_str()).unwrap_or("NONE");
         let platform = log.get("platform").and_then(|v| v.as_str()).unwrap_or("boss");
         let proof_json = serde_json::to_string(log.get("proof").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into());
+        let hr_key = log
+            .get("hr_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                log.get("proof")
+                    .and_then(|p| p.get("hr_key"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            });
 
         conn.execute(
-            "INSERT INTO delivery_logs (job_id, company_name, normalized_company, track_key, profile_id, action, greeting_text, status, detail, job_title, text_sent, image_sent, image_status, platform, proof_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO delivery_logs (job_id, company_name, normalized_company, track_key, profile_id, action, greeting_text, status, detail, job_title, text_sent, image_sent, image_status, platform, proof_json, hr_key, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 job_id, company_name, norm_company, track_key, profile_id, action, greeting_text, status, detail,
-                job_title, text_sent, image_sent, image_status, platform, proof_json, now
+                job_title, text_sent, image_sent, image_status, platform, proof_json, hr_key, now
             ],
         )
         .map_err(|e| format!("insert_delivery_log failed: {e}"))?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn insert_delivery_log(&self, log: &Value) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        Self::insert_delivery_log_on(&conn, log, &now)
     }
 
     pub fn list_delivery_logs(&self, limit: usize) -> Vec<Value> {
@@ -2206,6 +2234,198 @@ impl Database {
         out
     }
 
+    /// 按岗位、公司、HR（哈希）查非草稿投递记录；仅返回判定所需字段，不回传招呼原文。
+    pub fn find_greeting_conflict(
+        &self,
+        job_id: i64,
+        company_name: &str,
+        hr_key: &str,
+        include_draft: bool,
+    ) -> Option<Value> {
+        let conn = self.conn.lock().unwrap();
+        let company = company_name.trim();
+        let norm = normalize_company_name(company);
+        let hr = hr_key.trim();
+        let status_clause = if include_draft { "1=1" } else { "status != 'DRAFT'" };
+        let sql = format!(
+            "SELECT id, job_id, status, action, profile_id, created_at,
+                    CASE WHEN job_id = ?1 THEN 'job'
+                         WHEN (?2 != '' AND normalized_company = ?2) OR (?3 != '' AND company_name = ?3) THEN 'company'
+                         ELSE 'hr' END AS scope
+             FROM delivery_logs
+             WHERE {status_clause}
+               AND (job_id = ?1
+                 OR (?2 != '' AND normalized_company = ?2)
+                 OR (?3 != '' AND company_name = ?3)
+                 OR (?4 != '' AND hr_key = ?4))
+             ORDER BY CASE WHEN job_id = ?1 THEN 0
+                           WHEN (?2 != '' AND normalized_company = ?2) OR (?3 != '' AND company_name = ?3) THEN 1
+                           ELSE 2 END, id DESC
+             LIMIT 1"
+        );
+        conn.query_row(&sql, params![job_id, norm, company, hr], |row| {
+            Ok(json!({
+                "id": row.get::<_, i64>(0)?,
+                "job_id": row.get::<_, i64>(1)?,
+                "status": row.get::<_, String>(2)?,
+                "action": row.get::<_, String>(3)?,
+                "profile_id": row.get::<_, String>(4)?,
+                "created_at": row.get::<_, String>(5)?,
+                "scope": row.get::<_, String>(6)?,
+            }))
+        })
+        .optional()
+        .unwrap_or(None)
+    }
+
+    fn normalize_first_greeting_image_fields(
+        image_sent: bool,
+        image_status: &str,
+        allow_unknown_status: bool,
+    ) -> Result<(&'static str, i64), String> {
+        let status = image_status.trim();
+        match (image_sent, status) {
+            (true, "SENT") => Ok(("SENT", 1)),
+            (false, "NONE") => Ok(("NONE", 0)),
+            (false, "UNKNOWN") if allow_unknown_status => Ok(("UNKNOWN", 0)),
+            _ => Err("图片回执字段不一致，拒绝写入".into()),
+        }
+    }
+
+    /// 自动首招呼仅在脚本核实 SENT 后调用：事务更新岗位为已沟通，并把待确认记录改为真实原文/时间。
+    pub fn commit_first_greeting_sent(
+        &self,
+        job_id: i64,
+        log_id: i64,
+        profile_id: &str,
+        greeting_text: &str,
+        hr_key: &str,
+        detail: &str,
+    ) -> Result<Value, String> {
+        self.commit_first_greeting_sent_with_image(
+            job_id,
+            log_id,
+            profile_id,
+            greeting_text,
+            hr_key,
+            detail,
+            false,
+            "NONE",
+        )
+    }
+
+    /// 自动首招呼事务回写：同时持久化真实图片发送结果（true/SENT 或 false/NONE）。
+    pub fn commit_first_greeting_sent_with_image(
+        &self,
+        job_id: i64,
+        log_id: i64,
+        profile_id: &str,
+        greeting_text: &str,
+        hr_key: &str,
+        detail: &str,
+        image_sent: bool,
+        image_status: &str,
+    ) -> Result<Value, String> {
+        let text = greeting_text.trim();
+        if text.is_empty() {
+            return Err("首招呼原文为空，拒绝写入送达".into());
+        }
+        let (image_status, image_sent_flag) =
+            Self::normalize_first_greeting_image_fields(image_sent, image_status, false)?;
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let job_updated = tx
+            .execute(
+                "UPDATE jobs SET
+                    status = CASE WHEN status IN ('REPLIED', 'INTERVIEW') THEN status ELSE 'DELIVERED' END,
+                    platform_stage = CASE WHEN platform_stage = '' THEN '已沟通' ELSE platform_stage END,
+                    boss_stage = CASE WHEN boss_stage = '' THEN 'CHATTING' ELSE boss_stage END,
+                    custom_greeting = CASE WHEN custom_greeting = '' THEN ?1 ELSE custom_greeting END,
+                    assigned_profile_id = ?2,
+                    updated_at = ?3
+                 WHERE id = ?4",
+                params![text, profile_id, now, job_id],
+            )
+            .map_err(|e| format!("commit_first_greeting_sent job failed: {e}"))?;
+        if job_updated != 1 {
+            return Err("首招呼回写失败：岗位不存在".into());
+        }
+        let proof = json!({
+            "source": "auto_greet",
+            "hr_key": hr_key,
+            "outcome": "SENT",
+        });
+        let proof_json = serde_json::to_string(&proof).unwrap_or_else(|_| "{}".into());
+        let log_updated = tx
+            .execute(
+                "UPDATE delivery_logs
+                 SET status = 'SENT', greeting_text = ?1, text_sent = 1, image_sent = ?8, image_status = ?9,
+                     detail = ?2, hr_key = ?3, proof_json = ?4, created_at = ?5
+                 WHERE id = ?6 AND job_id = ?7 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
+                params![text, detail, hr_key, proof_json, now, log_id, job_id, image_sent_flag, image_status],
+            )
+            .map_err(|e| format!("commit_first_greeting_sent log failed: {e}"))?;
+        if log_updated != 1 {
+            return Err("首招呼回写失败：待确认记录不存在或已变化".into());
+        }
+        tx.commit()
+            .map_err(|e| format!("commit_first_greeting_sent commit failed: {e}"))?;
+        Ok(json!({
+            "job_id": job_id,
+            "log_id": log_id,
+            "status": "SENT",
+            "image_sent": image_sent,
+            "image_status": image_status,
+            "sent_at": now,
+        }))
+    }
+
+    /// 未确认回执：不改岗位状态，不写入原文，仅把待确认记录锁成 UNKNOWN 以阻止直接重发。
+    pub fn mark_first_greeting_unknown(
+        &self,
+        job_id: i64,
+        log_id: i64,
+        hr_key: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        self.mark_first_greeting_unknown_with_image(job_id, log_id, hr_key, detail, false, "NONE")
+    }
+
+    /// 未确认回执（含真实图片状态）：保留锁并持久化 image_sent/image_status，阻止直接重发。
+    pub fn mark_first_greeting_unknown_with_image(
+        &self,
+        job_id: i64,
+        log_id: i64,
+        hr_key: &str,
+        detail: &str,
+        image_sent: bool,
+        image_status: &str,
+    ) -> Result<(), String> {
+        let (image_status, image_sent_flag) =
+            Self::normalize_first_greeting_image_fields(image_sent, image_status, true)?;
+        let conn = self.conn.lock().unwrap();
+        let proof = json!({
+            "source": "auto_greet",
+            "hr_key": hr_key,
+            "outcome": "UNKNOWN",
+        });
+        let proof_json = serde_json::to_string(&proof).unwrap_or_else(|_| "{}".into());
+        let changed = conn
+            .execute(
+                "UPDATE delivery_logs
+                 SET status = 'UNKNOWN', greeting_text = '', text_sent = 0, image_sent = ?1, image_status = ?2,
+                     detail = ?3, hr_key = ?4, proof_json = ?5
+                 WHERE id = ?6 AND job_id = ?7 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
+                params![image_sent_flag, image_status, detail, hr_key, proof_json, log_id, job_id],
+            )
+            .map_err(|e| format!("mark_first_greeting_unknown failed: {e}"))?;
+        if changed != 1 {
+            return Err("未找到待确认的首招呼记录".into());
+        }
+        Ok(())
+    }
+
     pub fn insert_patrol_run(&self, run: &Value) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
@@ -2232,6 +2452,16 @@ impl Database {
         )
         .map_err(|e| e.to_string())?;
         Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_patrol_run_summary(&self, id: i64, summary: &str) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE patrol_runs SET summary = ?1 WHERE id = ?2",
+            params![summary, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub fn list_patrol_runs(&self, limit: usize) -> Vec<Value> {
@@ -2676,7 +2906,7 @@ impl Database {
         Ok(())
     }
 
-    pub fn insert_sync_event(&self, event: &Value) -> Result<bool, String> {
+    pub fn insert_sync_event_with_id(&self, event: &Value) -> Result<Option<i64>, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let changed = conn
@@ -2697,7 +2927,76 @@ impl Database {
                 ],
             )
             .map_err(|e| e.to_string())?;
+        if changed > 0 {
+            Ok(Some(conn.last_insert_rowid()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn insert_sync_event(&self, event: &Value) -> Result<bool, String> {
+        Ok(self.insert_sync_event_with_id(event)?.is_some())
+    }
+
+    pub fn claim_event_email(
+        &self,
+        event_id: i64,
+        event_type: &str,
+        job_id: Option<i64>,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let changed = conn
+            .execute(
+                "INSERT OR IGNORE INTO event_email_log
+                 (event_id, event_type, job_id, status, error, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'PENDING', '', ?4, ?4)",
+                params![event_id, event_type, job_id, now],
+            )
+            .map_err(|e| e.to_string())?;
         Ok(changed > 0)
+    }
+
+    pub fn mark_event_emails(&self, event_ids: &[i64], status: &str, error: &str) -> usize {
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let mut changed = 0usize;
+        for id in event_ids {
+            changed += conn
+                .execute(
+                    "UPDATE event_email_log SET status = ?1, error = ?2, updated_at = ?3 WHERE event_id = ?4",
+                    params![status, error, now, id],
+                )
+                .unwrap_or(0);
+        }
+        changed
+    }
+
+    pub fn list_event_email_log(&self, limit: usize) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT event_id, event_type, job_id, status, error, created_at, updated_at
+             FROM event_email_log ORDER BY updated_at DESC, event_id DESC LIMIT ?1",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+            Ok(json!({
+                "event_id": row.get::<_, i64>(0)?,
+                "event_type": row.get::<_, String>(1)?,
+                "job_id": row.get::<_, Option<i64>>(2)?,
+                "status": row.get::<_, String>(3)?,
+                "error": row.get::<_, String>(4)?,
+                "created_at": row.get::<_, String>(5)?,
+                "updated_at": row.get::<_, String>(6)?,
+            }))
+        }) {
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        }
+        out
     }
 
     pub fn list_sync_events(&self, limit: usize) -> Vec<Value> {

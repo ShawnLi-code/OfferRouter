@@ -68,7 +68,177 @@ pub struct AppState {
     pub slots: Arc<SlotManager>,
     pub recent_logs: Mutex<Vec<Value>>,
     pub patrol_running: AtomicBool,
+    pub desktop_mode: AtomicBool,
     pub event_sink: Arc<dyn EventSink>,
+}
+
+fn add_u64(total: &mut Option<u64>, value: Option<u64>) {
+    if let Some(v) = value {
+        *total = Some(total.unwrap_or(0).saturating_add(v));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SingleRunTally {
+    pub inserted: usize,
+    pub updated: usize,
+    pub kept: usize,
+    pub filtered: usize,
+}
+
+impl SingleRunTally {
+    pub fn record(&mut self, inserted: bool, kept: bool) {
+        if inserted {
+            self.inserted += 1;
+        } else {
+            self.updated += 1;
+        }
+        if kept {
+            self.kept += 1;
+        } else {
+            self.filtered += 1;
+        }
+    }
+
+    pub fn summary(&self, keyword: &str, profile_id: &str, scanned: usize) -> String {
+        format!(
+            "单词采集「{keyword}」({profile_id}) 扫描 {scanned} 条 · 新增 {} · 更新 {} · 留下 {} 条",
+            self.inserted, self.updated, self.kept
+        )
+    }
+}
+
+pub(crate) fn format_result_summary(run_summary: &Value, auto_status: Option<&Value>) -> String {
+    let num = |value: Option<&Value>| -> String {
+        value
+            .and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "未知".to_string())
+    };
+    let mut parts = vec![
+        format!("上限 {}", num(run_summary.get("limit"))),
+        format!("采集返回 {}", num(run_summary.get("returned"))),
+        format!("过滤 {}", num(run_summary.get("filtered"))),
+        format!("保留 {}", num(run_summary.get("kept"))),
+        format!("新增 {}", num(run_summary.get("inserted"))),
+        format!("更新已有 {}", num(run_summary.get("updated"))),
+    ];
+    match auto_status {
+        Some(st) => {
+            let sent = st.get("sentCount").and_then(Value::as_u64);
+            parts.push(format!(
+                "实际招呼 {}",
+                sent.map(|n| n.to_string()).unwrap_or_else(|| "未知".to_string())
+            ));
+            let zero = if sent.unwrap_or(0) > 0 {
+                "无（已发送）".to_string()
+            } else {
+                st.get("zeroSendReason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| "未记录明确原因".to_string())
+            };
+            parts.push(format!("零发送原因：{zero}"));
+        }
+        None => {
+            parts.push("实际招呼 0".to_string());
+            parts.push("零发送原因：未开启本轮自动首招呼".to_string());
+        }
+    }
+    let scrape = run_summary.get("scrape");
+    let has_diag = run_summary.get("mode").and_then(Value::as_str) == Some("SINGLE")
+        || scrape
+            .and_then(Value::as_object)
+            .map(|obj| {
+                ["scannedCards", "skippedExisting", "skippedPreFilter"]
+                    .iter()
+                    .any(|key| obj.get(*key).map(Value::is_number).unwrap_or(false))
+            })
+            .unwrap_or(false)
+        || run_summary
+            .get("earlyStops")
+            .and_then(Value::as_array)
+            .map(|rows| !rows.is_empty())
+            .unwrap_or(false);
+    if has_diag {
+        parts.push(format!(
+            "实际浏览 {}",
+            num(scrape.and_then(|s| s.get("scannedCards")))
+        ));
+        parts.push(format!(
+            "跳过 已存 {} / 预筛 {}",
+            num(scrape.and_then(|s| s.get("skippedExisting"))),
+            num(scrape.and_then(|s| s.get("skippedPreFilter")))
+        ));
+        let early_reason = if let Some(rows) = run_summary.get("earlyStops").and_then(Value::as_array)
+        {
+            if let Some(first) = rows.first() {
+                let others = if rows.len() > 1 {
+                    format!(" 等 {} 词", rows.len())
+                } else {
+                    String::new()
+                };
+                let keyword = first
+                    .get("keyword")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        run_summary
+                            .get("keyword")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("未知");
+                format!(
+                    "关键词「{}」连续命中 {} 个已知岗位（阈值 {}，浏览 {} 张）{}",
+                    keyword,
+                    num(first.get("knownStreak")),
+                    num(first.get("threshold")),
+                    num(first.get("scanned")),
+                    others
+                )
+            } else if run_summary.get("earlyStopKnown").and_then(Value::as_bool) == Some(true) {
+                "未提前停止".to_string()
+            } else {
+                "未知".to_string()
+            }
+        } else {
+            "未知".to_string()
+        };
+        parts.push(format!("提前停止原因：{early_reason}"));
+    }
+    parts.join(" · ")
+}
+
+pub fn normalize_log_line(message: &str, level: &str) -> (String, String) {
+    if let Some(info) = crate::ego::parse_patrol_info_line(message) {
+        let text = info
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or(message)
+            .to_string();
+        let next_level = info
+            .get("level")
+            .and_then(Value::as_str)
+            .filter(|value| matches!(*value, "info" | "warn" | "error"))
+            .unwrap_or("info")
+            .to_string();
+        return (text, next_level);
+    }
+    if message.contains("[EARLY_STOP]") {
+        let cleaned = message.trim_start();
+        let cleaned = cleaned.strip_prefix("[error]").map(str::trim_start).unwrap_or(cleaned);
+        let cleaned = cleaned.strip_prefix("[EARLY_STOP]").map(str::trim_start).unwrap_or(cleaned);
+        return (
+            if cleaned.is_empty() { message.trim().to_string() } else { cleaned.to_string() },
+            "info".to_string(),
+        );
+    }
+    (message.to_string(), level.to_string())
 }
 
 impl AppState {
@@ -78,11 +248,21 @@ impl AppState {
             slots: Arc::new(SlotManager::new()),
             recent_logs: Mutex::new(Vec::new()),
             patrol_running: AtomicBool::new(false),
+            desktop_mode: AtomicBool::new(false),
             event_sink,
         }
     }
 
+    pub fn mark_desktop_mode(&self) {
+        self.desktop_mode.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_desktop_mode(&self) -> bool {
+        self.desktop_mode.load(Ordering::SeqCst)
+    }
+
     pub fn log_event(&self, message: &str, level: &str) {
+        let (message, level) = normalize_log_line(message, level);
         let entry = json!({
             "time": now_iso(),
             "level": level,
@@ -1231,8 +1411,10 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "platforms_status": state.db.get_platform_sync_states(),
         "unnotified_events": state.db.list_sync_events_filtered(true, None, 50),
         "recentEvents": recent_events,
+        "email_summary": crate::email_summary::status_payload(&state.db),
         "activeLock": state.slots.get_active_summary(),
         "patrolRunning": state.patrol_running.load(Ordering::Relaxed),
+        "monitorPaused": crate::monitor::is_paused(),
         "defaultWatchlist": parse_watchlist_keywords(&settings),
         "profile_presets": serialize_profile_presets(),
         "city_options": BOSS_CITY_OPTIONS.iter().map(|c| json!({ "code": c.code, "name": c.name })).collect::<Vec<_>>(),
@@ -1299,6 +1481,14 @@ pub async fn sync_boss_chats_once(
         .map(crate::platform_sync::normalize_boss_chat_item)
         .collect();
     let rec = reconcile_platform_items(&state.db, "boss", &norm_items, profile_id);
+    if state.is_desktop_mode() {
+        let new_events = rec
+            .get("newEvents")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        crate::email_summary::trigger_after_sync(state.db.clone(), &new_events);
+    }
     let new_ev_cnt = rec["newEvents"].as_array().map(|a| a.len()).unwrap_or(0);
     let _ = state.db.update_platform_sync_state(
         "boss",
@@ -1440,13 +1630,28 @@ pub fn open_url_in_google_chrome(target_url: &str) -> Result<Value, String> {
 }
 
 pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Value, String> {
+    let auto_greet = opts.get("autoGreet").and_then(Value::as_bool) == Some(true);
+    let auto_greet_image_first =
+        opts.get("autoGreetImageFirst").and_then(Value::as_bool) == Some(true);
+    if auto_greet_image_first && !auto_greet {
+        return Err("先图片再文字仅依赖本轮明确手动首招呼授权".to_string());
+    }
     if state.patrol_running.swap(true, Ordering::SeqCst) {
         return Err("已有巡检任务正在执行中，请稍候".to_string());
     }
-    let auto_greet = opts.get("autoGreet").and_then(Value::as_bool) == Some(true);
     let mut run = if auto_greet {
-        match crate::auto_greet::begin() {
-            Ok(run) => Some(run),
+        let begun = if auto_greet_image_first {
+            crate::auto_greet::begin_with_image_first(state.as_ref(), true)
+        } else {
+            crate::auto_greet::begin()
+        };
+        match begun {
+            Ok(run) => {
+                if auto_greet_image_first {
+                    run.log("本轮已授权先图片再文字（使用当前上传图片简历）");
+                }
+                Some(run)
+            }
             Err(e) => {
                 state.patrol_running.store(false, Ordering::SeqCst);
                 return Err(e);
@@ -1457,7 +1662,8 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
     };
     let res = run_daily_patrol_inner(state, opts, auto_greet).await;
     match res {
-        Ok((payload, jobs)) => {
+        Ok((mut payload, jobs, patrol_run_id)) => {
+            let mut auto_status: Option<Value> = None;
             if let Some(mut run) = run.take() {
                 let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
                 let mut risk = matches!(status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED");
@@ -1492,6 +1698,15 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
                     };
                     run.log(&reason);
                 }
+                auto_status = Some(crate::auto_greet::status());
+            }
+            if let Some(id) = patrol_run_id {
+                let final_summary = payload
+                    .get("runSummary")
+                    .map(|rs| format_result_summary(rs, auto_status.as_ref()))
+                    .unwrap_or_else(|| payload.get("summary").and_then(Value::as_str).unwrap_or("").to_string());
+                payload["summary"] = json!(final_summary);
+                let _ = state.db.update_patrol_run_summary(id, &final_summary);
             }
             state.patrol_running.store(false, Ordering::SeqCst);
             Ok(payload)
@@ -1514,7 +1729,7 @@ async fn run_daily_patrol_inner(
     state: &Arc<AppState>,
     opts: &Value,
     collect_boss_new: bool,
-) -> Result<(Value, Vec<Value>), String> {
+) -> Result<(Value, Vec<Value>, Option<i64>), String> {
     let settings = state.db.get_settings();
     let tracks = state.db.get_tracks();
     let profile_id = opts
@@ -1649,8 +1864,16 @@ async fn run_daily_patrol_inner(
     let started_at = now_iso();
     let mut total_scanned = 0usize;
     let mut total_new = 0usize;
+    let mut total_updated = 0usize;
+    let mut total_returned = 0usize;
     let mut total_kept = 0usize;
     let mut total_filtered = 0usize;
+    let mut total_scanned_cards: Option<u64> = None;
+    let mut total_skipped_existing: Option<u64> = None;
+    let mut total_skipped_prefilter: Option<u64> = None;
+    let mut total_early_stopped: Option<u64> = None;
+    let mut early_stops: Vec<Value> = Vec::new();
+    let mut early_stop_known = false;
     let mut details: Vec<Value> = Vec::new();
     let mut verification_hit: Option<Value> = None;
     let mut new_boss_jobs: Vec<Value> = Vec::new();
@@ -1809,6 +2032,7 @@ async fn run_daily_patrol_inner(
     let (outcomes, ()) = futures_util::join!(work_fut, drain_fut);
 
     let mut kw_kept_map: HashMap<String, usize> = HashMap::new();
+    let mut kw_early_map: HashMap<String, Value> = HashMap::new();
     let mut seen_external: HashSet<String> = HashSet::new();
 
     let mut platform_results = json!({});
@@ -1837,11 +2061,49 @@ async fn run_daily_patrol_inner(
                 if jobs.is_empty() {
                     jobs = extract_streamed_items(&combined);
                 }
+                if let Some(stats) = parsed_opt.as_ref().and_then(|p| p.get("stats")) {
+                    add_u64(&mut total_scanned_cards, stats.get("scannedCards").and_then(Value::as_u64));
+                    add_u64(&mut total_skipped_existing, stats.get("skippedExisting").and_then(Value::as_u64));
+                    add_u64(&mut total_skipped_prefilter, stats.get("skippedPreFilter").and_then(Value::as_u64));
+                    add_u64(&mut total_early_stopped, stats.get("earlyStoppedKeywords").and_then(Value::as_u64));
+                }
+                if let Some(rows) = parsed_opt
+                    .as_ref()
+                    .and_then(|p| p.get("keywordStats"))
+                    .and_then(Value::as_array)
+                {
+                    early_stop_known = true;
+                    for row in rows {
+                        if row.get("earlyStopped").and_then(Value::as_bool) != Some(true) {
+                            continue;
+                        }
+                        early_stops.push(json!({
+                            "platform": plat,
+                            "keyword": row.get("keyword").cloned().unwrap_or(Value::Null),
+                            "scanned": row.get("scanned").cloned().unwrap_or(Value::Null),
+                            "knownStreak": row.get("earlyStopKnownStreak").cloned().unwrap_or(Value::Null),
+                            "threshold": row.get("earlyStopThreshold").cloned().unwrap_or(json!(15)),
+                            "stopReason": row.get("stopReason").cloned().unwrap_or(Value::Null),
+                        }));
+                        if let Some(kw) = row.get("keyword").and_then(Value::as_str) {
+                            kw_early_map.insert(
+                                kw.to_string(),
+                                json!({
+                                    "early_stopped": true,
+                                    "early_stop_scanned": row.get("scanned").cloned().unwrap_or(Value::Null),
+                                    "early_stop_known_streak": row.get("earlyStopKnownStreak").cloned().unwrap_or(Value::Null),
+                                    "early_stop_threshold": row.get("earlyStopThreshold").cloned().unwrap_or(json!(15)),
+                                }),
+                            );
+                        }
+                    }
+                }
                 if timed_out && !aborted {
                     state.log_event(&format!("⏰ 【{plat}】巡检达到超时上限，已保存当前已采集到的岗位"), "warn");
                 }
 
                 let collected = jobs.len();
+                total_returned += collected;
                 for mut item in jobs {
                     let ext = item
                         .get("external_id")
@@ -1878,7 +2140,11 @@ async fn run_daily_patrol_inner(
                                 }
                             }
                             total_scanned += 1;
-                            total_new += 1;
+                            if is_new {
+                                total_new += 1;
+                            } else {
+                                total_updated += 1;
+                            }
                             if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
                                 total_kept += 1;
                                 *kw_kept_map.entry(kw).or_insert(0) += 1;
@@ -1932,30 +2198,60 @@ async fn run_daily_patrol_inner(
     }
 
     for kw in &keywords {
-        details.push(json!({
+        let mut detail = json!({
             "keyword": kw,
             "kept": kw_kept_map.get(kw).copied().unwrap_or(0),
-        }));
+        });
+        if let (Some(obj), Some(meta)) = (detail.as_object_mut(), kw_early_map.get(kw).and_then(Value::as_object)) {
+            for (key, value) in meta {
+                obj.insert(key.clone(), value.clone());
+            }
+        }
+        details.push(detail);
     }
 
     let status_str = if verification_hit.is_some() { "VERIFICATION_REQUIRED" } else { "OK" };
     let summary_text = format!("巡检 {} 词 · 扫描 {} · 精选 {} · 过滤 {}", keywords.len(), total_scanned, total_kept, total_filtered);
-    let _ = state.db.insert_patrol_run(&json!({
-        "run_date": today_date_str(),
+    let patrol_quota = max_per_kw * (keywords.len() as i64);
+    let patrol_run_summary = json!({
         "mode": "PATROL",
-        "profiles": [profile_id],
-        "keywords": keywords,
-        "planned_quota": max_per_kw * (keywords.len() as i64),
-        "scanned_count": total_scanned,
-        "new_count": total_new,
-        "kept_count": total_kept,
-        "filtered_count": total_filtered,
+        "limit": patrol_quota,
+        "maxPerKeyword": max_per_kw,
+        "keywordCount": keywords.len(),
+        "returned": total_returned,
+        "filtered": total_filtered,
+        "kept": total_kept,
+        "inserted": total_new,
+        "updated": total_updated,
+        "scrape": {
+            "scannedCards": total_scanned_cards,
+            "skippedExisting": total_skipped_existing,
+            "skippedPreFilter": total_skipped_prefilter,
+            "earlyStoppedKeywords": total_early_stopped,
+        },
+        "earlyStops": if early_stop_known { Value::Array(early_stops) } else { Value::Null },
+        "earlyStopKnown": early_stop_known,
         "status": status_str,
-        "summary": summary_text,
-        "details": details,
-        "started_at": started_at,
-        "finished_at": now_iso(),
-    }));
+    });
+    let patrol_run_id = state
+        .db
+        .insert_patrol_run(&json!({
+            "run_date": today_date_str(),
+            "mode": "PATROL",
+            "profiles": [profile_id],
+            "keywords": keywords,
+            "planned_quota": max_per_kw * (keywords.len() as i64),
+            "scanned_count": total_scanned,
+            "new_count": total_new,
+            "kept_count": total_kept,
+            "filtered_count": total_filtered,
+            "status": status_str,
+            "summary": summary_text,
+            "details": details,
+            "started_at": started_at,
+            "finished_at": now_iso(),
+        }))
+        .ok();
     state.emit_event("patrol-progress", json!({ "done": true }));
 
     if let Some(vh) = verification_hit {
@@ -1967,7 +2263,8 @@ async fn run_daily_patrol_inner(
             "savedCount": total_scanned,
             "kept": total_kept,
             "summary": summary_text,
-        }), new_boss_jobs));
+            "runSummary": patrol_run_summary,
+        }), new_boss_jobs, patrol_run_id));
     }
 
     Ok((json!({
@@ -1977,13 +2274,110 @@ async fn run_daily_patrol_inner(
         "kept": total_kept,
         "filtered": total_filtered,
         "summary": summary_text,
-    }), new_boss_jobs))
+        "runSummary": patrol_run_summary,
+    }), new_boss_jobs, patrol_run_id))
+}
+
+fn normalize_boss_chat_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .split('\n')
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !matches!(
+                    *line,
+                    "已读" | "送达" | "已送达" | "未读" | "等待对方确认" | "发送失败"
+                )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn canonical_boss_chat_message(msg: &Value) -> Option<Value> {
+    let obj = msg.as_object()?;
+    let id = ["id", "messageId", "mid"]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sender = match obj
+        .get("sender")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "ME" => "ME",
+        "HR" => "HR",
+        "SYSTEM" => "SYSTEM",
+        _ => return None,
+    };
+    let file = obj.get("file").and_then(Value::as_str).unwrap_or("").trim();
+    let text = normalize_boss_chat_text(obj.get("text").and_then(Value::as_str).unwrap_or(""));
+    if text.is_empty() {
+        return None;
+    }
+    let raw_kind = obj.get("kind").and_then(Value::as_str).unwrap_or("").trim();
+    let image = raw_kind == "image"
+        || obj
+            .get("imageUrl")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    let kind = if !raw_kind.is_empty() {
+        raw_kind.to_string()
+    } else if sender != "ME"
+        && Regex::new(r"想要.*简历|请求.*简历|索要.*简历|请发.*简历|发.*简历.*[吗么？?]")
+            .ok()
+            .is_some_and(|re| re.is_match(&text))
+    {
+        "resume_request".to_string()
+    } else if !file.is_empty()
+        || Regex::new(r"(?i)附件简历|\.pdf\b")
+            .ok()
+            .is_some_and(|re| re.is_match(&text))
+    {
+        "resume".to_string()
+    } else if image {
+        "image".to_string()
+    } else {
+        "text".to_string()
+    };
+    Some(json!({
+        "id": id,
+        "sender": sender,
+        "kind": kind,
+        "text": text,
+        "file": file,
+    }))
+}
+
+fn canonical_boss_chat_snapshot(value: Option<&Value>) -> Result<Vec<Value>, &'static str> {
+    let rows = value.and_then(Value::as_array).ok_or("INCOMPLETE")?;
+    if rows.is_empty() {
+        return Err("INCOMPLETE");
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let canonical = canonical_boss_chat_message(row).ok_or("INCOMPLETE")?;
+        let id = canonical["id"].as_str().unwrap_or("");
+        if !seen.insert(id.to_string()) {
+            return Err("INCOMPLETE");
+        }
+        out.push(canonical);
+    }
+    Ok(out)
 }
 
 pub async fn dispatch(
     state: Arc<AppState>, method: &str, raw_path: &str, body_str: &str,
 ) -> ApiResponse {
-    if serde_json::from_str::<Value>(body_str).ok().is_some_and(|b| b["autoGreet"] == true) {
+    if serde_json::from_str::<Value>(body_str)
+        .ok()
+        .is_some_and(|b| b["autoGreet"] == true || b["autoGreetImageFirst"] == true)
+    {
         return ApiResponse::err(403, "自动首招呼只能从桌面端本轮授权入口启动");
     }
     dispatch_desktop(state, method, raw_path, body_str).await
@@ -2336,10 +2730,85 @@ pub(crate) async fn dispatch_desktop(
         return ApiResponse::ok(json!({ "ok": true, "preset": preset.key, "state": build_state_payload(&state) }));
     }
 
+    // POST /api/settings/email/secret — desktop-only, encrypted locally via DPAPI.
+    if m == "POST" && pathname == "/api/settings/email/secret" {
+        if !state.is_desktop_mode() {
+            return ApiResponse::err(403, "邮件授权码仅允许桌面端本机调用保存");
+        }
+        let secret = body
+            .get("secret")
+            .or_else(|| body.get("authorization_code"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match crate::email_summary::save_secret_desktop(secret) {
+            Ok(()) => {
+                state.log_event("已更新本机加密邮件授权码", "info");
+                return ApiResponse::ok(json!({
+                    "ok": true,
+                    "email_summary": crate::email_summary::status_payload(&state.db),
+                }));
+            }
+            Err(msg) => return ApiResponse::err(400, msg),
+        }
+    }
+
+    // POST /api/settings/email/test — desktop-only, explicit manual confirmation.
+    if m == "POST" && pathname == "/api/settings/email/test" {
+        if !state.is_desktop_mode() {
+            return ApiResponse::err(403, "测试邮件仅允许桌面端本机调用");
+        }
+        if let Some(host) = body
+            .get("host")
+            .or_else(|| body.get("smtp_host"))
+            .and_then(Value::as_str)
+        {
+            let host = host.trim();
+            if !host.is_empty() && host != crate::email_summary::mail_config::SMTP_HOST {
+                return ApiResponse::err(400, "SMTP 主机固定为 smtp.163.com:465（SSL），不支持任意主机");
+            }
+        }
+        if body.get("confirm").and_then(Value::as_bool) != Some(true) {
+            return ApiResponse::err(400, "发送测试邮件需要手动确认");
+        }
+        return match crate::email_summary::send_test_email(&state.db) {
+            Ok(result) => {
+                let status = result.get("status").and_then(Value::as_str).unwrap_or("");
+                let summary = crate::email_summary::status_payload(&state.db);
+                if status == "SENT" {
+                    ApiResponse::ok(json!({
+                        "ok": true,
+                        "result": result,
+                        "email_summary": summary,
+                    }))
+                } else {
+                    let code = result.get("error").and_then(Value::as_str).unwrap_or("SMTP_SEND_FAILED");
+                    ApiResponse::err_payload(
+                        502,
+                        json!({
+                            "error": format!("测试邮件发送失败（{code}）"),
+                            "result": result,
+                            "email_summary": summary,
+                        }),
+                    )
+                }
+            }
+            Err(msg) => ApiResponse::err(400, msg),
+        };
+    }
+
     // POST /api/settings
     if m == "POST" && pathname == "/api/settings" {
         if let Some(obj) = body.as_object() {
             let mut patch = obj.clone();
+            let email_patch_present = patch.keys().any(|k| k.starts_with("email_"));
+            if email_patch_present && !state.is_desktop_mode() {
+                return ApiResponse::err(403, "邮件通知设置仅允许桌面端本机调用");
+            }
+            if email_patch_present {
+                if let Err(msg) = crate::email_summary::mail_config::normalize_settings_patch(&mut patch) {
+                    return ApiResponse::err(400, msg);
+                }
+            }
             if let Some(Value::String(k)) = patch.get("llm_api_key") {
                 if k == "******" {
                     patch.remove("llm_api_key");
@@ -2399,6 +2868,9 @@ pub(crate) async fn dispatch_desktop(
                 patch.insert("reply_sync_interval_min".into(), json!(minutes.to_string()));
             }
             if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
+            if email_patch_present {
+                crate::email_summary::on_settings_changed(&state.db);
+            }
         }
         state.log_event("已保存设置", "info");
         return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
@@ -2865,18 +3337,35 @@ pub(crate) async fn dispatch_desktop(
             "customExcludeKeywords": custom_exclude,
             "targetCityName": target_city_name.trim_end_matches('市'),
             "safeMax": single_max,
+            "earlyStopKnownStreak": if body.get("autoGreet") == Some(&Value::Bool(true)) { 60 } else { 15 },
             "safeMinDelay": body.get("minDelayMs").and_then(|v| v.as_i64()).unwrap_or(4500),
             "safeMaxDelay": body.get("maxDelayMs").and_then(|v| v.as_i64()).unwrap_or(8500),
             "maxClickBudget": (single_max + 5).min(55),
             "minHrActive": body.get("minHrActive").and_then(|v| v.as_str()).unwrap_or("week"),
         });
 
-        let mut greeting = if body["autoGreet"] == true {
-            if breaker_active || pid.trim().is_empty() || state.patrol_running.load(Ordering::SeqCst) {
-                return ApiResponse::err(409, "本轮首招呼需要已选账号、无熔断且无并行巡检");
+        let auto_greet = body.get("autoGreet").and_then(Value::as_bool) == Some(true);
+        let auto_greet_image_first =
+            body.get("autoGreetImageFirst").and_then(Value::as_bool) == Some(true);
+        if auto_greet_image_first && !auto_greet {
+            return ApiResponse::err(409, "先图片再文字仅依赖本轮明确手动首招呼授权");
+        }
+        let mut greeting = if auto_greet {
+            if breaker_active || pid != "Profile 1" || state.patrol_running.load(Ordering::SeqCst) {
+                return ApiResponse::err(409, "本轮首招呼要求 Profile 1、无熔断且无并行巡检");
             }
-            match crate::auto_greet::begin() {
-                Ok(run) => Some(run),
+            let begun = if auto_greet_image_first {
+                crate::auto_greet::begin_with_image_first(state.as_ref(), true)
+            } else {
+                crate::auto_greet::begin()
+            };
+            match begun {
+                Ok(run) => {
+                    if auto_greet_image_first {
+                        run.log("本轮已授权先图片再文字（使用当前上传图片简历）");
+                    }
+                    Some(run)
+                }
                 Err(e) => return ApiResponse::err(409, e),
             }
         } else { None };
@@ -2904,41 +3393,116 @@ pub(crate) async fn dispatch_desktop(
         let scrape_status = parsed.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
         let jobs = parsed.get("jobs").and_then(|v| v.as_array()).cloned().unwrap_or_default();
 
-        let mut kept_cnt = 0usize;
+        let mut tally = SingleRunTally::default();
         let mut new_jobs = Vec::new();
         for item in &jobs {
             let mut item_mut = item.clone();
             item_mut["matched_query"] = json!(single_kw);
             item_mut["source_profile_id"] = json!(pid);
             if let Ok((saved, inserted)) = score_and_store_job_ex(&state, &item_mut, false, false).await {
+                // Count actual DB inserts/updates regardless of auto-greet switch.
+                let kept = saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS");
+                tally.record(inserted, kept);
                 if greeting.is_some() && inserted {
                     match saved["id"].as_i64().and_then(|id| state.db.get_job_by_id(id)) {
                         Some(j) if j["platform"] == "boss" => new_jobs.push(j),
                         _ => complete = false,
                     }
                 }
-                if saved.get("filter_status").and_then(|v| v.as_str()) == Some("PASS") {
-                    kept_cnt += 1;
-                }
             } else { complete = false; }
         }
 
-        let _ = state.db.insert_patrol_run(&json!({
-            "run_date": today_date_str(),
+        let kw_stat = parsed
+            .get("keywordStats")
+            .and_then(Value::as_array)
+            .and_then(|rows| rows.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut single_detail = json!({
+            "keyword": single_kw,
+            "scanned": jobs.len(),
+            "filtered": tally.filtered,
+            "new_count": tally.inserted,
+            "updated_count": tally.updated,
+            "kept": tally.kept,
+        });
+        if let Some(obj) = single_detail.as_object_mut() {
+            if let Some(reason) = kw_stat.get("stopReason").and_then(Value::as_str) {
+                obj.insert("stop_reason".to_string(), json!(reason));
+            }
+            if let Some(v) = kw_stat.get("skippedExisting") {
+                obj.insert("skipped_existing".to_string(), v.clone());
+            }
+            if let Some(v) = kw_stat.get("skippedPreFilter") {
+                obj.insert("skipped_pre_filter".to_string(), v.clone());
+            }
+        }
+        if kw_stat.get("earlyStopped").and_then(Value::as_bool) == Some(true) {
+            if let Some(obj) = single_detail.as_object_mut() {
+                obj.insert("early_stopped".to_string(), json!(true));
+                obj.insert("early_stop_scanned".to_string(), kw_stat.get("scanned").cloned().unwrap_or(Value::Null));
+                obj.insert("early_stop_known_streak".to_string(), kw_stat.get("earlyStopKnownStreak").cloned().unwrap_or(Value::Null));
+                obj.insert("early_stop_threshold".to_string(), kw_stat.get("earlyStopThreshold").cloned().unwrap_or(json!(15)));
+            }
+        }
+        let single_kw_stats = parsed
+            .get("keywordStats")
+            .and_then(Value::as_array)
+            .map(|rows| {
+                Value::Array(
+                    rows.iter()
+                        .filter(|row| row.get("earlyStopped").and_then(Value::as_bool) == Some(true))
+                        .map(|row| {
+                            json!({
+                                "keyword": row.get("keyword").cloned().unwrap_or(Value::Null),
+                                "scanned": row.get("scanned").cloned().unwrap_or(Value::Null),
+                                "knownStreak": row.get("earlyStopKnownStreak").cloned().unwrap_or(Value::Null),
+                                "threshold": row.get("earlyStopThreshold").cloned().unwrap_or(json!(15)),
+                                "stopReason": row.get("stopReason").cloned().unwrap_or(Value::Null),
+                                "skippedExisting": row.get("skippedExisting").cloned().unwrap_or(Value::Null),
+                                "skippedPreFilter": row.get("skippedPreFilter").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .collect(),
+                )
+            });
+        let single_early_known = single_kw_stats.is_some();
+        let single_run_summary = json!({
             "mode": "SINGLE",
-            "profiles": [pid],
-            "keywords": [single_kw],
-            "planned_quota": single_max,
-            "scanned_count": jobs.len(),
-            "new_count": jobs.len(),
-            "kept_count": kept_cnt,
-            "filtered_count": jobs.len().saturating_sub(kept_cnt),
+            "keyword": single_kw,
+            "limit": single_max,
+            "returned": jobs.len(),
+            "filtered": tally.filtered,
+            "kept": tally.kept,
+            "inserted": tally.inserted,
+            "updated": tally.updated,
+            "scrape": parsed.get("stats").cloned().filter(|v| v.is_object()),
+            "earlyStops": single_kw_stats.unwrap_or(Value::Null),
+            "earlyStopKnown": single_early_known,
             "status": scrape_status,
-            "summary": format!("单词采集「{single_kw}」({pid}) 扫描 {} 条 · 留下 {} 条", jobs.len(), kept_cnt),
-            "started_at": started_single,
-            "finished_at": now_iso(),
-        }));
+            "complete": complete,
+        });
+        let patrol_run_id = state
+            .db
+            .insert_patrol_run(&json!({
+                "run_date": today_date_str(),
+                "mode": "SINGLE",
+                "profiles": [pid],
+                "keywords": [single_kw],
+                "planned_quota": single_max,
+                "scanned_count": jobs.len(),
+                "new_count": tally.inserted,
+                "kept_count": tally.kept,
+                "filtered_count": tally.filtered,
+                "status": scrape_status,
+                "summary": tally.summary(&single_kw, &pid, jobs.len()),
+                "details": [single_detail],
+                "started_at": started_single,
+                "finished_at": now_iso(),
+            }))
+            .ok();
 
+        let auto_greet_enabled = greeting.is_some();
         if let Some(run) = &mut greeting {
             if matches!(scrape_status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "RATE_LIMITED" | "RISK") {
                 run.risk();
@@ -2948,6 +3512,15 @@ pub(crate) async fn dispatch_desktop(
                 run.log("搜索中断或入库结果不完整，已停发");
             }
         }
+        let auto_status = if auto_greet_enabled {
+            Some(crate::auto_greet::status())
+        } else {
+            None
+        };
+        let final_summary = format_result_summary(&single_run_summary, auto_status.as_ref());
+        if let Some(id) = patrol_run_id {
+            let _ = state.db.update_patrol_run_summary(id, &final_summary);
+        }
         if scrape_status == "VERIFICATION_REQUIRED" {
             state.db.set_track_breaker(&pid, "采集岗位过程中触发安全验证");
             state.emit_event("verification", parsed.clone());
@@ -2956,11 +3529,19 @@ pub(crate) async fn dispatch_desktop(
                 "taskSpaceId": parsed.get("taskSpaceId").cloned().unwrap_or(Value::Null),
                 "url": parsed.get("url").cloned().unwrap_or(json!("")),
                 "savedCount": jobs.len(),
+                "summary": final_summary,
+                "runSummary": single_run_summary,
                 "state": build_state_payload(&state),
             }));
         }
 
-        return ApiResponse::ok(json!({ "ok": true, "savedCount": jobs.len(), "state": build_state_payload(&state) }));
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "savedCount": jobs.len(),
+            "summary": final_summary,
+            "runSummary": single_run_summary,
+            "state": build_state_payload(&state),
+        }));
     }
 
     // POST /api/jobs/patrol
@@ -3157,6 +3738,10 @@ pub(crate) async fn dispatch_desktop(
         }
     }
 
+    if m == "GET" && pathname == "/api/email-summary/status" {
+        return ApiResponse::ok(crate::email_summary::status_payload(&state.db));
+    }
+
     if m == "GET" && pathname == "/api/sync-events" {
         let unnotified_only = query_params.get("unnotified").map(|s| s == "1" || s == "true").unwrap_or(false);
         let plat = query_params.get("platform").map(|s| s.as_str());
@@ -3201,6 +3786,14 @@ pub(crate) async fn dispatch_desktop(
         let pid = body.get("profileId").and_then(|v| v.as_str());
         let skip_broken = body.get("skipBroken").and_then(|v| v.as_bool()).unwrap_or(true);
         let mut res = sync_platforms(&state.db, &state.slots, &platforms, mode, pid, skip_broken, |l| state.log_event(l, "info")).await;
+        if state.is_desktop_mode() {
+            let new_events = res
+                .get("new_events")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            crate::email_summary::trigger_after_sync(state.db.clone(), &new_events);
+        }
         if !body.get("lightweight").and_then(|v| v.as_bool()).unwrap_or(false) {
             res["state"] = build_state_payload(&state);
         }
@@ -3595,6 +4188,7 @@ pub(crate) async fn dispatch_desktop(
                 return ApiResponse::err(404, "岗位不存在");
             };
             let settings = state.db.get_settings();
+            let skip_advice = body.get("skipAdvice").and_then(Value::as_bool).unwrap_or(false);
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
             let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
             let resume = state.db.get_primary_resume();
@@ -3646,23 +4240,26 @@ pub(crate) async fn dispatch_desktop(
             if let Some(style) = body.get("stylePrompt").and_then(Value::as_str) {
                 settings.insert("followup_reply_prompt".into(), style.into());
             }
-            let mut advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
-            let last_hr_text = msgs
-                .iter()
-                .rev()
-                .find(|x| x.get("sender").and_then(|v| v.as_str()) == Some("HR"))
-                .and_then(|x| x.get("text").and_then(|v| v.as_str()))
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(48)
-                .collect::<String>();
-            if advice.get("used_llm").and_then(|v| v.as_bool()) == Some(true) {
-                if let Some(obj) = advice.as_object_mut() {
-                    obj.insert("elapsed_ms".into(), json!(advice_started.elapsed().as_millis() as i64));
-                    obj.insert("generated_at".into(), json!(now_iso()));
-                    if !last_hr_text.is_empty() {
-                        obj.insert("based_on_hr_msg".into(), json!(last_hr_text));
+            let mut advice = json!(null);
+            if !skip_advice {
+                advice = generate_contextual_replies(&updated_job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+                let last_hr_text = msgs
+                    .iter()
+                    .rev()
+                    .find(|x| x.get("sender").and_then(|v| v.as_str()) == Some("HR"))
+                    .and_then(|x| x.get("text").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(48)
+                    .collect::<String>();
+                if advice.get("used_llm").and_then(|v| v.as_bool()) == Some(true) {
+                    if let Some(obj) = advice.as_object_mut() {
+                        obj.insert("elapsed_ms".into(), json!(advice_started.elapsed().as_millis() as i64));
+                        obj.insert("generated_at".into(), json!(now_iso()));
+                        if !last_hr_text.is_empty() {
+                            obj.insert("based_on_hr_msg".into(), json!(last_hr_text));
+                        }
                     }
                 }
             }
@@ -3729,6 +4326,45 @@ pub(crate) async fn dispatch_desktop(
             if reply_text.is_empty() && !send_img {
                 return ApiResponse::err(400, "请先输入回复内容或勾选发送图片简历");
             }
+            let expected_snapshot = match canonical_boss_chat_snapshot(body.get("expectedMessages")) {
+                Ok(v) => v,
+                Err(_) => {
+                    return ApiResponse::err_payload(
+                        409,
+                        json!({
+                            "error": "聊天记录不完整或缺少发送前快照，请重新同步会话后再发送",
+                            "code": "CHAT_HISTORY_INCOMPLETE",
+                            "status": "CHECK_HISTORY",
+                            "needResync": true,
+                        }),
+                    )
+                }
+            };
+            let job_snapshot = match canonical_boss_chat_snapshot(job.get("chat_messages")) {
+                Ok(v) => v,
+                Err(_) => {
+                    return ApiResponse::err_payload(
+                        409,
+                        json!({
+                            "error": "本地聊天记录不完整，请重新同步会话后再发送",
+                            "code": "CHAT_HISTORY_INCOMPLETE",
+                            "status": "CHECK_HISTORY",
+                            "needResync": true,
+                        }),
+                    )
+                }
+            };
+            if expected_snapshot != job_snapshot {
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "error": "聊天记录已变化，请重新同步会话后再发送",
+                        "code": "CHAT_HISTORY_CHANGED",
+                        "status": "CHECK_HISTORY",
+                        "needResync": true,
+                    }),
+                );
+            }
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
             let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
@@ -3757,6 +4393,7 @@ pub(crate) async fn dispatch_desktop(
                     "replyText": reply_text,
                     "hasImage": send_img && img_exists,
                     "normalizedImagePath": img_path,
+                    "expectedMessages": expected_snapshot,
                 }),
                 80,
                 |l| state.log_event(l, "info"),
@@ -3765,6 +4402,28 @@ pub(crate) async fn dispatch_desktop(
                 return ApiResponse::err(500, run_res.unwrap_err());
             };
             let send_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "FAILED" }));
+            if send_res.get("status").and_then(|v| v.as_str()) == Some("CHECK_HISTORY") {
+                let msg = send_res
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("聊天记录已变化或不完整，请重新同步会话后再发送");
+                let reason = send_res.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let code = if reason.contains("INCOMPLETE") {
+                    "CHAT_HISTORY_INCOMPLETE"
+                } else {
+                    "CHAT_HISTORY_CHANGED"
+                };
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "error": msg,
+                        "code": code,
+                        "status": "CHECK_HISTORY",
+                        "needResync": true,
+                        "delivery": send_res,
+                    }),
+                );
+            }
             if send_res.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
                 let mut out = send_res;
                 out["state"] = build_state_payload(&state);
@@ -3902,6 +4561,34 @@ pub(crate) async fn dispatch_desktop(
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/deliver$").unwrap().captures(&pathname) {
             let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(initial_job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            let initial_cname = initial_job
+                .get("company_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let body_hr_key = body
+                .get("hrId")
+                .or_else(|| body.get("hr_id"))
+                .and_then(|v| v.as_str())
+                .map(crate::auto_greet::hr_key_hash)
+                .unwrap_or_default();
+            let _delivery_claim = match crate::auto_greet::try_claim_delivery(
+                id,
+                initial_cname,
+                &body_hr_key,
+                "manual",
+            ) {
+                Ok(claim) => claim,
+                Err(msg) => {
+                    return ApiResponse::err_payload(
+                        409,
+                        json!({ "code": "GREETING_IN_PROGRESS", "error": msg }),
+                    );
+                }
+            };
+            let _delivery_guard = crate::auto_greet::acquire_delivery_lock().await;
             let Some(job) = state.db.get_job_by_id(id) else {
                 return ApiResponse::err(404, "岗位不存在");
             };
@@ -3950,6 +4637,7 @@ pub(crate) async fn dispatch_desktop(
                     "platform": cur_plat,
                     "action": "MANUAL_DELIVER",
                     "greeting_text": body.get("greetingText").and_then(|v| v.as_str()).unwrap_or(""),
+                    "hr_key": body_hr_key.as_str(),
                     "text_sent": true,
                     "image_sent": false,
                     "image_status": "NONE",
@@ -4008,6 +4696,17 @@ pub(crate) async fn dispatch_desktop(
                 l["id"]==continuation["logId"] && l["job_id"]==id && l["profile_id"]==pid
                 && l["status"]=="PREPARED" && l["action"]=="AUTO_SEND" && l["greeting_text"]==body["greetingText"]
                 && l["text_sent"]==false && l["image_sent"]==false);
+            if !only_send_image && !force_repeat && !pending_only {
+                if let Some(conflict) = state.db.find_greeting_conflict(id, cname, &body_hr_key, false) {
+                    let cst = conflict.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if matches!(cst, "PENDING" | "UNKNOWN" | "FAILED") {
+                        return ApiResponse::err_payload(409, json!({
+                            "code": "UNKNOWN_RECEIPT_PENDING",
+                            "error": "防重复拦截：上次发送结果未确认，禁止直接重发；请先核对平台会话，人工确认后再显式确认重复发送。"
+                        }));
+                    }
+                }
+            }
             if (continuing && !pending_only) || (!only_send_image && !force_repeat && already_this && !pending_only) {
                 return ApiResponse::err_payload(409, json!({
                     "code": "DUPLICATE_GREETING",
@@ -4025,6 +4724,16 @@ pub(crate) async fn dispatch_desktop(
                     "code": "CROSS_PLATFORM_DUPLICATE",
                     "error": format!("跨平台防重复拦截：公司「{cname}」此前已在【{}】投递过，已阻止重复投递！", plats.join("、"))
                 }));
+            }
+            if !only_send_image && !force_repeat && !pending_only && !body_hr_key.is_empty() {
+                if let Some(conflict) = state.db.find_greeting_conflict(id, cname, &body_hr_key, false) {
+                    if conflict.get("scope").and_then(|v| v.as_str()) == Some("hr") {
+                        return ApiResponse::err_payload(409, json!({
+                            "code": "DUPLICATE_GREETING",
+                            "error": "防重复拦截：同一 HR 已有历史沟通记录，已阻止重复发送！如需人工确认重复请显式确认。"
+                        }));
+                    }
+                }
             }
 
             let today_by_plat = state.db.count_today_deliveries_by_platform(&pid);
@@ -4235,6 +4944,7 @@ pub(crate) async fn dispatch_desktop(
                 "profile_id": pid,
                 "action": if only_send_image { "SEND_IMAGE_ONLY" } else if d_status == "ALREADY_CONTACTED_ON_BOSS" { "BOSS_ALREADY_CONTACTED" } else if auto_send { "AUTO_SEND" } else { "PREFILL_HANDOFF" },
                 "greeting_text": if only_send_image { "" } else { &greeting },
+                "hr_key": body_hr_key.as_str(),
                 "text_sent": text_sent,
                 "image_sent": image_sent,
                 "image_status": next_img_delivery,

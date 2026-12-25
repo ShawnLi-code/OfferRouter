@@ -102,6 +102,9 @@ try {
     let kwScanned = 0;
     let consecutiveKnown = 0;
     let earlyStopped = false;
+    let stopReason = "";
+    let kwSkippedExisting = 0;
+    let kwSkippedPreFilter = 0;
 
     for (let idx = 0; idx < maxScanCards && kwCollected < totalTarget && kwClicks < maxClickBudget; idx++) {
       scannedIdx++;
@@ -124,7 +127,10 @@ try {
         }
         cardCount = afterCount;
       }
-      if (idx >= cardCount) break;
+      if (idx >= cardCount) {
+        stopReason = "card_list_exhausted";
+        break;
+      }
 
       const listMeta = await page.evaluate((i) => {
         const el = document.querySelectorAll(".job-card-wrap")[i];
@@ -143,15 +149,28 @@ try {
           outland: Boolean(d.outland),
         };
       }, idx);
-      if (!listMeta) break;
+      if (!listMeta) {
+        stopReason = "card_meta_unavailable";
+        break;
+      }
 
       if (skipExisting && listMeta.encryptId && (knownSet.has(listMeta.encryptId) || seenIds.has(listMeta.encryptId))) {
         skippedExisting++;
+        kwSkippedExisting++;
         consecutiveKnown++;
         if (consecutiveKnown >= earlyStopKnownStreak && kwScanned >= 12) {
           earlyStopped = true;
           earlyStoppedKeywords++;
-          console.error(`[EARLY_STOP] 关键词「${keyword}」连续命中 ${consecutiveKnown} 个已知岗位，提前切词`);
+          stopReason = "early_stop_known_streak";
+          console.log("PATROL_INFO:" + JSON.stringify({
+            code: "EARLY_STOP",
+            level: "info",
+            keyword,
+            knownStreak: consecutiveKnown,
+            threshold: earlyStopKnownStreak,
+            scanned: kwScanned,
+            message: `关键词「${keyword}」连续命中 ${consecutiveKnown} 个已知岗位，提前切词（正常去重）`,
+          }));
           break;
         }
         continue;
@@ -181,6 +200,7 @@ try {
       }
       if (preSkipReason) {
         skippedPreFilter++;
+        kwSkippedPreFilter++;
         continue;
       }
 
@@ -197,7 +217,10 @@ try {
           expectedEncryptId: cData.encryptJobId || "",
         };
       }, idx);
-      if (!targetPoint) break;
+      if (!targetPoint) {
+        stopReason = "card_meta_unavailable";
+        break;
+      }
 
       await page.waitForTimeout(randDelay(700, 1400));
       await page.mouse.move(targetPoint.x, targetPoint.y, { steps: 6, label: "move to job card" }).catch(() => {});
@@ -207,6 +230,7 @@ try {
       await page.waitForTimeout(randDelay(1800, 3000));
 
       if (await checkVerify()) {
+        stopReason = "verification_required";
         await handOffVerify(searchUrl);
         break;
       }
@@ -342,11 +366,25 @@ try {
       }
     }
 
+    if (!stopReason) {
+      if (kwCollected >= totalTarget) stopReason = "target_reached";
+      else if (kwClicks >= maxClickBudget) stopReason = "click_budget_reached";
+      else if (kwScanned >= maxScanCards) stopReason = "scan_limit_reached";
+      else stopReason = "card_list_exhausted";
+    }
+
     keywordStats.push({
       keyword,
       scanned: kwScanned,
       collected: kwCollected,
+      skippedExisting: kwSkippedExisting,
+      skippedPreFilter: kwSkippedPreFilter,
       earlyStopped,
+      stopReason,
+      ...(earlyStopped ? {
+        earlyStopKnownStreak: consecutiveKnown,
+        earlyStopThreshold: earlyStopKnownStreak,
+      } : {}),
     });
 
     if (handedOff) break;

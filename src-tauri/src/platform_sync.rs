@@ -543,7 +543,7 @@ pub fn reconcile_platform_items(
 
         let mut emit_evt = |event_type: &str, sig: &str, summary: String| {
             let dkey = make_dedup_key(&[&plat, &job_id.to_string(), event_type, sig]);
-            let evt = json!({
+            let mut evt = json!({
                 "platform": plat,
                 "job_id": job_id,
                 "event_type": event_type,
@@ -563,7 +563,8 @@ pub fn reconcile_platform_items(
                     "autoReplyAllowed": false,
                 }
             });
-            if db.insert_sync_event(&evt).unwrap_or(false) {
+            if let Some(id) = db.insert_sync_event_with_id(&evt).unwrap_or(None) {
+                evt["id"] = json!(id);
                 new_events.push(evt);
             }
         };

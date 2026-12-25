@@ -5,9 +5,14 @@ mod auto_candidate;
 mod auto_greet;
 pub mod commute;
 pub mod db;
+pub mod email_summary;
+pub mod instance;
 mod job_sections;
 pub mod ego;
 pub mod locale;
+pub mod monitor;
+pub mod tray;
+pub mod tray_policy;
 pub mod llm;
 pub mod matcher;
 pub mod platform_sync;
@@ -113,6 +118,9 @@ fn spawn_daily_patrol_scheduler(state: Arc<AppState>) {
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         loop {
             interval.tick().await;
+            if !crate::monitor::automatic_checks_allowed() {
+                continue;
+            }
             let settings = state.db.get_settings();
             if settings.get("daily_check_enabled").map(|s| s.as_str()) != Some("true") {
                 continue;
@@ -137,6 +145,9 @@ fn spawn_daily_patrol_scheduler(state: Arc<AppState>) {
                 settings.get("watchlist_keywords").map(|s| s.as_str()).unwrap_or("[]"),
             );
             if watch.is_empty() {
+                continue;
+            }
+            if !crate::monitor::automatic_checks_allowed() {
                 continue;
             }
             state.log_event(&format!("⏰ 触发每日自动巡检 ({now_hhmm})"), "info");
@@ -207,6 +218,9 @@ pub fn spawn_reply_sync_scheduler(state: Arc<AppState>) {
         let mut ticker = tokio::time::interval(Duration::from_secs(60));
         loop {
             ticker.tick().await;
+            if !crate::monitor::automatic_checks_allowed() {
+                continue;
+            }
             let settings = state.db.get_settings();
             if settings.get("reply_sync_enabled").map(|s| s.as_str()) != Some("true") {
                 continue;
@@ -252,6 +266,9 @@ pub fn spawn_reply_sync_scheduler(state: Arc<AppState>) {
                         .map(String::from)
                 })
                 .unwrap_or_else(|| db::DEFAULT_PROFILE_ID.to_string());
+            if !crate::monitor::automatic_checks_allowed() {
+                continue;
+            }
             state.log_event(
                 &format!(
                     "⏰ 自动同步岗位回复（{}，账号 {}）",
@@ -669,23 +686,45 @@ pub fn run_cli(cli_args: &[String]) -> i32 {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let instance = match crate::instance::acquire_or_signal() {
+        crate::instance::Acquired::AlreadyRunning => return,
+        crate::instance::Acquired::Primary(instance) => instance,
+    };
+    crate::monitor::set_paused(false);
     let db = Arc::new(Database::open_default().expect("failed to initialize OfferRouter SQLite DB"));
+    let tray_session = Arc::new(crate::tray::TraySession::new());
+    let tray_session_window = tray_session.clone();
+    let tray_session_setup = tray_session.clone();
+    let tray_session_run = tray_session.clone();
 
     let builder = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![api_dispatch])
+        .on_window_event(move |window, event| {
+            crate::tray::handle_window_event(window, event, &tray_session_window);
+        })
         .setup(move |app| {
             let handle = app.handle().clone();
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink(handle.clone()));
             let state = Arc::new(AppState::new(db.clone(), sink));
+            state.mark_desktop_mode();
             app.manage(state.clone());
 
             spawn_daily_patrol_scheduler(state.clone());
-            spawn_reply_sync_scheduler(state);
+            spawn_reply_sync_scheduler(state.clone());
 
             if create_main_window(&handle, None).is_err() {
                 let fallback_dir = db.data_dir.join(format!("webview2-fallback-{}", std::process::id()));
                 let _ = fs::create_dir_all(&fallback_dir);
                 let _ = create_main_window(&handle, Some(fallback_dir));
+            }
+            match crate::tray::attach_tray(&handle, &tray_session_setup) {
+                Ok(()) => {}
+                Err(err) => {
+                    tray_session_setup.set_tray_ready(false);
+                    let message = format!("系统托盘创建失败，关闭窗口将正常退出：{err}");
+                    state.log_event(&message, "warn");
+                    eprintln!("[tray] {message}");
+                }
             }
             Ok(())
         });
@@ -694,11 +733,354 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building OfferRouter Tauri application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    let show_handle = app.handle().clone();
+    crate::instance::spawn_show_listener(&instance, move || {
+        let handle = show_handle.clone();
+        let _ = show_handle.run_on_main_thread(move || {
+            crate::tray::show_main_window(&handle);
+        });
+    });
+
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { .. } => {
+            tray_session_run.mark_quitting();
+        }
+        RunEvent::Exit => {
+            crate::tray::cleanup_for_exit(app_handle, &tray_session_run);
             if let Some(state) = app_handle.try_state::<Arc<AppState>>() {
                 state.slots.abort_all();
             }
         }
+        _ => {}
     });
+}
+
+#[derive(Default, serde::Serialize)]
+struct TraySmokeFacts {
+    scenario: String,
+    tray_ready_at_setup: bool,
+    tray_error: Option<String>,
+    initial_visible: Option<bool>,
+    hidden_after_close: Option<bool>,
+    window_still_exists_after_close: Option<bool>,
+    visible_after_left_double_click: Option<bool>,
+    focus_after_left_double_click: Option<bool>,
+    hidden_again: Option<bool>,
+    hidden_after_right_click: Option<bool>,
+    focused_after_right_click: Option<bool>,
+    paused_after_menu: Option<bool>,
+    automatic_checks_blocked: Option<bool>,
+    menu_text_after_pause: Option<String>,
+    resumed_after_menu: Option<bool>,
+    automatic_checks_allowed: Option<bool>,
+    menu_text_after_resume: Option<String>,
+    hidden_before_menu_show: Option<bool>,
+    visible_after_menu_show: Option<bool>,
+    focus_after_menu_show: Option<bool>,
+    quitting_seen_before_quit: Option<bool>,
+    close_blocked_expected: Option<bool>,
+    exit_requested_seen: bool,
+    exit_code: Option<i32>,
+    exit_seen: bool,
+    cleanup_called: bool,
+    errors: Vec<String>,
+}
+
+fn smoke_set(facts: &Arc<std::sync::Mutex<TraySmokeFacts>>, f: impl FnOnce(&mut TraySmokeFacts)) {
+    if let Ok(mut guard) = facts.lock() {
+        f(&mut guard);
+    }
+}
+
+fn smoke_report_value(facts: &TraySmokeFacts, fail_tray: bool, timed_out: bool) -> Value {
+    let mut checks: Vec<(&'static str, bool)> = Vec::new();
+    if fail_tray {
+        checks.push(("tray_ready_at_setup_false", !facts.tray_ready_at_setup));
+        checks.push(("tray_error_recorded", facts.tray_error.is_some()));
+        checks.push(("close_not_intercepted", facts.close_blocked_expected == Some(false)));
+        checks.push(("exit_requested_on_window_close", facts.exit_requested_seen));
+        checks.push(("exit_code_none_for_normal_window_close", facts.exit_code.is_none()));
+        checks.push(("exit_event_observed", facts.exit_seen));
+        checks.push(("cleanup_called", facts.cleanup_called));
+    } else {
+        checks.push(("tray_ready_at_setup", facts.tray_ready_at_setup));
+        checks.push(("initial_visible", facts.initial_visible == Some(true)));
+        checks.push(("hidden_after_close", facts.hidden_after_close == Some(true)));
+        checks.push(("window_still_exists_after_close", facts.window_still_exists_after_close == Some(true)));
+        checks.push(("visible_after_left_double_click", facts.visible_after_left_double_click == Some(true)));
+        checks.push(("hidden_again", facts.hidden_again == Some(true)));
+        checks.push(("right_click_keeps_window_hidden", facts.hidden_after_right_click == Some(true)));
+        checks.push(("right_click_does_not_focus_window", facts.focused_after_right_click == Some(false)));
+        checks.push(("paused_after_menu", facts.paused_after_menu == Some(true)));
+        checks.push(("automatic_checks_blocked", facts.automatic_checks_blocked == Some(true)));
+        checks.push(("menu_text_after_pause", facts.menu_text_after_pause.as_deref() == Some(crate::tray::MENU_TEXT_RESUME)));
+        checks.push(("resumed_after_menu", facts.resumed_after_menu == Some(true)));
+        checks.push(("automatic_checks_allowed", facts.automatic_checks_allowed == Some(true)));
+        checks.push(("menu_text_after_resume", facts.menu_text_after_resume.as_deref() == Some(crate::tray::MENU_TEXT_PAUSE)));
+        checks.push(("hidden_before_menu_show", facts.hidden_before_menu_show == Some(true)));
+        checks.push(("visible_after_menu_show", facts.visible_after_menu_show == Some(true)));
+        checks.push(("quit_started_from_menu", facts.quitting_seen_before_quit == Some(false)));
+        checks.push(("exit_requested_seen", facts.exit_requested_seen));
+        checks.push(("exit_code_zero", facts.exit_code == Some(0)));
+        checks.push(("exit_event_observed", facts.exit_seen));
+        checks.push(("cleanup_called", facts.cleanup_called));
+    }
+    checks.push(("no_driver_errors", facts.errors.is_empty()));
+    checks.push(("not_timed_out", !timed_out));
+    let mut checks_json = serde_json::Map::new();
+    let mut failed = Vec::new();
+    for (name, ok) in &checks {
+        checks_json.insert((*name).to_string(), json!(ok));
+        if !ok {
+            failed.push(*name);
+        }
+    }
+    json!({
+        "mode": "tray-smoke",
+        "scenario": if fail_tray { "tray_failure" } else { "normal" },
+        "passed": failed.is_empty(),
+        "failed_checks": failed,
+        "checks": Value::Object(checks_json),
+        "facts": facts,
+        "isolation": {
+            "db_opened": false,
+            "network_used": false,
+            "production_schedulers_started": false,
+            "single_instance_guard_used": false,
+        },
+    })
+}
+
+fn write_smoke_report(path: &std::path::Path, value: &Value) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    let text = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+fn smoke_driver(
+    handle: AppHandle<tauri::Wry>,
+    session: Arc<crate::tray::TraySession>,
+    facts: Arc<std::sync::Mutex<TraySmokeFacts>>,
+    fail_tray: bool,
+) {
+    std::thread::sleep(Duration::from_millis(900));
+    let Some(window) = handle.get_webview_window(crate::tray::MAIN_WINDOW_LABEL) else {
+        smoke_set(&facts, |f| f.errors.push("main smoke window not found".to_string()));
+        handle.exit(3);
+        return;
+    };
+    smoke_set(&facts, |f| {
+        f.initial_visible = window.is_visible().ok();
+    });
+    if fail_tray {
+        smoke_set(&facts, |f| {
+            f.close_blocked_expected = Some(crate::tray::should_hide_on_close(&session));
+        });
+        let _ = window.close();
+        return;
+    }
+
+    // 1) Simulate the title-bar X button: close request must hide, not destroy.
+    let _ = window.close();
+    std::thread::sleep(Duration::from_millis(500));
+    smoke_set(&facts, |f| {
+        f.hidden_after_close = Some(!window.is_visible().unwrap_or(true));
+        f.window_still_exists_after_close =
+            Some(handle.get_webview_window(crate::tray::MAIN_WINDOW_LABEL).is_some());
+    });
+
+    // 2) Left double click restores and requests focus.
+    crate::tray::handle_tray_gesture(&handle, &session, crate::tray::TrayGesture::LeftDoubleClick);
+    std::thread::sleep(Duration::from_millis(400));
+    smoke_set(&facts, |f| {
+        f.visible_after_left_double_click = window.is_visible().ok();
+        f.focus_after_left_double_click = window.is_focused().ok();
+    });
+
+    // 3) Hide again, then right click must keep the window hidden and must not
+    // steal focus (it only opens the native context menu).
+    let _ = window.close();
+    std::thread::sleep(Duration::from_millis(500));
+    smoke_set(&facts, |f| {
+        f.hidden_again = Some(!window.is_visible().unwrap_or(true));
+    });
+    crate::tray::handle_tray_gesture(&handle, &session, crate::tray::TrayGesture::RightClick);
+    std::thread::sleep(Duration::from_millis(300));
+    smoke_set(&facts, |f| {
+        f.hidden_after_right_click = Some(!window.is_visible().unwrap_or(true));
+        f.focused_after_right_click = window.is_focused().ok();
+    });
+
+    // 4) Right-click menu pause: state, native menu text and production gate sync.
+    crate::tray::handle_menu_id(&handle, &session, crate::tray::MENU_TOGGLE_MONITOR_ID);
+    std::thread::sleep(Duration::from_millis(180));
+    smoke_set(&facts, |f| {
+        f.paused_after_menu = Some(crate::monitor::is_paused());
+        f.automatic_checks_blocked = Some(!crate::monitor::automatic_checks_allowed());
+        f.menu_text_after_pause = session.toggle_text();
+    });
+
+    // 5) Menu resume: state, native menu text and production gate sync back.
+    crate::tray::handle_menu_id(&handle, &session, crate::tray::MENU_TOGGLE_MONITOR_ID);
+    std::thread::sleep(Duration::from_millis(180));
+    smoke_set(&facts, |f| {
+        f.resumed_after_menu = Some(!crate::monitor::is_paused());
+        f.automatic_checks_allowed = Some(crate::monitor::automatic_checks_allowed());
+        f.menu_text_after_resume = session.toggle_text();
+    });
+
+    // 6) Still hidden after right click/pause/resume; "显示主窗口" menu item
+    // restores and requests focus.
+    smoke_set(&facts, |f| {
+        f.hidden_before_menu_show = Some(!window.is_visible().unwrap_or(true));
+    });
+    crate::tray::handle_menu_id(&handle, &session, crate::tray::MENU_SHOW_ID);
+    std::thread::sleep(Duration::from_millis(400));
+    smoke_set(&facts, |f| {
+        f.visible_after_menu_show = window.is_visible().ok();
+        f.focus_after_menu_show = window.is_focused().ok();
+    });
+
+    // 7) Menu quit: marks quitting and exits through app.exit(0) with cleanup.
+    smoke_set(&facts, |f| {
+        f.quitting_seen_before_quit = Some(session.is_quitting());
+    });
+    crate::tray::handle_menu_id(&handle, &session, crate::tray::MENU_QUIT_ID);
+    std::thread::sleep(Duration::from_millis(150));
+}
+
+/// Fully isolated tray smoke mode: no SQLite, no network, no production
+/// schedulers, no single-instance mutex/signaling and no interaction with a
+/// running OfferRouter instance. Uses the real Tauri tray/menu/window paths.
+pub fn run_tray_smoke(args: &[String]) -> i32 {
+    let out_path = args
+        .iter()
+        .position(|a| a == "--tray-smoke-out")
+        .and_then(|i| args.get(i + 1))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("offerrouter-tray-smoke-{}.json", std::process::id()))
+        });
+    let fail_tray = args.iter().any(|a| a == "--tray-smoke-fail-tray");
+    crate::monitor::set_paused(false);
+    let session = Arc::new(crate::tray::TraySession::new());
+    let facts = Arc::new(std::sync::Mutex::new(TraySmokeFacts {
+        scenario: if fail_tray { "tray_failure" } else { "normal" }.to_string(),
+        ..Default::default()
+    }));
+
+    // Watchdog so the smoke process can never hang forever.
+    {
+        let facts_watchdog = facts.clone();
+        let out_watchdog = out_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(20));
+            let value = match facts_watchdog.lock() {
+                Ok(guard) => smoke_report_value(&guard, fail_tray, true),
+                Err(_) => json!({ "mode": "tray-smoke", "passed": false, "error": "facts lock poisoned" }),
+            };
+            let _ = write_smoke_report(&out_watchdog, &value);
+            eprintln!("[tray-smoke] timed out");
+            std::process::exit(2);
+        });
+    }
+
+    let window_session = session.clone();
+    let setup_session = session.clone();
+    let setup_facts = facts.clone();
+    let builder = tauri::Builder::default()
+        .on_window_event(move |window, event| {
+            crate::tray::handle_window_event(window, event, &window_session);
+        })
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let title = format!("OfferRouter Tray Smoke {}", std::process::id());
+            WebviewWindowBuilder::new(
+                &handle,
+                crate::tray::MAIN_WINDOW_LABEL,
+                WebviewUrl::App("tray-smoke.html".into()),
+            )
+            .title(title)
+            .inner_size(380.0, 220.0)
+            .visible(true)
+            .build()?;
+            let tray_result = if fail_tray {
+                Err("SIMULATED_TRAY_CREATION_FAILURE".to_string())
+            } else {
+                crate::tray::attach_tray(&handle, &setup_session).map_err(|e| e.to_string())
+            };
+            smoke_set(&setup_facts, |f| match &tray_result {
+                Ok(()) => {
+                    f.tray_ready_at_setup = setup_session.tray_ready();
+                }
+                Err(err) => {
+                    f.tray_error = Some(err.clone());
+                    setup_session.set_tray_ready(false);
+                }
+            });
+            let driver_handle = handle.clone();
+            let driver_session = setup_session.clone();
+            let driver_facts = setup_facts.clone();
+            std::thread::Builder::new()
+                .name("offerrouter-tray-smoke-driver".to_string())
+                .spawn(move || {
+                    smoke_driver(driver_handle, driver_session, driver_facts, fail_tray);
+                })
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        });
+
+    let app = match builder.build(tauri::generate_context!()) {
+        Ok(app) => app,
+        Err(err) => {
+            smoke_set(&facts, |f| f.errors.push(format!("tauri build failed: {err}")));
+            let value = match facts.lock() {
+                Ok(guard) => smoke_report_value(&guard, fail_tray, false),
+                Err(_) => json!({ "mode": "tray-smoke", "passed": false, "error": "build failed" }),
+            };
+            let _ = write_smoke_report(&out_path, &value);
+            eprintln!("[tray-smoke] build failed: {err}");
+            return 1;
+        }
+    };
+
+    let run_facts = facts.clone();
+    let run_session = session.clone();
+    // run_return (not run) so the isolated smoke process can write its report
+    // after the event loop exits.
+    let _loop_exit_code = app.run_return(move |app_handle, event| match event {
+        RunEvent::ExitRequested { code, .. } => {
+            run_session.mark_quitting();
+            smoke_set(&run_facts, |f| {
+                f.exit_requested_seen = true;
+                f.exit_code = code;
+            });
+        }
+        RunEvent::Exit => {
+            crate::tray::cleanup_for_exit(app_handle, &run_session);
+            smoke_set(&run_facts, |f| {
+                f.exit_seen = true;
+                f.cleanup_called = true;
+            });
+        }
+        _ => {}
+    });
+
+    let value = match facts.lock() {
+        Ok(guard) => smoke_report_value(&guard, fail_tray, false),
+        Err(_) => json!({ "mode": "tray-smoke", "passed": false, "error": "facts lock poisoned" }),
+    };
+    let passed = value.get("passed").and_then(Value::as_bool).unwrap_or(false);
+    write_smoke_report(&out_path, &value).ok();
+    println!(
+        "[tray-smoke] scenario={} passed={} report={}",
+        if fail_tray { "tray_failure" } else { "normal" },
+        passed,
+        out_path.display()
+    );
+    if passed { 0 } else { 1 }
 }

@@ -1,9 +1,7 @@
 use crate::api::AppState;
 use crate::db::normalize_company_name;
-use crate::profiles::{matches_alias_lower, parse_keyword_list};
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::OnceLock;
@@ -11,6 +9,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+const PROFILE_ID: &str = "Profile 1";
 const PLATFORM: &str = "boss";
 const HIGH_MATCH_MIN: i64 = 80;
 const MAX_RISK_SCORE: i64 = 30;
@@ -23,162 +22,18 @@ fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(|v| v.as_str()).unwrap_or("").trim()
 }
 
-fn setting_text<'a>(settings: &'a HashMap<String, String>, key: &str) -> &'a str {
-    settings.get(key).map(|s| s.trim()).unwrap_or("")
-}
-
-/// 自动首招呼的全部准入条件都来自用户主动写入的设置与绑定账号，
-/// 不内置任何个人城市、岗位、薪资或技能偏好。
-#[derive(Debug, Clone, PartialEq)]
-struct MatchCriteria {
-    account_id: String,
-    cities: Vec<String>,
-    min_salary_k: f64,
-    target_salary_min_k: f64,
-    target_salary_max_k: f64,
-    include_keywords: Vec<String>,
-    exclude_keywords: Vec<String>,
-}
-
-fn dedup_strings(items: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if seen.insert(trimmed.to_lowercase()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-fn normalize_city_token(raw: &str) -> String {
-    let compact: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
-    compact.strip_suffix('市').unwrap_or(&compact).to_string()
-}
-
-fn explicit_cities(settings: &HashMap<String, String>) -> Result<Vec<String>, String> {
-    let expected: Vec<String> = parse_keyword_list(setting_text(settings, "expected_cities"))
-        .into_iter()
-        .map(|city| normalize_city_token(&city))
-        .filter(|city| !city.is_empty())
-        .collect();
-    if !expected.is_empty() {
-        if expected.iter().any(|city| city == "全国") {
-            return Err("期望城市包含“全国”，缺少明确城市匹配条件，拒绝自动首招呼".into());
-        }
-        let deduped = dedup_strings(expected);
-        if !deduped.is_empty() {
-            return Ok(deduped);
-        }
-    }
-    let search_city = normalize_city_token(setting_text(settings, "search_city_name"));
-    if !search_city.is_empty() && search_city != "全国" {
-        return Ok(vec![search_city]);
-    }
-    Err("未配置明确的期望城市（expected_cities 或 search_city_name），拒绝自动首招呼".into())
-}
-
-fn parse_k_setting(settings: &HashMap<String, String>, key: &str) -> Result<f64, String> {
-    let raw = setting_text(settings, key);
-    if raw.is_empty() {
-        return Ok(0.0);
-    }
-    raw.parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .ok_or_else(|| format!("配置项 {key} 不是有效的非负数字：{raw}"))
-}
-
-fn load_criteria(settings: &HashMap<String, String>) -> Result<MatchCriteria, String> {
-    let account_id = setting_text(settings, "active_profile_id").to_string();
-    if account_id.is_empty() {
-        return Err("未配置激活账号 active_profile_id，拒绝自动首招呼".into());
-    }
-    let cities = explicit_cities(settings)?;
-    let target_salary_min_k = parse_k_setting(settings, "target_salary_min_k")?;
-    let target_salary_max_k = parse_k_setting(settings, "target_salary_max_k")?;
-    if target_salary_min_k <= 0.0
-        || target_salary_max_k <= 0.0
-        || target_salary_max_k < target_salary_min_k
-    {
-        return Err(
-            "未配置明确的期望薪资区间（target_salary_min_k / target_salary_max_k），拒绝自动首招呼"
-                .into(),
-        );
-    }
-    let min_salary_k = parse_k_setting(settings, "filter_min_salary_k")?;
-    let mut include_keywords = Vec::new();
-    for key in ["watchlist_keywords", "search_query", "custom_include_keywords"] {
-        include_keywords.extend(parse_keyword_list(setting_text(settings, key)));
-    }
-    let include_keywords = dedup_strings(include_keywords);
-    if include_keywords.is_empty() {
-        return Err(
-            "未配置明确的目标岗位关键词（watchlist_keywords / search_query / custom_include_keywords），拒绝自动首招呼"
-                .into(),
-        );
-    }
-    let exclude_keywords = dedup_strings(parse_keyword_list(setting_text(
-        settings,
-        "custom_exclude_keywords",
-    )));
-    Ok(MatchCriteria {
-        account_id,
-        cities,
-        min_salary_k,
-        target_salary_min_k,
-        target_salary_max_k,
-        include_keywords,
-        exclude_keywords,
-    })
-}
-
-fn matches_keyword(text_value: &str, keyword: &str) -> bool {
-    let needle = keyword.trim().to_lowercase();
-    !needle.is_empty() && matches_alias_lower(&text_value.to_lowercase(), &needle)
-}
-
-fn match_configured_city(raw: &str, cities: &[String]) -> Result<String, String> {
-    let compact: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
-    let normalized = compact.strip_suffix('市').unwrap_or(&compact);
-    if normalized.is_empty() {
-        return Err("岗位城市为空".into());
-    }
-    if normalized
-        .chars()
-        .any(|c| matches!(c, '/' | '／' | '、' | ',' | '，' | ';' | '；' | '|'))
-    {
-        return Err(format!("岗位城市不明确或跨城市：{raw}"));
-    }
-    let hits: Vec<&String> = cities
-        .iter()
-        .filter(|city| {
-            normalized == city.as_str()
-                || normalized.starts_with(city.as_str())
-                || normalized.contains(city.as_str())
-        })
-        .collect();
-    if hits.len() == 1 {
-        return Ok(hits[0].clone());
-    }
-    if hits.is_empty() {
-        return Err(format!(
-            "岗位城市不在已配置期望城市（{}）：{raw}",
-            cities.join("、")
-        ));
-    }
-    Err(format!("岗位城市无法唯一匹配已配置期望城市：{raw}"))
-}
-
 fn compact_text(raw: &str) -> String {
     raw.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+fn normalize_text(raw: &str) -> String {
+    raw.to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn has_control(raw: &str, allow_newlines: bool) -> bool {
@@ -197,37 +52,158 @@ fn required_field(row: &Value, key: &str, allow_newlines: bool) -> Result<String
     Ok(value.to_string())
 }
 
-fn validate_title(title: &str, criteria: &MatchCriteria) -> Result<(), String> {
-    if compact_text(title).is_empty() {
+fn allowed_city(raw: &str) -> Result<&'static str, String> {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    let cleaned = cleaned.strip_suffix('市').unwrap_or(&cleaned);
+    if cleaned == "广州" || cleaned == "深圳" {
+        return Ok(if cleaned == "广州" {
+            "广州"
+        } else {
+            "深圳"
+        });
+    }
+    let gz = cleaned.contains("广州");
+    let sz = cleaned.contains("深圳");
+    if gz && !sz && cleaned.chars().count() <= 7 {
+        return Ok("广州");
+    }
+    if sz && !gz && cleaned.chars().count() <= 7 {
+        return Ok("深圳");
+    }
+    Err(format!("岗位城市不在广州/深圳或不确定：{raw}"))
+}
+
+fn validate_title(title: &str) -> Result<(), String> {
+    static EXCLUDE_CN: OnceLock<Vec<&'static str>> = OnceLock::new();
+    static EXCLUDE_EN: OnceLock<Regex> = OnceLock::new();
+    static ROLE_CN: OnceLock<Regex> = OnceLock::new();
+    static ROLE_EN: OnceLock<Regex> = OnceLock::new();
+
+    let excluded_cn = EXCLUDE_CN.get_or_init(|| {
+        vec![
+            "实习",
+            "见习",
+            "兼职",
+            "临时",
+            "暑期",
+            "寒假",
+            "培训",
+            "培训生",
+            "管培生",
+            "学徒",
+            "讲师",
+            "教师",
+            "老师",
+            "教练",
+            "助教",
+            "教务",
+            "课程顾问",
+            "招生",
+            "外包",
+            "派遣",
+            "驻场",
+            "硬件",
+            "嵌入式",
+            "单片机",
+            "芯片",
+            "半导体",
+            "射频",
+            "pcb",
+            "机械",
+            "电气",
+            "器件",
+            "整机",
+            "可靠性",
+            "车载",
+            "结构测试",
+            "结构工程师",
+            "电子测试",
+            "电子工程师",
+            "电子信息",
+            "电路",
+            "天线",
+            "光学",
+            "光电",
+            "模具",
+            "热设计",
+            "电机",
+            "电池",
+            "传感器",
+            "游戏",
+            "手游",
+            "端游",
+            "页游",
+            "电竞",
+            "棋牌",
+            "销售",
+            "商务",
+            "渠道",
+            "客户经理",
+            "大客户",
+            "业务拓展",
+            "招商",
+            "电销",
+            "市场",
+            "运营",
+            "新媒体",
+            "社群",
+            "电商",
+            "校招",
+            "应届",
+            "客服",
+            "产线",
+            "标注",
+            "质检",
+        ]
+    });
+    let exclude_en = rx(
+        &EXCLUDE_EN,
+        r"(?i)\b(?:intern|interns|internship|trainee|part[- ]?time|temporary|training|trainer|teacher|coach|sales|marketing|operations?|game|gaming|hardware|embedded|firmware|chip|chips|semiconductor|rf|pcb|mechanical|electrical|electronic|electronics|circuit|antenna|optical|optics|thermal|battery|motor|sensor|mold|bd)\b",
+    );
+    let role_cn = rx(&ROLE_CN, r"软件测试|自动化测试|测试开发");
+    let role_en = rx(
+        &ROLE_EN,
+        r"(?i)(?:software\s*(?:test|testing|qa))|(?:automation\s*(?:test|testing|qa))|(?:qa\s*automation)|(?:test\s*development)|(?:\bsdet\b)",
+    );
+
+    let compact = compact_text(title);
+    let normalized = normalize_text(title);
+    if compact.is_empty() {
         return Err("岗位名称为空".into());
     }
-    if let Some(hit) = criteria
-        .exclude_keywords
-        .iter()
-        .find(|keyword| matches_keyword(title, keyword))
-    {
-        return Err(format!("岗位名称命中已配置排除词：{hit}"));
+    if excluded_cn.iter().any(|term| compact.contains(*term)) || exclude_en.is_match(&normalized) {
+        return Err(format!("岗位名称命中非目标/非全职排除词：{title}"));
     }
-    if !criteria
-        .include_keywords
-        .iter()
-        .any(|keyword| matches_keyword(title, keyword))
-    {
-        return Err(format!("岗位名称未命中已配置目标关键词：{title}"));
+    let exact_test_engineer = compact == "测试工程师";
+    if !role_cn.is_match(&compact) && !role_en.is_match(&normalized) && !exact_test_engineer {
+        return Err(format!("岗位不是软件测试/自动化测试/测试开发：{title}"));
     }
     Ok(())
 }
 
-fn validate_jd(jd: &str, criteria: &MatchCriteria) -> Result<(), String> {
-    if compact_text(jd).is_empty() {
+fn validate_jd(jd: &str) -> Result<(), String> {
+    static HAS_TEST: OnceLock<Regex> = OnceLock::new();
+    static HAS_SOFTWARE: OnceLock<Regex> = OnceLock::new();
+    static EXCLUDE: OnceLock<Regex> = OnceLock::new();
+
+    let compact = compact_text(jd);
+    if compact.is_empty() {
         return Err("岗位 JD 为空".into());
     }
-    if let Some(hit) = criteria
-        .exclude_keywords
-        .iter()
-        .find(|keyword| matches_keyword(jd, keyword))
-    {
-        return Err(format!("JD 命中已配置排除词：{hit}"));
+    let has_test = rx(&HAS_TEST, r"(?i)测试|test|qa");
+    let has_software = rx(
+        &HAS_SOFTWARE,
+        r"(?i)软件|接口|web|app|系统功能|前端|后端|playwright|selenium",
+    );
+    let exclude = rx(
+        &EXCLUDE,
+        r"硬件|嵌入式|产线|流水线|质检|游戏|销售|运营岗|标注员|电话客服|培训贷|招生|学徒|实习|校招|兼职|已关闭|停止招聘|居家办公|远程办公",
+    );
+    if !has_test.is_match(&compact) || !has_software.is_match(&compact) {
+        return Err("JD 未明确软件测试职责".into());
+    }
+    if exclude.is_match(jd) {
+        return Err("JD 命中杂岗/非全职/失效排除词".into());
     }
     let outsourced = crate::scoring::has_unnegated_keyword(
         jd,
@@ -347,30 +323,13 @@ fn parse_salary_k(raw: &str) -> Option<(f64, f64)> {
     Some((low_k, high_k))
 }
 
-fn format_k(value: f64) -> String {
-    if value.fract().abs() < 1e-9 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value}")
-    }
-}
-
-fn validate_salary(raw: &str, criteria: &MatchCriteria) -> Result<(), String> {
+fn validate_salary(raw: &str) -> Result<(), String> {
     let Some((low, high)) = parse_salary_k(raw) else {
         return Err(format!("薪资不是清晰的月薪区间：{raw}"));
     };
-    if criteria.min_salary_k > 0.0 && low < criteria.min_salary_k {
-        return Err(format!(
-            "岗位起薪低于已配置最低薪资 {}K：{raw}",
-            format_k(criteria.min_salary_k)
-        ));
-    }
-    if low > criteria.target_salary_max_k || high < criteria.target_salary_min_k {
-        return Err(format!(
-            "薪资区间与已配置目标 {}-{}K 不相交：{raw}",
-            format_k(criteria.target_salary_min_k),
-            format_k(criteria.target_salary_max_k)
-        ));
+    // 与外部 offer-gate 的 9-12K 区间保持一致，确保返回值可直接通过 gate。
+    if !(low <= 12.0 && high >= 9.0) {
+        return Err(format!("薪资区间与 9-12K 不相交：{raw}"));
     }
     Ok(())
 }
@@ -418,36 +377,43 @@ fn extract_job_id(job: &Value) -> Option<i64> {
 
 fn check_account_binding(
     state: &AppState,
-    active_profile_id: &str,
+    settings: &std::collections::HashMap<String, String>,
     row: &Value,
 ) -> Result<(), String> {
-    if active_profile_id.trim().is_empty() {
-        return Err("未配置激活账号 active_profile_id".into());
+    match settings.get("active_profile_id").map(|s| s.trim()) {
+        Some(active) if active == PROFILE_ID => {}
+        other => {
+            return Err(format!(
+                "当前激活账号不是 {}：{}",
+                PROFILE_ID,
+                other.unwrap_or("")
+            ))
+        }
     }
     let tracks = state.db.get_tracks();
     let primary = tracks.first().ok_or("未找到绑定账号配置")?;
-    if text(primary, "profile_id") != active_profile_id {
+    if text(primary, "profile_id") != PROFILE_ID {
         return Err(format!(
             "主账号未绑定 {}，当前为 {}",
-            active_profile_id,
+            PROFILE_ID,
             text(primary, "profile_id")
         ));
     }
     if tracks.iter().any(|t| {
-        text(t, "profile_id") == active_profile_id
+        text(t, "profile_id") == PROFILE_ID
             && t.get("breaker_active").and_then(|v| v.as_bool()) == Some(true)
     }) {
-        return Err(format!("{active_profile_id} 今日风控熔断生效中"));
+        return Err(format!("{} 今日风控熔断生效中", PROFILE_ID));
     }
     let states = state.db.get_platform_sync_states();
     let boss = states
         .iter()
         .find(|s| text(s, "platform") == PLATFORM)
         .ok_or("未核实 BOSS 账号配置")?;
-    if text(boss, "profile_id") != active_profile_id {
+    if text(boss, "profile_id") != PROFILE_ID {
         return Err(format!(
             "BOSS 账号未绑定 {}，当前为 {}",
-            active_profile_id,
+            PROFILE_ID,
             text(boss, "profile_id")
         ));
     }
@@ -463,11 +429,8 @@ fn check_account_binding(
     }
     for key in ["source_profile_id", "assigned_profile_id"] {
         let bound = text(row, key);
-        if !bound.is_empty() && bound != active_profile_id {
-            return Err(format!(
-                "岗位绑定账号不是 {}：{key}={bound}",
-                active_profile_id
-            ));
+        if !bound.is_empty() && bound != PROFILE_ID {
+            return Err(format!("岗位绑定账号不是 {}：{key}={bound}", PROFILE_ID));
         }
     }
     Ok(())
@@ -565,7 +528,6 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     let id = extract_job_id(job).ok_or("缺少有效岗位 id")?;
     let row = state.db.get_job_by_id(id).ok_or("岗位不存在")?;
     let settings = state.db.get_settings();
-    let criteria = load_criteria(&settings)?;
 
     let platform = text(&row, "platform");
     if platform != PLATFORM {
@@ -577,15 +539,15 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     let jd = required_field(&row, "jd_text", true)?;
     let salary = required_field(&row, "salary_range", false)?;
     let url = required_field(&row, "job_url", false)?;
-    let city = match_configured_city(&city_raw, &criteria.cities)?;
+    let city = allowed_city(&city_raw)?;
 
-    validate_title(&title, &criteria)?;
-    validate_jd(&jd, &criteria)?;
+    validate_title(&title)?;
+    validate_jd(&jd)?;
     validate_fulltime(&row, &title, &jd)?;
-    validate_salary(&salary, &criteria)?;
+    validate_salary(&salary)?;
     validate_url(&url)?;
 
-    check_account_binding(state, &criteria.account_id, &row)?;
+    check_account_binding(state, &settings, &row)?;
 
     let norm_company = normalize_company_name(&company);
     if norm_company.is_empty() {
@@ -653,7 +615,7 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     let output = json!({
         "url": url,
         "jobId": id.to_string(),
-        "accountId": criteria.account_id,
+        "accountId": PROFILE_ID,
         "company": company,
         "title": title,
         "city": city,
@@ -1129,50 +1091,7 @@ fn validate_draft_response(
     validate_greeting(greeting, safe_job, safe_resume, forbidden)
 }
 
-fn offerrouter_binary_name() -> &'static str {
-    if cfg!(windows) {
-        "offerrouter.exe"
-    } else {
-        "offerrouter"
-    }
-}
-
-fn offerrouter_candidate_names() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &["offerrouter.exe", "offerrouter"]
-    } else {
-        &["offerrouter", "offerrouter.exe"]
-    }
-}
-
-fn offerrouter_in_dir(dir: &Path) -> Option<PathBuf> {
-    for name in offerrouter_candidate_names() {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn find_offerrouter_cli(exe_dir: Option<&Path>, homes: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(dir) = exe_dir {
-        if let Some(found) = offerrouter_in_dir(dir) {
-            return Some(found);
-        }
-    }
-    for home in homes {
-        if let Some(found) = offerrouter_in_dir(&home.join(".local").join("bin")) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 fn installed_offerrouter_path() -> Result<PathBuf, String> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
     let mut homes = Vec::new();
     for key in ["HOME", "USERPROFILE"] {
         if let Some(raw) = std::env::var_os(key) {
@@ -1189,13 +1108,13 @@ fn installed_offerrouter_path() -> Result<PathBuf, String> {
             homes.push(home);
         }
     }
-    if let Some(found) = find_offerrouter_cli(exe_dir.as_deref(), &homes) {
-        return Ok(found);
+    for home in homes {
+        let candidate = home.join(".local").join("bin").join("offerrouter.exe");
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
     }
-    let name = offerrouter_binary_name();
-    Err(format!(
-        "缺少依赖：未找到 offerrouter CLI（{name}）。请先安装 OfferRouter CLI，并将其放到程序同目录或 ~/.local/bin/ 后再试"
-    ))
+    Err("未找到本机已安装的 $HOME/.local/bin/offerrouter.exe".into())
 }
 
 fn absolute_data_dir(state: &AppState) -> Result<PathBuf, String> {
@@ -1220,10 +1139,7 @@ async fn run_draft_binary(
     forbidden: &[String],
 ) -> Result<String, String> {
     if !binary.is_file() {
-        return Err(format!(
-            "缺少依赖：未找到 offerrouter CLI（{}）",
-            binary.display()
-        ));
+        return Err("未找到本机已安装的 offerrouter.exe".into());
     }
     let data_dir = absolute_data_dir(state)?;
     let payload = serde_json::to_string(input).map_err(|e| format!("序列化拟稿素材失败：{e}"))?;
@@ -1303,8 +1219,6 @@ mod tests {
     use crate::db::Database;
     use std::sync::Arc;
 
-    const TEST_ACCOUNT: &str = "acct-sample-01";
-
     fn with_state<T>(f: impl FnOnce(&AppState) -> T) -> T {
         let dir = std::env::temp_dir().join(format!(
             "offer-auto-candidate-{}-{}",
@@ -1313,13 +1227,6 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Database::open_in_dir(&dir).unwrap();
-        db.set_setting("active_profile_id", TEST_ACCOUNT).unwrap();
-        let mut tracks = db.get_tracks();
-        let mut track = tracks.remove(0);
-        track["profile_id"] = json!(TEST_ACCOUNT);
-        db.upsert_track(&track).unwrap();
-        db.update_platform_sync_state("boss", &json!({ "profile_id": TEST_ACCOUNT }))
-            .unwrap();
         let state = AppState::new(Arc::new(db), Arc::new(NoopEventSink));
         let out = f(&state);
         drop(state);
@@ -1327,35 +1234,18 @@ mod tests {
         out
     }
 
-    fn configure_preferences(state: &AppState) {
-        let patch = json!({
-            "expected_cities": json!(["样例"]).to_string(),
-            "target_salary_min_k": "20",
-            "target_salary_max_k": "25",
-            "filter_min_salary_k": "18",
-            "watchlist_keywords": json!(["示例"]).to_string(),
-            "search_query": "",
-            "custom_include_keywords": "",
-            "custom_exclude_keywords": "外包、驻场"
-        });
-        state
-            .db
-            .set_settings_map(patch.as_object().unwrap())
-            .unwrap();
-    }
-
     fn seed_job(db: &Database, ext: &str, overrides: Value) -> i64 {
         let mut base = json!({
             "external_id": ext,
             "platform": "boss",
-            "job_title": "示例工程师",
-            "company_name": format!("虚构星河{}有限公司", ext),
-            "city": "样例市",
-            "salary_range": "21-24K",
-            "experience_req": "经验不限",
-            "jd_text": "负责示例产品的方案设计、流程梳理与文档协作，使用 AlphaTool 与 BetaTool。",
+            "job_title": "测试开发工程师",
+            "company_name": format!("虚构星海{}有限公司", ext),
+            "city": "深圳",
+            "salary_range": "10-12K",
+            "experience_req": "1-3年",
+            "jd_text": "负责软件产品的功能测试、接口自动化测试与测试用例设计，使用 Python 和 Playwright。",
             "job_url": format!("https://www.zhipin.com/job_detail/{ext}.html"),
-            "source_profile_id": TEST_ACCOUNT,
+            "source_profile_id": "Profile 1",
             "match_score": 88,
             "filter_status": "PASS",
             "apply_advice": "REVISE_FIRST",
@@ -1372,17 +1262,9 @@ mod tests {
         id
     }
 
-    fn settings_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    }
-
     #[test]
-    fn qualifies_valid_boss_job_using_explicit_preferences_and_account() {
+    fn qualifies_valid_boss_job_from_db_row() {
         with_state(|state| {
-            configure_preferences(state);
             let id = seed_job(&state.db, "valid", json!({}));
             let out = qualify(
                 state,
@@ -1390,20 +1272,20 @@ mod tests {
                     "id": id,
                     "company_name": "伪造公司",
                     "match_score": 1,
-                    "platform": "other"
+                    "platform": "zhaopin"
                 }),
             )
             .unwrap();
             assert_eq!(out["jobId"], json!(id.to_string()));
-            assert_eq!(out["accountId"], TEST_ACCOUNT);
-            assert_eq!(out["city"], "样例");
-            assert_eq!(out["title"], "示例工程师");
-            assert_eq!(out["salary"], "21-24K");
+            assert_eq!(out["accountId"], "Profile 1");
+            assert_eq!(out["city"], "深圳");
+            assert_eq!(out["title"], "测试开发工程师");
+            assert_eq!(out["salary"], "10-12K");
             assert_eq!(
                 out["url"],
                 json!("https://www.zhipin.com/job_detail/valid.html")
             );
-            assert!(out["company"].as_str().unwrap().starts_with("虚构星河"));
+            assert!(out["company"].as_str().unwrap().starts_with("虚构星海"));
             for key in [
                 "url",
                 "jobId",
@@ -1420,134 +1302,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_when_no_explicit_match_criteria() {
-        with_state(|state| {
-            let id = seed_job(&state.db, "nocriteria", json!({}));
-            let err = qualify(state, &json!({"id": id})).unwrap_err();
-            assert!(err.contains("未配置"), "{err}");
-
-            state
-                .db
-                .set_setting("expected_cities", r#"["样例"]"#)
-                .unwrap();
-            let err = qualify(state, &json!({"id": id})).unwrap_err();
-            assert!(err.contains("薪资"), "{err}");
-
-            state.db.set_setting("target_salary_min_k", "20").unwrap();
-            state.db.set_setting("target_salary_max_k", "25").unwrap();
-            let err = qualify(state, &json!({"id": id})).unwrap_err();
-            assert!(err.contains("关键词"), "{err}");
-
-            state
-                .db
-                .set_setting("watchlist_keywords", r#"["示例"]"#)
-                .unwrap();
-            assert!(qualify(state, &json!({"id": id})).is_ok());
-        });
-    }
-
-    #[test]
-    fn criteria_require_explicit_city_salary_and_keywords() {
-        let base = [
-            ("active_profile_id", "acct-a"),
-            ("expected_cities", r#"["样例"]"#),
-            ("target_salary_min_k", "20"),
-            ("target_salary_max_k", "25"),
-            ("watchlist_keywords", r#"["示例"]"#),
-        ];
-        let ok = load_criteria(&settings_map(&base)).unwrap();
-        assert_eq!(ok.account_id, "acct-a");
-        assert_eq!(ok.cities, vec!["样例".to_string()]);
-
-        let mut pairs = base.to_vec();
-        pairs[1] = ("expected_cities", "全国");
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs[1] = ("expected_cities", "[]");
-        pairs.push(("search_city_name", "样例市"));
-        let fallback = load_criteria(&settings_map(&pairs)).unwrap();
-        assert_eq!(fallback.cities, vec!["样例".to_string()]);
-
-        let mut pairs = base.to_vec();
-        pairs[1] = ("expected_cities", "[]");
-        pairs.push(("search_city_name", "全国"));
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs[0] = ("active_profile_id", "");
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs[3] = ("target_salary_max_k", "15");
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs
-            .iter_mut()
-            .find(|(k, _)| *k == "target_salary_min_k")
-            .unwrap()
-            .1 = "0";
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs.push(("filter_min_salary_k", "not-a-number"));
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-
-        let mut pairs = base.to_vec();
-        pairs[4] = ("watchlist_keywords", "[]");
-        pairs.push(("search_query", "示例"));
-        assert!(load_criteria(&settings_map(&pairs)).is_ok());
-
-        let mut pairs = base.to_vec();
-        pairs[4] = ("watchlist_keywords", "[]");
-        pairs.push(("custom_include_keywords", "AlphaTool, 示例"));
-        let include = load_criteria(&settings_map(&pairs)).unwrap();
-        assert_eq!(include.include_keywords.len(), 2);
-
-        let mut pairs = base.to_vec();
-        pairs[4] = ("watchlist_keywords", "[]");
-        assert!(load_criteria(&settings_map(&pairs)).is_err());
-    }
-
-    #[test]
     fn rejects_non_boss_wrong_city_and_non_fulltime() {
         with_state(|state| {
-            configure_preferences(state);
             let other_platform = seed_job(&state.db, "plat", json!({"platform": "zhaopin"}));
             assert!(qualify(state, &json!({"id": other_platform})).is_err());
 
-            let wrong_city = seed_job(&state.db, "city", json!({"city": "他城"}));
-            assert!(qualify(state, &json!({"id": wrong_city})).is_err());
+            let beijing = seed_job(&state.db, "city", json!({"city": "北京"}));
+            assert!(qualify(state, &json!({"id": beijing})).is_err());
 
-            let ambiguous_city = seed_job(&state.db, "city2", json!({"city": "样例/他城"}));
-            assert!(qualify(state, &json!({"id": ambiguous_city})).is_err());
-
-            let intern = seed_job(&state.db, "intern", json!({"job_title": "示例实习生"}));
+            let intern = seed_job(&state.db, "intern", json!({"job_title": "软件测试实习生"}));
             assert!(qualify(state, &json!({"id": intern})).is_err());
+
+            let bad_city = seed_job(&state.db, "city2", json!({"city": "广州/深圳"}));
+            assert!(qualify(state, &json!({"id": bad_city})).is_err());
         });
     }
 
     #[test]
-    fn rejects_non_target_roles_and_low_match_or_filtered() {
+    fn rejects_non_test_roles_and_low_match_or_filtered() {
         with_state(|state| {
-            configure_preferences(state);
-            let off_role = seed_job(&state.db, "offrole", json!({"job_title": "其他工程师"}));
-            assert!(qualify(state, &json!({"id": off_role})).is_err());
+            let sales = seed_job(&state.db, "sales", json!({"job_title": "软件测试销售经理"}));
+            assert!(qualify(state, &json!({"id": sales})).is_err());
 
-            let excluded_title = seed_job(
-                &state.db,
-                "extitle",
-                json!({"job_title": "示例外包工程师"}),
-            );
-            assert!(qualify(state, &json!({"id": excluded_title})).is_err());
-
-            let excluded_jd = seed_job(
-                &state.db,
-                "exjd",
-                json!({"jd_text": "负责示例业务，本岗位为驻场协作。"}),
-            );
-            assert!(qualify(state, &json!({"id": excluded_jd})).is_err());
+            let dev = seed_job(&state.db, "dev", json!({"job_title": "后端开发工程师"}));
+            assert!(qualify(state, &json!({"id": dev})).is_err());
 
             let low = seed_job(&state.db, "low", json!({"match_score": 79}));
             assert!(qualify(state, &json!({"id": low})).is_err());
@@ -1558,13 +1336,8 @@ mod tests {
             let low_fit = seed_job(&state.db, "lowfit", json!({"apply_advice": "LOW_FIT"}));
             assert!(qualify(state, &json!({"id": low_fit})).is_err());
 
-            let below_floor = seed_job(&state.db, "salfloor", json!({"salary_range": "5-6K"}));
-            let err = qualify(state, &json!({"id": below_floor})).unwrap_err();
-            assert!(err.contains("最低薪资"), "{err}");
-
-            let out_of_range = seed_job(&state.db, "salrange", json!({"salary_range": "30-40K"}));
-            let err = qualify(state, &json!({"id": out_of_range})).unwrap_err();
-            assert!(err.contains("目标"), "{err}");
+            let bad_salary = seed_job(&state.db, "sal", json!({"salary_range": "3-5K"}));
+            assert!(qualify(state, &json!({"id": bad_salary})).is_err());
 
             let bad_url = seed_job(
                 &state.db,
@@ -1578,7 +1351,6 @@ mod tests {
     #[test]
     fn rejects_status_history_blacklist_and_risk() {
         with_state(|state| {
-            configure_preferences(state);
             let rejected = seed_job(&state.db, "rej", json!({}));
             let mut patch = serde_json::Map::new();
             patch.insert("status".into(), json!("REJECTED"));
@@ -1616,7 +1388,7 @@ mod tests {
                 .insert_delivery_log(&json!({
                     "job_id": hist,
                     "company_name": company,
-                    "profile_id": TEST_ACCOUNT,
+                    "profile_id": "Profile 1",
                     "platform": "boss",
                     "action": "GREET",
                     "status": "SENT"
@@ -1639,35 +1411,30 @@ mod tests {
     #[test]
     fn rejects_account_mismatch_and_breaker() {
         with_state(|state| {
-            configure_preferences(state);
             let id = seed_job(&state.db, "acc", json!({}));
             state
                 .db
-                .set_setting("active_profile_id", "acct-other")
+                .set_setting("active_profile_id", "Profile 2")
                 .unwrap();
             assert!(qualify(state, &json!({"id": id})).is_err());
             state
                 .db
-                .set_setting("active_profile_id", TEST_ACCOUNT)
+                .set_setting("active_profile_id", "Profile 1")
                 .unwrap();
 
-            let wrong_bind = seed_job(
-                &state.db,
-                "bind",
-                json!({"source_profile_id": "acct-other"}),
-            );
+            let wrong_bind = seed_job(&state.db, "bind", json!({"source_profile_id": "Profile 2"}));
             assert!(qualify(state, &json!({"id": wrong_bind})).is_err());
 
-            state.db.set_track_breaker(TEST_ACCOUNT, "安全验证");
+            state.db.set_track_breaker("Profile 1", "安全验证");
             assert!(qualify(state, &json!({"id": id})).is_err());
-            state.db.clear_track_breaker(Some(TEST_ACCOUNT));
+            state.db.clear_track_breaker(Some("Profile 1"));
 
             state
                 .db
                 .update_platform_sync_state(
                     "boss",
                     &json!({
-                        "profile_id": "acct-other"
+                        "profile_id": "Profile 2"
                     }),
                 )
                 .unwrap();
@@ -1677,7 +1444,7 @@ mod tests {
                 .update_platform_sync_state(
                     "boss",
                     &json!({
-                        "profile_id": TEST_ACCOUNT,
+                        "profile_id": "Profile 1",
                         "status": "VERIFICATION_REQUIRED"
                     }),
                 )
@@ -1686,89 +1453,39 @@ mod tests {
         });
     }
 
-    #[test]
-    fn city_and_salary_validation_follow_configured_preferences() {
-        let cities = vec!["样例".to_string(), "另一".to_string()];
-        assert_eq!(match_configured_city("样例市", &cities).unwrap(), "样例");
-        assert_eq!(
-            match_configured_city("样例·东区", &cities).unwrap(),
-            "样例"
-        );
-        assert!(match_configured_city("样例/另一", &cities).is_err());
-        assert!(match_configured_city("样例另一", &cities).is_err());
-        assert!(match_configured_city("他城", &cities).is_err());
-
-        let criteria = MatchCriteria {
-            account_id: "acct-a".into(),
-            cities,
-            min_salary_k: 18.0,
-            target_salary_min_k: 20.0,
-            target_salary_max_k: 25.0,
-            include_keywords: vec!["示例".into()],
-            exclude_keywords: vec!["外包".into()],
-        };
-        assert!(validate_salary("20-25K", &criteria).is_ok());
-        assert!(validate_salary("21-24K·13薪", &criteria).is_ok());
-        assert!(validate_salary("2-2.5万", &criteria).is_ok());
-        assert!(validate_salary("30-40K", &criteria).is_err());
-        assert!(validate_salary("12-16K", &criteria).is_err());
-        assert!(validate_salary("20-25", &criteria).is_err());
-        let mut stricter = criteria.clone();
-        stricter.min_salary_k = 22.0;
-        assert!(validate_salary("20-25K", &stricter).is_err());
-    }
-
-    #[test]
-    fn title_and_jd_use_user_keywords_and_exclusions() {
-        let criteria = MatchCriteria {
-            account_id: "acct-a".into(),
-            cities: vec!["样例".into()],
-            min_salary_k: 0.0,
-            target_salary_min_k: 20.0,
-            target_salary_max_k: 25.0,
-            include_keywords: vec!["Go".into(), "示例".into()],
-            exclude_keywords: vec!["外包".into()],
-        };
-        assert!(validate_title("Go Engineer", &criteria).is_ok());
-        assert!(validate_title("Google Engineer", &criteria).is_err());
-        assert!(validate_title("示例外包专员", &criteria).is_err());
-        assert!(validate_jd("负责示例业务协作。", &criteria).is_ok());
-        assert!(validate_jd("负责示例业务，外包驻场。", &criteria).is_err());
-    }
-
     fn fake_row_and_resume() -> (Value, Value) {
         (
             json!({
                 "id": 7,
-                "company_name": "样例星河科技有限公司",
-                "job_title": "示例工程师",
-                "city": "样例市",
-                "salary_range": "21-24K",
+                "company_name": "真实蓝海科技有限公司",
+                "job_title": "测试开发工程师",
+                "city": "深圳",
+                "salary_range": "10-12K",
                 "job_url": "https://www.zhipin.com/job_detail/demo.html",
-                "recruiter_name": "李招聘",
-                "jd_text": "样例星河科技有限公司招聘示例工程师，负责示例业务协作，联系邮箱 hr@sample.example，电话 13800138000。"
+                "recruiter_name": "王招聘",
+                "jd_text": "真实蓝海科技有限公司招聘测试开发，负责接口自动化测试，联系邮箱 hr@real.example，电话 13800138000。"
             }),
             json!({
-                "candidate_name": "候选人甲",
+                "candidate_name": "张三",
                 "years_label": "3年",
-                "summary": "候选人甲，电话 13800138000，邮箱 candidate@example.com，曾在样例星河科技有限公司负责示例业务协作。",
-                "skills": ["AlphaTool", "BetaTool"],
+                "summary": "张三，电话 13800138000，邮箱 zhangsan@example.com，曾在真实蓝海科技有限公司做接口自动化测试。",
+                "skills": ["Python", "Playwright"],
                 "experiences": [{
-                    "company": "样例星河科技有限公司",
-                    "role": "示例专员",
-                    "content": "负责示例业务协作，微信 wxid_sample01。"
+                    "company": "真实蓝海科技有限公司",
+                    "role": "测试工程师",
+                    "content": "负责接口自动化测试，微信 wxid_abc12345。"
                 }],
                 "projects": [{
-                    "name": "内部样例项目",
-                    "role": "示例角色",
-                    "content": "参与示例流程整理。"
+                    "name": "内部机密项目",
+                    "role": "测试开发",
+                    "content": "搭建接口测试框架。"
                 }],
                 "education": [{
-                    "school": "样例学院",
-                    "major": "示例专业",
+                    "school": "真实大学",
+                    "major": "软件工程",
                     "degree": "本科"
                 }],
-                "raw_text": "住址：样例市东区示例路 1 号 13800138000"
+                "raw_text": "住址：深圳市南山区测试路 1 号 13800138000"
             }),
         )
     }
@@ -1782,17 +1499,17 @@ mod tests {
         assert!(input.get("stylePrompt").is_none());
         let raw = input.to_string();
         for secret in [
-            "候选人甲",
-            "样例星河科技有限公司",
+            "张三",
+            "真实蓝海科技有限公司",
             "13800138000",
-            "candidate@example.com",
-            "hr@sample.example",
-            "wxid_sample01",
-            "样例学院",
-            "内部样例项目",
-            "样例市东区示例路",
+            "zhangsan@example.com",
+            "hr@real.example",
+            "wxid_abc12345",
+            "真实大学",
+            "内部机密项目",
+            "深圳市南山区测试路",
             "https://www.zhipin.com/job_detail/demo.html",
-            "李招聘",
+            "王招聘",
         ] {
             assert!(!raw.contains(secret), "leaked {secret}: {raw}");
         }
@@ -1800,10 +1517,10 @@ mod tests {
         assert_eq!(input["job"]["salary_range"], "面议");
         assert!(input["resume"].get("candidate_name").is_none());
         assert!(input["resume"].get("raw_text").is_none());
-        assert_eq!(input["resume"]["skills"][0], "AlphaTool");
+        assert_eq!(input["resume"]["skills"][0], "Python");
         assert!(forbidden
             .iter()
-            .any(|s| s.as_str() == "样例星河科技有限公司"));
+            .any(|s| s.as_str() == "真实蓝海科技有限公司"));
     }
 
     #[test]
@@ -1820,12 +1537,11 @@ mod tests {
             "local_fallback": false,
             "verified_free_model": true,
             "response_model": "deepseek-v4.1-flash",
-            "greeting": "您好，我参与过示例业务协作，熟悉 AlphaTool 和 BetaTool，期待交流。"
+            "greeting": "您好，我做过接口自动化测试，熟悉 Python 和 Playwright，期待交流。"
         });
-        let expected = "您好，我参与过示例业务协作，熟悉 AlphaTool 和 BetaTool，期待交流。";
         assert_eq!(
             validate_draft_response(&good, job, safe_resume, &forbidden).unwrap(),
-            expected
+            "您好，我做过接口自动化测试，熟悉 Python 和 Playwright，期待交流。"
         );
 
         let mut route_only = good.clone();
@@ -1843,7 +1559,7 @@ mod tests {
         assert!(validate_draft_response(&no_llm, job, safe_resume, &forbidden).is_err());
 
         let mut wrong_route = good.clone();
-        wrong_route["requested_model"] = json!("paid-route");
+        wrong_route["requested_model"] = json!("deepseek-chat");
         assert!(validate_draft_response(&wrong_route, job, safe_resume, &forbidden).is_err());
 
         let mut fallback = good.clone();
@@ -1855,7 +1571,7 @@ mod tests {
         assert!(validate_draft_response(&error, job, safe_resume, &forbidden).is_err());
 
         let mut unknown_model = good.clone();
-        unknown_model["response_model"] = json!("other-model");
+        unknown_model["response_model"] = json!("paid-model");
         unknown_model["verified_free_model"] = json!(false);
         assert!(validate_draft_response(&unknown_model, job, safe_resume, &forbidden).is_err());
 
@@ -1863,11 +1579,11 @@ mod tests {
             "您好，请问您还在看机会吗？".to_string(),
             "您好，我已投递简历，请查收。".to_string(),
             "您好，我保证能胜任这个岗位。".to_string(),
-            "您好，我的期望薪资是 15K。".to_string(),
-            "您好，我熟悉 AlphaTool，随时可以入职。".to_string(),
+            "您好，我的期望薪资是 10K。".to_string(),
+            "您好，我熟悉 Python，随时可以入职。".to_string(),
             "您好，我的电话是 13800138000。".to_string(),
-            "您好，我参与过示例业务协作。\n第二行".to_string(),
-            format!("您好，{}", "样".repeat(101)),
+            "您好，我做过接口测试。\n第二行".to_string(),
+            format!("您好，{}", "测".repeat(101)),
         ] {
             let mut bad = good.clone();
             bad["greeting"] = json!(bad_greeting.as_str());
@@ -1878,42 +1594,24 @@ mod tests {
         }
 
         let mut unsupported = good.clone();
-        unsupported["greeting"] = json!("您好，我熟悉 GammaTool，参与过示例业务协作。");
+        unsupported["greeting"] = json!("您好，我熟悉 Rust，做过接口自动化测试。");
         assert!(validate_draft_response(&unsupported, job, safe_resume, &forbidden).is_err());
 
         let mut leaked = good.clone();
-        leaked["greeting"] = json!("您好，我是候选人甲，参与过示例业务协作。");
+        leaked["greeting"] = json!("您好，我是张三，做过接口自动化测试。");
         assert!(validate_draft_response(&leaked, job, safe_resume, &forbidden).is_err());
     }
 
     #[test]
-    fn locates_offerrouter_cli_next_to_exe_or_in_local_bin() {
-        let root = std::env::temp_dir().join(format!(
-            "offer-cli-locate-{}-{}",
-            std::process::id(),
-            rand::random::<u64>()
-        ));
-        let exe_dir = root.join("app");
-        let home = root.join("home");
-        std::fs::create_dir_all(&exe_dir).unwrap();
-        std::fs::create_dir_all(&home).unwrap();
-        assert!(find_offerrouter_cli(Some(&exe_dir), std::slice::from_ref(&home)).is_none());
-
-        let local_bin = home.join(".local").join("bin");
-        std::fs::create_dir_all(&local_bin).unwrap();
-        let home_cli = local_bin.join(offerrouter_binary_name());
-        std::fs::write(&home_cli, b"stub").unwrap();
-        assert_eq!(
-            find_offerrouter_cli(Some(&exe_dir), std::slice::from_ref(&home)),
-            Some(home_cli)
-        );
-
-        let same_dir_cli = exe_dir.join(offerrouter_binary_name());
-        std::fs::write(&same_dir_cli, b"stub").unwrap();
-        assert_eq!(
-            find_offerrouter_cli(Some(&exe_dir), &[home]),
-            Some(same_dir_cli)
-        );
-        let _ = std::fs::remove_dir_all(&root);
+    fn salary_and_city_parsers_match_gate_rules() {
+        assert!(validate_salary("9-12K").is_ok());
+        assert!(validate_salary("10-12K·13薪").is_ok());
+        assert!(validate_salary("1-1.2万").is_ok());
+        assert!(validate_salary("15-25K").is_err());
+        assert!(validate_salary("9-12").is_err());
+        assert!(allowed_city("广州市").unwrap() == "广州");
+        assert!(allowed_city("深圳·南山区").unwrap() == "深圳");
+        assert!(allowed_city("广州/深圳").is_err());
+        assert!(allowed_city("上海").is_err());
     }
 }

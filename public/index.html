@@ -18,6 +18,9 @@
   <title>OfferRouter · 通用智能求职与沟通助手</title>
   <link rel="icon" type="image/png" href="/logo.png">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/job-focus.css">
+  <link rel="stylesheet" href="/patrol-review.css">
+  <link rel="stylesheet" href="/chat-review.css">
 </head>
 <body>
   <div class="desktop-frame">
@@ -179,15 +182,21 @@
         </header>
 
         <div id="auto-greet-panel" class="auto-greet-panel" hidden role="status" aria-live="polite">
-          <div class="auto-greet-head">
+          <div id="auto-greet-head" class="auto-greet-head">
             <strong data-i18n="autoGreet.title">本轮自动首招呼</strong>
             <span id="auto-greet-status" class="auto-greet-status"></span>
             <div class="auto-greet-actions">
-              <button type="button" id="btn-auto-greet-skip" class="btn btn-secondary btn-xs" title="跳过本轮自动首招呼" data-i18n="autoGreet.skip">跳过</button>
-              <button type="button" id="btn-auto-greet-stop" class="btn btn-danger btn-xs" data-i18n="autoGreet.stop">停止</button>
+              <button type="button" id="btn-auto-greet-stop" class="btn btn-danger btn-xs" title="停止本轮自动首招呼（不再处理本轮剩余岗位）" data-i18n-title="autoGreet.stopTitle" data-i18n="autoGreet.stop">停止本轮</button>
             </div>
           </div>
           <div id="auto-greet-logs" class="auto-greet-logs"></div>
+          <div id="auto-greet-result" class="auto-greet-result" hidden role="status" aria-live="polite">
+            <div class="auto-greet-result-main">
+              <strong data-i18n="autoGreet.resultTitle">本轮快采结果</strong>
+              <span id="auto-greet-result-text" class="auto-greet-result-text"></span>
+            </div>
+            <button type="button" id="btn-auto-greet-result-close" class="btn btn-ghost btn-xs auto-greet-result-close" title="收起本轮结果，下一轮重新显示" data-i18n-title="autoGreet.resultCloseTitle" aria-label="收起本轮结果" data-i18n-aria="autoGreet.resultCloseAria">×</button>
+          </div>
         </div>
 
         <!-- 抽屉 1：巡检配置（紧凑版：常规巡检 / 单词快采 顶部切换） -->
@@ -307,6 +316,18 @@
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="greet-label" data-i18n="autoGreet.optLabel">本次首招呼</span>
                 <span class="greet-note" id="scrape-greet-note">默认关</span>
+              </label>
+              <label class="auto-greet-opt greet-toggle auto-greet-image-first" id="patrol-image-first-wrap" for="patrol-image-first" title="先发图片简历再发文字（仅本轮，默认关；未上传图片简历时不可用）" data-i18n-title="autoGreet.imageFirstOpt">
+                <input type="checkbox" id="patrol-image-first" disabled>
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="greet-label" data-i18n="autoGreet.imageFirstLabel">先发图片再发文字</span>
+                <span class="greet-note greet-file" id="patrol-image-first-note">未上传</span>
+              </label>
+              <label class="auto-greet-opt greet-toggle auto-greet-image-first" id="scrape-image-first-wrap" for="scrape-image-first" title="先发图片简历再发文字（仅本轮，默认关；未上传图片简历时不可用）" data-i18n-title="autoGreet.imageFirstOpt" hidden>
+                <input type="checkbox" id="scrape-image-first" disabled>
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="greet-label" data-i18n="autoGreet.imageFirstLabel">先发图片再发文字</span>
+                <span class="greet-note greet-file" id="scrape-image-first-note">未上传</span>
               </label>
               <button type="button" id="btn-patrol-run-drawer" class="btn btn-primary btn-xs" data-i18n="patrol.runBtn">按此配置开始巡检</button>
               <button type="button" id="btn-scrape" class="btn btn-primary btn-xs" data-i18n="autoGreet.searchBtn" hidden>开始单词快采</button>
@@ -506,6 +527,7 @@
             <p class="muted" data-i18n="deliv.headerDesc">统一归集 Boss / 智联 / 51job / 牛客 / 163邮箱 的投递进展、HR 回复与草稿状态，并支持跨平台公司防重复拦截。</p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <span id="email-summary-status" class="muted" style="font-size:12px;" hidden></span>
             <button type="button" id="btn-sync-all-platforms" class="btn btn-boss btn-sm" data-i18n="deliv.syncAll">同步全部平台</button>
             <button type="button" id="btn-sync-boss-chats" class="btn btn-primary btn-sm" data-i18n="deliv.syncBoss">仅同步 Boss</button>
             <button type="button" class="btn btn-secondary btn-sm" data-export-json data-i18n="deliv.export">导出备份 JSON</button>
@@ -515,6 +537,51 @@
         <div id="platform-health-strip" class="platform-health-strip" hidden></div>
 
         <div id="delivery-todo-strip" class="alert-strip alert-info" hidden></div>
+
+        <section class="chat-review-shell" id="chat-review-shell" data-mobile-pane="list" aria-label="沟通跟进">
+          <section class="cr-list-panel" id="cr-list-panel" aria-label="会话列表">
+            <header class="cr-list-head">
+              <div class="cr-list-title"><h1>沟通跟进</h1><span class="cr-count-pill" id="cr-total-pill">0 个会话</span></div>
+            </header>
+            <div class="cr-filter-zone">
+              <div class="cr-scope-switch" role="group" aria-label="会话范围">
+                <button type="button" class="cr-scope-btn" id="cr-scope-batch" data-cr-scope="batch" aria-pressed="false">本批 <span class="cr-scope-count" id="cr-scope-batch-count">0</span></button>
+                <button type="button" class="cr-scope-btn active" id="cr-scope-all" data-cr-scope="all" aria-pressed="true">全部历史 <span class="cr-scope-count" id="cr-scope-all-count">0</span></button>
+              </div>
+              <div class="cr-search-row">
+                <div class="cr-search-box">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+                  <input type="search" id="cr-search" placeholder="搜公司 / 岗位 / 消息" aria-label="搜索公司、岗位或聊天消息" autocomplete="off">
+                  <button type="button" class="cr-search-clear" id="cr-search-clear" data-cr-clear-search aria-label="清空搜索" hidden>×</button>
+                </div>
+                <button type="button" class="cr-need-toggle" id="cr-needs-toggle" data-cr-toggle-needs aria-pressed="false" title="只看 HR 最新消息、等待我回复的会话">
+                  <span class="cr-need-dot" aria-hidden="true"></span>待回复 <span class="cr-need-count" id="cr-need-count">0</span>
+                </button>
+                <button type="button" class="cr-need-toggle cr-ai-toggle" id="cr-ai-toggle" data-cr-toggle-ai aria-pressed="false" title="AI 待回复：本地规则判断 HR 最新消息仍需回复的会话，不代表真实模型判断">
+                  <span class="cr-ai-spark" aria-hidden="true">✦</span>AI待回复 <span class="cr-need-count" id="cr-ai-need-count">0</span>
+                </button>
+              </div>
+              <div class="cr-select-row">
+                <select id="cr-platform-filter" aria-label="按平台筛选会话"></select>
+                <select id="cr-time-filter" aria-label="按最后消息时间筛选会话">
+                  <option value="all">全部时间</option>
+                  <option value="today">今天</option>
+                  <option value="d3">近 3 天</option>
+                  <option value="d7">近 7 天</option>
+                  <option value="older">7 天前</option>
+                </select>
+              </div>
+              <div class="cr-result-row">
+                <span id="cr-result-meta">按最新消息倒序 · 0 个会话</span>
+                <button type="button" class="cr-link-btn" id="cr-reset-filters" data-cr-reset-filters hidden>清空筛选</button>
+              </div>
+            </div>
+            <div class="cr-conv-list" id="cr-conv-list" role="listbox" aria-label="沟通会话列表"></div>
+          </section>
+          <section class="cr-thread-panel" id="cr-thread-panel" aria-label="会话详情">
+            <div class="cr-thread-content" id="cr-thread-content"></div>
+          </section>
+        </section>
 
         <div id="delivery-kpi-strip" class="funnel-grid" style="margin-bottom:14px;"></div>
 
@@ -991,6 +1058,56 @@
                   </label>
                 </div>
               </details>
+            </section>
+
+            <section class="surface-box" id="email-notify-card">
+              <div class="settings-box-head">
+                <div class="settings-box-title">
+                  <h3 data-i18n="settings.email.title">5. 邮件通知（163 SMTP SSL 465）</h3>
+                  <span id="email-notify-badge" class="zone-tag zone-SKIP">已关闭</span>
+                </div>
+                <span id="email-notify-last-status" class="muted" data-i18n="settings.email.lastStatusEmpty">最近发送：暂无</span>
+              </div>
+              <p class="muted" data-i18n="settings.email.desc">固定使用 163 邮箱 SMTP SSL 465 发信；授权码仅在本机用 Windows DPAPI 当前用户加密保存，不回显、不写入日志、SQLite 或明文配置。</p>
+              <div class="form-grid settings-form-grid">
+                <label class="field">
+                  <span data-i18n="settings.email.enabled">邮件通知总开关</span>
+                  <select name="email_notify_enabled" id="settings-email-enabled">
+                    <option value="true" data-i18n="settings.email.enabledOn">开启</option>
+                    <option value="false" data-i18n="settings.email.enabledOff">关闭（停止定时汇总与发送）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span data-i18n="settings.email.transport">发信通道（固定）</span>
+                  <input type="text" id="settings-email-transport" value="smtp.163.com · SSL 465" readonly disabled>
+                </label>
+                <label class="field">
+                  <span data-i18n="settings.email.user">发件邮箱（163 账号）</span>
+                  <input type="email" name="email_smtp_user" id="settings-email-user" placeholder="发件邮箱地址" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span data-i18n="settings.email.to">收件邮箱（Gmail，多个用逗号分隔）</span>
+                  <input type="text" name="email_smtp_to" id="settings-email-to" placeholder="recipient@example.invalid" autocomplete="off">
+                </label>
+                <label class="field">
+                  <span data-i18n="settings.email.interval">普通回复合并间隔（分钟，默认 30）</span>
+                  <input type="number" name="email_ordinary_interval_min" id="settings-email-interval" min="1" max="1440" step="1" value="30">
+                </label>
+                <label class="field">
+                  <span data-i18n="settings.email.dailyTime">每日汇总时间（默认 21:30）</span>
+                  <input type="time" name="email_daily_time" id="settings-email-daily-time" value="21:30">
+                </label>
+                <label class="field field-full">
+                  <span data-i18n="settings.email.secret">163 客户端授权码（仅本机加密保存/更换）</span>
+                  <div class="range-inline">
+                    <input type="password" id="email-smtp-secret-input" placeholder="输入或更换授权码（保存后立即清空）" data-i18n-placeholder="settings.email.secretPlaceholder" autocomplete="new-password" spellcheck="false" maxlength="512" style="flex:1;min-width:0;">
+                    <button type="button" id="btn-save-email-secret" class="btn btn-secondary btn-xs" data-i18n="settings.email.saveSecret">保存/更换授权码</button>
+                    <button type="button" id="btn-test-email" class="btn btn-primary btn-xs" data-i18n="settings.email.testBtn">发送测试邮件</button>
+                  </div>
+                  <span id="email-secret-status" class="muted" data-i18n="settings.email.secretMissing">授权码未保存</span>
+                </label>
+              </div>
+              <div id="email-notify-status" class="stack-sm" style="margin-top:10px;" aria-live="polite"></div>
             </section>
 
             <div class="form-actions settings-save-bar">

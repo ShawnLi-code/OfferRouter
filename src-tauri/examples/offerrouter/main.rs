@@ -99,7 +99,7 @@ fn catalog() -> Vec<Tool> {
         .collect();
     tools.push(draft::tool());
     tools.push(Tool{name:"chat_batch",method:"LOCAL",route:"",mode:"act",info:json!({
-        "name":"chat_batch","description":"五平台批次，默认预览。对话层授权后传 execute=true。保留账号、简历、历史及平台风险核验，异常停止。",
+        "name":"chat_batch","description":"五平台批次，默认预览。对话层授权后传 execute=true。保留账号、简历、历史及平台风险核验，异常停止。离线核对原投递结果用 recover-incoming / recover-unavailable 子命令。",
         "inputSchema":{"type":"object","required":["plan"],"additionalProperties":false,"properties":{"plan":{"type":"object","description":"profileId=已核实浏览器配置, accountId=账号标识，jobs=[{id,platform,greetingText}]，boss 先图后文，liepin/zhaopin/job51/nowcoder 可申请后首招呼或 greetingOnly 仅首招呼。申请需 resumeId，跨平台逐岗传 accountId/resumeId"},"execute":{"type":"boolean","description":"执行本次清单，默认仅预览"},"requestSha256":{"type":"string","description":"可选，绑定原预览快照"},"approvalSeq":{"type":"integer","minimum":1,"description":"仅兼容旧版聊天核验，普通任务省略"}}}
     })});
     let mut alias = tools.last().unwrap().clone();
@@ -406,7 +406,7 @@ fn is_cancel(req: &Value) -> bool {
 }
 #[tokio::main]
 async fn main() {
-    const HELP:&str="offerrouter list | describe NAME | NAME [JSON|-] | mcp\n本地 CLI 与 stdio MCP 共用目录。设置绝对 OFFERROUTER_DATA_DIR。OFFERROUTER_TOOLS 可缩小清单。批量执行传 {plan,execute:true}，默认只预览。";
+    const HELP:&str="offerrouter recover-incoming JOB SPACE | JOB LOG SCOPE SPACE --confirm | batch recover-incoming ... | recover-unavailable JOB [LOG SCOPE --confirm] | list | describe NAME | NAME [JSON|-] | mcp\n本地 CLI 与 stdio MCP 共用目录。设置绝对 OFFERROUTER_DATA_DIR。OFFERROUTER_TOOLS 可缩小清单。批量执行传 {plan,execute:true}，默认只预览。恢复命令默认只读预览，核对无误后加 --confirm 再核验并仅释放该岗阻塞。";
     let mut a = env::args().skip(1);
     let cmd = a.next().unwrap_or_else(|| "help".into());
     let mut r = Router {
@@ -460,15 +460,38 @@ async fn main() {
         "list" => println!("{}", r.list()),
         "help" | "--help" | "-h" => println!("{HELP}"),
         _ => {
-            let result = if cmd == "describe" {
-                let name = a.next().unwrap_or_default();
+            let batch_enabled = r.tools.iter().any(|t| t.name == "batch");
+            let mut rest: Vec<String> = a.collect();
+            let recovery = if cmd == "recover-incoming" && batch_enabled {
+                Some((true, rest.clone()))
+            } else if cmd == "recover-unavailable" && batch_enabled {
+                Some((false, rest.clone()))
+            } else if cmd == "batch"
+                && batch_enabled
+                && matches!(
+                    rest.first().map(String::as_str),
+                    Some("recover-incoming" | "recover-unavailable")
+                )
+            {
+                let sub = rest.remove(0);
+                Some((sub == "recover-incoming", rest.clone()))
+            } else {
+                None
+            };
+            let result = if let Some((incoming, args)) = recovery {
+                if incoming {
+                    batch::recover_incoming(&args).await
+                } else {
+                    batch::recover(&args)
+                }
+            } else if cmd == "describe" {
+                let name = rest.first().cloned().unwrap_or_default();
                 r.tools
                     .iter()
                     .find(|t| t.name == name)
                     .map(|t| t.info.clone())
                     .ok_or("未知操作".to_string())
             } else {
-                let mut rest: Vec<_> = a.collect();
                 let confirm = rest.last().is_some_and(|s| s == "--confirm");
                 if confirm {
                     rest.pop();

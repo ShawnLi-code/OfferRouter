@@ -65,6 +65,7 @@ import {
   upsertJob,
 } from "./db.mjs";
 import { syncPlatforms } from "./platform-sync.mjs";
+import { normalizePatrolLogLine } from "./patrol-log.mjs";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "./scoring.mjs";
 import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
 import { searchCompaniesBatchIntel, searchCompanyBackgroundIntel } from "./websearch.mjs";
@@ -129,7 +130,20 @@ function broadcast(event, data) {
 }
 
 function logEvent(message, level = "info", extra = {}) {
-  broadcast("log", { message, level, ...extra });
+  const normalized = normalizePatrolLogLine(message, level);
+  broadcast("log", { ...normalized.meta, ...extra, message: normalized.message, level: normalized.level });
+}
+
+function earlyStopMeta(scrapeRes) {
+  const stats = Array.isArray(scrapeRes?.keywordStats) ? scrapeRes.keywordStats : [];
+  const row = stats.find((item) => item?.earlyStopped);
+  if (!row) return {};
+  return {
+    early_stopped: true,
+    early_stop_scanned: row.scanned ?? null,
+    early_stop_known_streak: row.earlyStopKnownStreak ?? null,
+    early_stop_threshold: row.earlyStopThreshold ?? null,
+  };
 }
 
 function getActiveProfileId(tracks = getAccountTracks()) {
@@ -435,6 +449,7 @@ async function runDailyPatrol({
           skipped_existing: scrapeRes.stats?.skippedExisting || 0,
           skipped_prefilter: scrapeRes.stats?.skippedPreFilter || 0,
           detail_clicks: stepClicks,
+          ...earlyStopMeta(scrapeRes),
         });
 
         if (scrapeRes.status === "VERIFICATION_REQUIRED") {
@@ -1411,7 +1426,7 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         filtered_count: batch.filteredCount,
         status: scrapeRes.status === "VERIFICATION_REQUIRED" ? "VERIFICATION_REQUIRED" : "OK",
         summary: `${new Date().toLocaleString("zh-CN", { hour12: false })} · 单词采集「${singleKw}」(${profileId}) 扫描 ${batch.saved.length} 条 · 新增 ${batch.newCount} · 留下 ${batch.keptCount}`,
-        details: [{ profile_id: profileId, keyword: singleKw, scanned: batch.saved.length, new_count: batch.newCount, kept: batch.keptCount }],
+        details: [{ profile_id: profileId, keyword: singleKw, scanned: batch.saved.length, new_count: batch.newCount, kept: batch.keptCount, ...earlyStopMeta(scrapeRes) }],
         started_at: startedSingle,
         finished_at: new Date().toISOString(),
       });

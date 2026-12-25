@@ -2673,7 +2673,7 @@ fn test_slot_manager_semaphore_cap_and_cancel_epoch() {
 #[test]
 fn test_ego_resource_block_wrapper_and_stream_parsers() {
     use crate::ego::{
-        extract_streamed_items, parse_patrol_progress_line, wrap_ego_script,
+        extract_streamed_items, parse_patrol_info_line, parse_patrol_progress_line, wrap_ego_script,
         DEFAULT_BLOCKED_RESOURCE_PATTERNS,
     };
 
@@ -2704,6 +2704,113 @@ ITEM_JSON:{\"external_id\":\"boss_2\",\"job_title\":\"AI测试\",\"company_name\
     assert_eq!(prog["step"].as_u64(), Some(2));
     assert_eq!(prog["keyword"].as_str(), Some("AI测试"));
     assert!(parse_patrol_progress_line("normal log").is_none());
+
+    let info = parse_patrol_info_line(
+        "PATROL_INFO:{\"code\":\"EARLY_STOP\",\"level\":\"info\",\"keyword\":\"测试开发\",\"knownStreak\":15,\"message\":\"关键词「测试开发」连续命中 15 个已知岗位，提前切词（正常去重）\"}",
+    )
+    .unwrap();
+    assert_eq!(info["code"].as_str(), Some("EARLY_STOP"));
+    assert_eq!(info["level"].as_str(), Some("info"));
+    let (msg, lvl) = crate::api::normalize_log_line(
+        "PATROL_INFO:{\"code\":\"EARLY_STOP\",\"level\":\"info\",\"message\":\"关键词「测试开发」提前切词（正常去重）\"}",
+        "info",
+    );
+    assert_eq!(lvl, "info");
+    assert_eq!(msg, "关键词「测试开发」提前切词（正常去重）");
+    let (legacy_msg, legacy_lvl) = crate::api::normalize_log_line(
+        "[error] [EARLY_STOP] 关键词「测试开发」连续命中 15 个已知岗位，提前切词",
+        "error",
+    );
+    assert_eq!(legacy_lvl, "info");
+    assert_eq!(legacy_msg, "关键词「测试开发」连续命中 15 个已知岗位，提前切词");
+}
+
+#[test]
+fn patrol_result_summary_formats_and_persists_for_records() {
+    let run_summary = json!({
+        "mode": "SINGLE",
+        "limit": 30,
+        "returned": 2,
+        "filtered": 1,
+        "kept": 1,
+        "inserted": 1,
+        "updated": 1,
+        "scrape": {
+            "scannedCards": 30,
+            "skippedExisting": 20,
+            "skippedPreFilter": 8,
+            "earlyStoppedKeywords": 0
+        },
+        "earlyStops": [],
+        "earlyStopKnown": true
+    });
+    let auto_status = json!({
+        "sentCount": 0,
+        "zeroSendReason": "本轮没有新插入岗位，跳过首招呼"
+    });
+    let text = crate::api::format_result_summary(&run_summary, Some(&auto_status));
+    assert!(text.contains("上限 30 · 采集返回 2 · 过滤 1 · 保留 1 · 新增 1 · 更新已有 1"));
+    assert!(text.contains("实际招呼 0 · 零发送原因：本轮没有新插入岗位，跳过首招呼"));
+    assert!(text.contains("实际浏览 30 · 跳过 已存 20 / 预筛 8 · 提前停止原因：未提前停止"));
+    let blank_kw_summary = json!({
+        "mode": "SINGLE",
+        "keyword": "测试",
+        "limit": 30,
+        "returned": 1,
+        "filtered": 0,
+        "kept": 1,
+        "inserted": 0,
+        "updated": 1,
+        "scrape": { "scannedCards": 23, "skippedExisting": 22, "skippedPreFilter": 0 },
+        "earlyStops": [{ "keyword": "", "knownStreak": 15, "threshold": 15, "scanned": 23 }],
+        "earlyStopKnown": true
+    });
+    let fallback_text = crate::api::format_result_summary(&blank_kw_summary, Some(&auto_status));
+    assert!(fallback_text.contains("关键词「测试」连续命中 15 个已知岗位"));
+    assert!(!fallback_text.contains("关键词「」"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "offer-patrol-summary-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let db = Database::open_in_dir(&dir).unwrap();
+    let id = db
+        .insert_patrol_run(&json!({
+            "mode": "SINGLE",
+            "keywords": ["测试开发"],
+            "planned_quota": 30,
+            "scanned_count": 2,
+            "new_count": 1,
+            "kept_count": 1,
+            "filtered_count": 1,
+            "status": "OK",
+            "summary": "initial",
+            "details": [{ "keyword": "测试开发" }]
+        }))
+        .unwrap();
+    db.update_patrol_run_summary(id, &text).unwrap();
+    let runs = db.list_patrol_runs(5);
+    assert_eq!(runs[0]["id"], json!(id));
+    assert_eq!(runs[0]["summary"], json!(text));
+    drop(db);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_run_tally_counts_actual_inserted_and_updated_rows() {
+    let mut tally = crate::api::SingleRunTally::default();
+    tally.record(true, true);
+    tally.record(false, true);
+    tally.record(false, false);
+    assert_eq!(tally.inserted, 1);
+    assert_eq!(tally.updated, 2);
+    assert_eq!(tally.kept, 2);
+    assert_eq!(tally.filtered, 1);
+    let summary = tally.summary("测试开发", "Profile 1", 3);
+    assert_eq!(summary, "单词采集「测试开发」(Profile 1) 扫描 3 条 · 新增 1 · 更新 2 · 留下 2 条");
+    assert!(!summary.contains("扫描 3 条 · 新增 3"));
 }
 
 #[test]

@@ -1,4 +1,6 @@
 use super::*;
+#[path = "recovery.rs"]
+pub(super) mod recovery;
 use chrono::{DateTime, Utc};
 use std::collections::BTreeMap;
 

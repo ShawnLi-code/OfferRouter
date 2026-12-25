@@ -1144,7 +1144,7 @@ console.log("RESULT_JSON:" + JSON.stringify({
             try { streamedJobs.push(JSON.parse(line.slice("ITEM_JSON:".length))); } catch {}
           } else if (line.startsWith("RESULT_JSON:")) {
             // handled after exit
-          } else if (src === "stderr" || line.startsWith("[")) {
+          } else if (line.startsWith("PATROL_INFO:") || src === "stderr" || line.startsWith("[")) {
             onLog(line);
           }
         },

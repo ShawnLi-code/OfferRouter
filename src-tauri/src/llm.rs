@@ -780,6 +780,9 @@ where
 
     let mut last_err = String::new();
     let preview = settings.contains_key("_preview_free") || model=="group/free";
+    let usage = (model == "group/free" && url.starts_with("http://127.0.0.1:3425/"))
+        .then(|| dirs::home_dir()?.join(".config/magpie/usage.jsonl").canonicalize().ok())
+        .flatten().and_then(|path| Some((std::fs::metadata(&path).ok()?.len(),path)));
     for attempt in 0..(if preview { 1 } else { 2 }) {
         let sys_msg = if attempt == 0 {
             sys_msg_primary
@@ -821,12 +824,42 @@ where
         match parse_fn(raw) {
             Ok(mut v) => {
                 v["response_model"] = body["model"].clone();
+                if v["response_model"] == "group/free" {
+                    if let (Some((offset,path)), Some(id)) = (&usage,body["id"].as_str()) {
+                        use std::io::{Read,Seek,SeekFrom};
+                        for _ in 0..10 {
+                            let Ok(mut file) = std::fs::File::open(path) else {break};
+                            if file.seek(SeekFrom::Start(*offset)).is_err() {break;}
+                            let mut lines=String::new();
+                            if file.take(1048576).read_to_string(&mut lines).is_ok() && lines.len()<1048576 {
+                                if let Some(served)=verified_magpie_receipt(&lines,id) {
+                                    v["response_model"]=json!(served);
+                                    break;
+                                }
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    }
+                }
                 return Ok(v);
             },
             Err(e) => last_err = e,
         }
     }
     Err(last_err)
+}
+
+fn verified_magpie_receipt(lines:&str,id:&str)->Option<String>{
+    if id.trim().is_empty(){return None}
+    let mut rows=lines.lines().filter_map(|s|serde_json::from_str::<Value>(s).ok())
+        .filter(|v|v["response_id"]==id);
+    let row=rows.next()?;
+    if rows.next().is_some() || row["req"]!="group/free" || row["provider"]!="workbuddy-ai"
+        || row["status"]!=200 || row["credits"].as_f64()!=Some(0.0) || row["served"]!=row["model"] {return None}
+    match row["served"].as_str()? {
+        name @ ("deepseek-v4.1-flash"|"hy4flash-free")=>Some(name.to_owned()),
+        _=>None
+    }
 }
 
 fn build_resume_packet(resume: &Value) -> Value {
@@ -1110,3 +1143,273 @@ pub async fn generate_greeting_with_llm(
         Err(e) => json!({ "used_llm": false, "error": e }),
     }
 }
+#[cfg(test)]
+mod verified_magpie_receipt_tests {
+    use super::verified_magpie_receipt;
+    use serde_json::{json, Value};
+
+    const ID: &str = "resp-offline-usage-001";
+    const OTHER_ID: &str = "resp-offline-usage-other";
+    const FAST: &str = "deepseek-v4.1-flash";
+    const SECRET_MODEL: &str = "hy4flash-free";
+
+    fn valid_row(response_id: &str, served: &str) -> Value {
+        json!({
+            "response_id": response_id,
+            "req": "group/free",
+            "provider": "workbuddy-ai",
+            "status": 200,
+            "credits": 0.0,
+            "served": served,
+            "model": served,
+        })
+    }
+
+    fn with(mut row: Value, field: &str, value: Value) -> Value {
+        row[field] = value;
+        row
+    }
+
+    fn without(mut row: Value, field: &str) -> Value {
+        let _ = row
+            .as_object_mut()
+            .expect("test receipt must be an object")
+            .remove(field);
+        row
+    }
+
+    fn jsonl(rows: &[Value]) -> String {
+        rows.iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn accepts_both_exact_whitelisted_models_and_returns_served() {
+        for served in [FAST, SECRET_MODEL] {
+            let lines = jsonl(&[valid_row(ID, served)]);
+            assert_eq!(
+                verified_magpie_receipt(&lines, ID),
+                Some(served.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_integer_zero_credits_and_ignores_unrelated_noise() {
+        let target = with(valid_row(ID, FAST), "credits", json!(0)).to_string();
+        let other = valid_row(OTHER_ID, SECRET_MODEL).to_string();
+        let lines = format!("\nnot json\n{{\n[]\n{other}\n\n{target}\n");
+        assert_eq!(
+            verified_magpie_receipt(&lines, ID),
+            Some(FAST.to_string())
+        );
+    }
+
+    #[test]
+    fn accepts_extra_fields_and_crlf_line_endings() {
+        let row = with(
+            valid_row(ID, FAST),
+            "offline_meta",
+            json!({ "note": "fixture" }),
+        );
+        let lines = format!("{}\r\n", row);
+        assert_eq!(
+            verified_magpie_receipt(&lines, ID),
+            Some(FAST.to_string())
+        );
+    }
+
+    #[test]
+    fn rejects_empty_lines_missing_receipt_and_empty_or_blank_id() {
+        let valid = jsonl(&[valid_row(ID, FAST)]);
+        assert_eq!(verified_magpie_receipt("", ID), None);
+        assert_eq!(verified_magpie_receipt("\n\r\n", ID), None);
+        assert_eq!(verified_magpie_receipt(&valid, ""), None);
+        assert_eq!(verified_magpie_receipt(&valid, " \t\n"), None);
+
+        for blank in ["", " ", "\t \n"] {
+            let row = valid_row(blank, FAST);
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), blank), None);
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_nonmatching_response_id() {
+        let cases = [
+            valid_row(OTHER_ID, FAST),
+            without(valid_row(ID, FAST), "response_id"),
+            with(valid_row(ID, FAST), "response_id", json!(null)),
+            with(valid_row(ID, FAST), "response_id", json!(42)),
+            with(
+                valid_row(ID, FAST),
+                "response_id",
+                Value::String(format!(" {ID} ")),
+            ),
+        ];
+        for row in cases {
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+
+        let numeric_id_row = with(valid_row("42", FAST), "response_id", json!(42));
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[numeric_id_row]), "42"),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_multiple_matching_response_ids() {
+        let valid = valid_row(ID, FAST);
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[valid.clone(), valid.clone()]), ID),
+            None
+        );
+
+        let paid = with(valid_row(ID, FAST), "credits", json!(1));
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[valid.clone(), paid.clone()]), ID),
+            None
+        );
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[paid, valid.clone()]), ID),
+            None
+        );
+
+        let other_served = valid_row(ID, SECRET_MODEL);
+        let unrelated = valid_row(OTHER_ID, FAST);
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[valid, unrelated, other_served]), ID),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_or_missing_req_and_provider() {
+        for req in [
+            "",
+            "opendesign/deepseek-v4.1-flash-1214",
+            "GROUP/FREE",
+            " group/free",
+            "group/free ",
+        ] {
+            let row = with(valid_row(ID, FAST), "req", json!(req));
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+        let missing_req = without(valid_row(ID, FAST), "req");
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[missing_req]), ID),
+            None
+        );
+
+        for provider in [
+            "",
+            "openai",
+            "WorkBuddy-AI",
+            "workbuddy",
+            " workbuddy-ai",
+        ] {
+            let row = with(valid_row(ID, FAST), "provider", json!(provider));
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+        let missing_provider = without(valid_row(ID, FAST), "provider");
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[missing_provider]), ID),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_non_200_or_missing_status() {
+        for status in [
+            json!(-1),
+            json!(0),
+            json!(201),
+            json!(204),
+            json!(429),
+            json!(500),
+            json!("200"),
+            json!(null),
+        ] {
+            let row = with(valid_row(ID, FAST), "status", status);
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+        let missing_status = without(valid_row(ID, FAST), "status");
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[missing_status]), ID),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_paid_nonzero_or_non_numeric_credits() {
+        for credits in [
+            json!(1),
+            json!(0.01),
+            json!(0.000001),
+            json!(-1),
+            json!("0"),
+            json!(null),
+            json!(false),
+        ] {
+            let row = with(valid_row(ID, FAST), "credits", credits);
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+        let missing_credits = without(valid_row(ID, FAST), "credits");
+        assert_eq!(
+            verified_magpie_receipt(&jsonl(&[missing_credits]), ID),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_served_model_mismatch_missing_or_non_string() {
+        let cases = [
+            with(valid_row(ID, FAST), "model", json!(SECRET_MODEL)),
+            with(valid_row(ID, SECRET_MODEL), "model", json!(FAST)),
+            with(valid_row(ID, FAST), "model", json!("offline-model")),
+            with(valid_row(ID, FAST), "model", json!(null)),
+            without(valid_row(ID, FAST), "model"),
+            without(valid_row(ID, FAST), "served"),
+            with(
+                with(valid_row(ID, FAST), "served", json!(7)),
+                "model",
+                json!(7),
+            ),
+            with(
+                with(valid_row(ID, FAST), "served", json!(null)),
+                "model",
+                json!(null),
+            ),
+        ];
+        for row in cases {
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+    }
+
+    #[test]
+    fn rejects_non_whitelisted_models_even_when_served_matches_model() {
+        for model in [
+            "",
+            "deepseek-v4.1-flash-fast",
+            "DeepSeek-V4.1-Flash",
+            "workbuddy-ai/deepseek-v4.1-flash",
+            "opendesign/deepseek-v4.1-flash-1214",
+            "offline-model",
+            "hy4flash-free ",
+            "hy4flash-paid",
+        ] {
+            let row = valid_row(ID, model);
+            assert_eq!(verified_magpie_receipt(&jsonl(&[row]), ID), None);
+        }
+    }
+
+    #[test]
+    fn rejects_pretty_printed_multiline_json() {
+        let pretty = serde_json::to_string_pretty(&valid_row(ID, FAST))
+            .expect("offline fixture should serialize");
+        assert_eq!(verified_magpie_receipt(&pretty, ID), None);
+    }
+}
+

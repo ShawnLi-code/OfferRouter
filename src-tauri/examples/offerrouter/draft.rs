@@ -3,6 +3,8 @@ use super::{json, Database, Tool, Value};
 use boss_ai_router_lib::{llm, reply_advisor};
 use std::{env, path::{Path, PathBuf}, time::Instant};
 
+pub(super) const PINNED_ROUTE: &str = "opendesign/deepseek-v4.1-flash-1214";
+
 pub(super) fn tool() -> Tool {
     Tool {
         name: "draft_preview",
@@ -11,10 +13,10 @@ pub(super) fn tool() -> Tool {
         mode: "act",
         info: json!({
             "name":"draft_preview",
-            "description":"只读 router.db 模型和风格设置。启用本地 WorkBuddy 备用时单独保存冷却状态和 Windows 加密草稿。将传入的脱敏素材交给配置模型，不读取真实简历、不写岗位、不发HR消息。greeting/reply 必传 resume 和 job，tune 必传 target 和 reference。返回 used_llm、configured_model、response_model（未披露为 null）、elapsed_ms 和 greeting/templates/stylePrompt。",
+            "description":"只读 router.db 模型和风格设置。启用本地 WorkBuddy 备用时单独保存冷却状态和 Windows 加密草稿。将传入的脱敏素材交给配置模型，不读取真实简历、不写岗位、不发HR消息。greeting/reply 必传 resume 和 job，tune 必传 target 和 reference。route=group/free 仅本次使用本机 Magpie 免费组；route=opendesign/deepseek-v4.1-flash-1214 仅用于 mode=reply，复用本机 Magpie 入口强制仅该模型，不缓存、不重试、无任何回退（含空响应返回错误）。返回 used_llm、configured_model、requested_model、response_model（未披露为 null）、model_identity、local_fallback、elapsed_ms 和 greeting/templates/stylePrompt。",
             "inputSchema":{"type":"object","additionalProperties":false,"required":["mode"],"properties":{
                 "mode":{"type":"string","enum":["greeting","reply","tune"]},
-                "route":{"type":"string","enum":["group/free"],"description":"仅本次拟稿，使用本机 Magpie 免费组，不叠加本地回退"},
+                "route":{"type":"string","enum":["group/free","opendesign/deepseek-v4.1-flash-1214"],"description":"仅本次拟稿：group/free 使用本机 Magpie 免费组；opendesign/deepseek-v4.1-flash-1214 仅 mode=reply，复用本机 Magpie 连接强制仅该模型，无任何回退"},
                 "target":{"type":"string","enum":["greeting","reply"]},
                 "reference":{"type":"string","description":"脱敏参考稿，可用换行分隔多条"},
                 "stylePrompt":{"type":"string","description":"本次覆盖已保存风格，或作为调优要求"},
@@ -59,8 +61,32 @@ async fn preview_at(dir: &Path, input: Value) -> Result<Value, String> {
         (settings.get("llm_model").map(|s| s.trim()) == Some("group/free"))
             .then(|| json!("group/free"))
     }) {
+        if route == PINNED_ROUTE {
+            if mode != "reply" {
+                return Err(format!("route={PINNED_ROUTE} 仅支持 mode=reply"));
+            }
+            pinned_settings(&mut settings)?;
+            #[cfg(test)]
+            if let Some(port) = input["_mock_port"].as_u64() {
+                settings.insert("llm_base_url".into(), format!("http://127.0.0.1:{port}/v1"));
+            }
+            let mut result = generate(&settings, &input).await;
+            if result["ok"] == true && result["response_model"] != PINNED_ROUTE {
+                result["ok"] = json!(false);
+                result["llm_error"] = json!("无法核实指定模型，已丢弃草稿");
+                result.as_object_mut().unwrap().remove("templates");
+            }
+            result["model_identity"] = json!(identity(&result));
+            result["configured_model"] = json!(configured_model);
+            result["requested_model"] = json!(PINNED_ROUTE);
+            result["verified_free_model"] = json!(false);
+            result["local_fallback"] = json!(false);
+            result["fallback_used"] = json!(false);
+            result["elapsed_ms"] = json!(start.elapsed().as_millis());
+            return Ok(result);
+        }
         if route != "group/free" {
-            return Err("仅支持 group/free".into());
+            return Err("仅支持 group/free 或 opendesign/deepseek-v4.1-flash-1214".into());
         }
         group_settings(&mut settings)?;
         if mode != "greeting" {
@@ -166,19 +192,31 @@ mod tests {
         assert!(t
             .prepare(json!({"mode":"reply","job":{},"resume":{},"messages":[]}))
             .is_ok());
+        assert!(t
+            .prepare(json!({"mode":"reply","route":PINNED_ROUTE,"job":{},"resume":{},"messages":[]}))
+            .is_ok());
         assert!(!llm::allows_draft("请看我的 Git Hub"));
     }
 }
 
-fn group_settings(opts: &mut std::collections::HashMap<String, String>) -> Result<(), String> {
+fn magpie_settings(
+    opts: &mut std::collections::HashMap<String, String>,
+    model: &str,
+) -> Result<(), String> {
     let base = opts.get("llm_base_url").map(|s| s.trim()).ok_or("缺少已配置的 Magpie 地址")?;
     let key = opts.get("llm_api_key").map(|s| s.trim()).unwrap_or("");
     if base.trim_end_matches('/') != "http://127.0.0.1:3425/v1" || key.is_empty() {
         return Err("未核实本机 Magpie 入口".into());
     }
-    opts.insert("llm_model".into(), "group/free".into());
+    opts.insert("llm_model".into(), model.into());
     opts.insert("_preview_free".into(), String::new());
     Ok(())
+}
+fn group_settings(opts: &mut std::collections::HashMap<String, String>) -> Result<(), String> {
+    magpie_settings(opts, "group/free")
+}
+fn pinned_settings(opts: &mut std::collections::HashMap<String, String>) -> Result<(), String> {
+    magpie_settings(opts, PINNED_ROUTE)
 }
 fn identity(v: &Value) -> &'static str {
     match v["response_model"].as_str().map(str::trim) {
@@ -274,9 +312,165 @@ async fn preview_rejects_non_magpie_group_without_network() {
     });
     let err = preview_at(&dir, input.clone()).await.unwrap_err();
     assert!(err.contains("Magpie"), "{err}");
-    let mut other = input;
+    let mut other = input.clone();
     other["route"] = json!("other");
-    assert_eq!(preview_at(&dir, other).await.unwrap_err(), "仅支持 group/free");
+    assert_eq!(
+        preview_at(&dir, other).await.unwrap_err(),
+        "仅支持 group/free 或 opendesign/deepseek-v4.1-flash-1214"
+    );
+    let mut pinned = input.clone();
+    pinned["route"] = json!(PINNED_ROUTE);
+    let err = preview_at(&dir, pinned.clone()).await.unwrap_err();
+    assert!(err.contains("Magpie"), "{err}");
+    for mode in ["greeting", "tune"] {
+        let mut wrong_mode = pinned.clone();
+        wrong_mode["mode"] = json!(mode);
+        if mode == "tune" {
+            wrong_mode["target"] = json!("reply");
+            wrong_mode["reference"] = json!("虚构参考稿");
+        }
+        assert!(preview_at(&dir, wrong_mode)
+            .await
+            .unwrap_err()
+            .contains("仅支持 mode=reply"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pinned_route_is_scoped_to_magpie_model() {
+    let mut opts = std::collections::HashMap::from([
+        ("llm_base_url".into(), "http://127.0.0.1:3425/v1".into()),
+        ("llm_model".into(), "group/free".into()),
+        ("llm_api_key".into(), "fiction".into()),
+    ]);
+    let mut local = opts.clone();
+    pinned_settings(&mut local).unwrap();
+    assert_eq!(local["llm_model"], PINNED_ROUTE);
+    assert!(local.contains_key("_preview_free"));
+    assert_eq!(opts["llm_model"], "group/free");
+    opts.remove("llm_api_key");
+    assert!(pinned_settings(&mut opts).is_err());
+    for base in [
+        "http://localhost:3425/v1",
+        "http://127.0.0.1:3425/v1/chat/completions",
+        "https://example.invalid/v1",
+    ] {
+        let mut bad = std::collections::HashMap::from([
+            ("llm_base_url".into(), base.into()),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "group/free".into()),
+        ]);
+        assert!(pinned_settings(&mut bad).is_err(), "应拒绝: {base}");
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pinned_reply_forces_single_model_without_fallback() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let dir = std::env::temp_dir().join(format!("offer-draft-pinned-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::open_in_dir(&dir).unwrap();
+    db.set_setting("llm_base_url", "http://127.0.0.1:3425/v1").unwrap();
+    db.set_setting("llm_api_key", "fiction-key").unwrap();
+    db.set_setting("llm_model", "group/free").unwrap();
+    let worker = std::thread::spawn(move || {
+        for index in 0..3 {
+            let mut stream = listener.accept().unwrap().0;
+            let mut reader = BufReader::new(&stream);
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; len];
+            reader.read_exact(&mut bytes).unwrap();
+            let payload: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(payload["model"], PINNED_ROUTE);
+            let prompt = payload["messages"][1]["content"].as_str().unwrap();
+            assert!(prompt.contains("只能使用本次输入明确给出的事实"));
+            assert!(prompt.contains("只用短句自然回复"));
+            assert!(prompt.contains("虚构测试岗位") && prompt.contains("订单接口测试"));
+            assert!(!prompt.contains("PK") && !prompt.contains("竞争者"));
+            if index == 0 {
+                let body = "upstream failed";
+                write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else if index == 1 {
+                let body = json!({"model":PINNED_ROUTE,"choices":[{"message":{"content":""}}]}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            } else {
+                let content = json!({
+                    "intent_label":"回应测试经验",
+                    "strategy_tip":"只陈述本次简历事实",
+                    "templates":[
+                        {"label":"事实回复","tag":"推荐","text":"您好，我做过订单接口测试，熟悉 Python。"},
+                        {"label":"虚构雇主","tag":"稳健","text":"我之前在虚构蓝海公司做过测试。"},
+                        {"label":"误报附件","tag":"简洁","text":"简历已发您，请查收！"}
+                    ]
+                });
+                let body = json!({"model":PINNED_ROUTE,"choices":[{"message":{"content":content.to_string()}}]}).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        }
+    });
+    let input = json!({
+        "_mock_port":port,
+        "mode":"reply",
+        "route":PINNED_ROUTE,
+        "stylePrompt":"只用短句自然回复",
+        "job":{"job_title":"虚构测试岗位","company_name":"虚构公司"},
+        "resume":{"years_label":"2年","skills":["Python"],"summary":"做过订单接口测试","experiences":[]},
+        "messages":[
+            {"sender":"HR","text":"请介绍一下测试经验"},
+            {"sender":"SYSTEM","kind":"card","text":"你与该职位竞争者PK情况"}
+        ]
+    });
+    let failed = preview_at(&dir, input.clone()).await.unwrap();
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["used_llm"], false);
+    assert_eq!(failed["llm_error"], "HTTP 502");
+    assert!(failed.get("templates").is_none(), "{failed}");
+    assert!(failed["response_model"].is_null() && failed["model"].is_null());
+    assert_eq!(failed["model_identity"], "undisclosed");
+    assert_eq!(failed["verified_free_model"], false);
+    assert_eq!(failed["local_fallback"], false);
+    assert_eq!(failed["fallback_used"], false);
+    assert_eq!(failed["configured_model"], "group/free");
+    assert_eq!(failed["requested_model"], PINNED_ROUTE);
+
+    let empty = preview_at(&dir, input.clone()).await.unwrap();
+    assert_eq!(empty["ok"], false, "{empty}");
+    assert_eq!(empty["used_llm"], false);
+    assert_eq!(empty["llm_error"], "模型返回为空内容");
+    assert!(empty.get("templates").is_none(), "{empty}");
+    assert_eq!(empty["local_fallback"], false);
+    assert_eq!(empty["fallback_used"], false);
+    assert_eq!(empty["requested_model"], PINNED_ROUTE);
+
+    let ok = preview_at(&dir, input).await.unwrap();
+    assert_eq!(ok["ok"], true, "{ok}");
+    assert_eq!(ok["used_llm"], true);
+    assert_eq!(ok["response_model"], PINNED_ROUTE);
+    assert_eq!(ok["model"], PINNED_ROUTE);
+    assert_eq!(ok["model_identity"], "reported_model");
+    assert_eq!(ok["verified_free_model"], false);
+    assert_eq!(ok["local_fallback"], false);
+    assert_eq!(ok["fallback_used"], false);
+    assert_eq!(ok["configured_model"], "group/free");
+    assert_eq!(ok["requested_model"], PINNED_ROUTE);
+    let templates = ok["templates"].as_array().unwrap();
+    assert_eq!(templates.len(), 1, "{ok}");
+    assert_eq!(templates[0]["text"], "您好，我做过订单接口测试，熟悉 Python。");
+    assert!(!dir.join("draft-preview.sqlite").exists());
+    assert!(!dir.join("group-draft.sqlite").exists());
+    worker.join().unwrap();
 }
 
 #[cfg(test)]

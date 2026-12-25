@@ -1,0 +1,314 @@
+/* 发现岗位右侧局部增强：JD 优先、背调摘要切换、真实通勤/风险/招聘信息与自动首招呼锁
+   仅作用于 #job-inspector-pane，沿用黑金 / 暖铂 / 午夜主题变量，不覆盖其它视图。 */
+
+#job-inspector-pane .jf-muted {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+#job-inspector-pane .jf-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
+  padding: 1px 8px;
+  border: 1px solid var(--accent-teal-border);
+  border-radius: 999px;
+  background: var(--accent-teal-bg-soft);
+  color: var(--accent-teal-strong);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+#job-inspector-pane .jf-jd-card {
+  border-color: var(--border-line);
+  background:
+    radial-gradient(90% 80% at 100% 0%, var(--accent-teal-bg-soft), transparent 62%),
+    var(--bg-card);
+}
+
+#job-inspector-pane .jf-jd-card .jd-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+/* 风险徽章与提示 */
+#job-inspector-pane .jf-risk-badge {
+  display: inline-flex;
+  align-items: center;
+  min-height: 21px;
+  padding: 1px 8px;
+  border: 1px solid var(--border-line);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+#job-inspector-pane .jf-risk-badge.is-high {
+  color: var(--red-fg);
+  background: var(--red-bg);
+  border-color: var(--red-border);
+}
+
+#job-inspector-pane .jf-risk-badge.is-mid {
+  color: var(--yellow-fg);
+  background: var(--yellow-bg);
+  border-color: var(--yellow-border);
+}
+
+#job-inspector-pane .jf-risk-badge.is-low {
+  color: var(--green-fg);
+  background: var(--green-bg);
+  border-color: var(--green-border);
+}
+
+#job-inspector-pane .jf-risk-badge.is-pending {
+  color: var(--text-muted);
+  background: var(--bg-subtle);
+  border-color: var(--border-line);
+}
+
+#job-inspector-pane .jf-risk-row {
+  align-items: flex-start;
+}
+
+#job-inspector-pane .jf-risk-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 21px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-line);
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  color: var(--text-main);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#job-inspector-pane .jf-risk-chip.is-warn {
+  color: var(--outsource-fg);
+  background: var(--outsource-bg);
+  border-color: var(--outsource-border);
+  font-weight: 600;
+}
+
+#job-inspector-pane .jf-risk-chip.is-muted {
+  color: var(--text-muted);
+}
+
+/* 通勤真实指标 */
+#job-inspector-pane .jf-commute-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+#job-inspector-pane .jf-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+#job-inspector-pane .jf-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border-line);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+#job-inspector-pane .jf-metric > span {
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+#job-inspector-pane .jf-metric > strong {
+  color: var(--text-main);
+  font-size: 12.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+/* 背调摘要卡 */
+#job-inspector-pane .jf-intel-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 14px 16px;
+  border-color: var(--border-line);
+  background:
+    radial-gradient(95% 85% at 0% 0%, var(--accent-teal-bg-soft), transparent 58%),
+    var(--bg-card);
+}
+
+#job-inspector-pane .jf-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 7px 10px;
+}
+
+#job-inspector-pane .jf-sec-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+#job-inspector-pane .jf-sec-title h3 {
+  margin: 0;
+  color: var(--text-main);
+  font-size: 14.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+#job-inspector-pane .jf-intel-sum {
+  margin: 0;
+  color: var(--text-main);
+  font-size: 12.5px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+
+#job-inspector-pane .jf-info-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+}
+
+#job-inspector-pane .jf-info-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 21px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-line);
+  border-radius: 5px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#job-inspector-pane .jf-info-chip.is-risk {
+  color: var(--outsource-fg);
+  background: var(--outsource-bg);
+  border-color: var(--outsource-border);
+  font-weight: 600;
+}
+
+#job-inspector-pane .jf-info-chip.is-good {
+  color: var(--green-fg);
+  background: var(--green-bg);
+  border-color: var(--green-border);
+  font-weight: 600;
+}
+
+#job-inspector-pane .jf-intel-legal {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* 摘要与完整背调切换条 */
+#job-inspector-pane .jf-intel-switch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 2px 2px 0;
+}
+
+/* 自动首招呼运行锁 */
+#job-inspector-pane .jf-auto-lock-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border: 1px solid var(--accent-teal-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-teal-bg-soft);
+  color: var(--text-main);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+#job-inspector-pane .jf-auto-lock-banner > div {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+#job-inspector-pane .jf-auto-lock-banner strong {
+  color: var(--accent-teal-strong);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+#job-inspector-pane .jf-auto-lock-banner span:not(.jf-auto-dot) {
+  color: var(--text-muted);
+}
+
+#job-inspector-pane .jf-auto-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--accent-teal-strong);
+  box-shadow: 0 0 0 3px var(--accent-teal-bg);
+  animation: jf-auto-pulse 1.4s ease-in-out infinite;
+}
+
+#job-inspector-pane #insp-deliver-main:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+@keyframes jf-auto-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.55; transform: scale(0.86); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #job-inspector-pane .jf-auto-dot { animation: none; }
+}
+
+@media (max-width: 1180px) {
+  #job-inspector-pane .jf-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  #job-inspector-pane .jf-commute-metrics {
+    grid-template-columns: 1fr;
+  }
+  #job-inspector-pane .jf-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}

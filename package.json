@@ -1,6 +1,6 @@
 {
   "name": "offerrouter",
-  "version": "1.2.6",
+  "version": "1.2.4",
   "private": false,
   "type": "module",
   "description": "OfferRouter · 极简智能选岗、企业背调与 AI 沟通桌面应用 (Tauri 2)",
@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/server.mjs",
     "test": "node --test tests/*.test.mjs",
+    "verify:v1": "node scripts/verify-v1.mjs",
     "tauri": "tauri",
     "desktop:dev": "tauri dev",
     "desktop:build": "tauri build"
