@@ -3,7 +3,7 @@
 #funnel-panel-drill.telemetry-cockpit {
   display: flex;
   flex-direction: column;
-  overflow: visible;
+  overflow: hidden;
 }
 
 #patrol-review-root {
@@ -757,6 +757,307 @@
     display: none;
   }
 }
+
+/* ── 方案 A：双栏一屏巡检批次工作台 + 折叠日志 + 打招呼筛选 ── */
+.patrol-batches-cockpit {
+  padding: 0;
+  overflow: hidden;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.patrol-batches-cockpit #patrol-review-root {
+  border-bottom: 0;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pr-workspace {
+  display: grid;
+  grid-template-columns: minmax(272px, 320px) minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
+  height: 100%;
+}
+
+.pr-workspace-detail .pr-job-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.pr-workspace-rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border-line);
+  background: var(--bg-canvas);
+}
+
+.pr-rail-head {
+  flex: none;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--border-line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pr-greet-filter {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-line);
+}
+
+.pr-greet-btn {
+  border: 0;
+  border-radius: 6px;
+  padding: 5px 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.pr-greet-btn:hover {
+  color: var(--text-main);
+}
+
+.pr-greet-btn.active {
+  background: var(--accent-teal-bg, rgba(212, 180, 131, 0.16));
+  color: var(--accent-teal-strong, #e6cca3);
+}
+
+.pr-date-filter-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(212, 180, 131, 0.1);
+  border: 1px solid rgba(212, 180, 131, 0.3);
+  font-size: 11px;
+  color: var(--accent-teal-strong, #e6cca3);
+}
+
+.pr-date-clear {
+  border: 0;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0 2px;
+}
+
+.pr-date-clear:hover {
+  color: var(--accent-teal-strong, #e6cca3);
+}
+
+.pr-workspace-rail .pr-batch-tabs {
+  flex: 1;
+  min-height: 0;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-bottom: 0;
+}
+
+.pr-workspace-rail .pr-batch-tab {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+  height: auto;
+  padding: 9px 10px;
+  border: 1px solid var(--border-line);
+  border-radius: 9px;
+  background: var(--bg-card);
+  text-align: left;
+  white-space: normal;
+}
+
+.pr-workspace-rail .pr-batch-tab:hover {
+  border-color: var(--border-strong, rgba(212, 180, 131, 0.32));
+  background: var(--bg-subtle);
+}
+
+.pr-workspace-rail .pr-batch-tab.active {
+  border-color: rgba(212, 180, 131, 0.55);
+  background: linear-gradient(90deg, rgba(212, 180, 131, 0.14) 0%, var(--bg-card) 100%);
+}
+
+.pr-rail-top,
+.pr-rail-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pr-rail-title {
+  color: var(--text-main);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.pr-greet-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pr-greet-tag.is-on {
+  background: rgba(52, 211, 153, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.3);
+}
+
+.pr-greet-tag.is-off {
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-muted);
+  border: 1px solid var(--border-line);
+}
+
+.pr-rail-nums {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pr-rail-nums b {
+  color: var(--text-main);
+  font-weight: 600;
+}
+
+.pr-rail-nums b.is-green {
+  color: #6ee7b7;
+}
+
+.pr-rail-kws {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pr-rail-kw {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-line);
+  color: var(--text-muted);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pr-workspace-detail {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-card);
+}
+
+.pr-workspace-detail .pr-batch-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pr-batch-head-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.pr-workspace-detail .pr-batch-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.pr-btn-log {
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border-line);
+  border-radius: 7px;
+  background: var(--bg-card);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.pr-btn-log:hover,
+.pr-btn-log.active {
+  border-color: rgba(212, 180, 131, 0.45);
+  color: var(--accent-teal-strong, #e6cca3);
+  background: rgba(212, 180, 131, 0.1);
+}
+
+.pr-log-drawer {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-line);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pr-log-drawer[hidden] {
+  display: none;
+}
+
+.pr-workspace-detail .pr-job-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+@media (max-width: 960px) {
+  .pr-workspace {
+    grid-template-columns: 1fr;
+    height: auto;
+  }
+  .pr-workspace-rail {
+    border-right: 0;
+    border-bottom: 1px solid var(--border-line);
+    max-height: 240px;
+  }
+  .pr-workspace-detail .pr-job-list {
+    max-height: 360px;
+  }
+}
+
 
 @media (max-width: 860px) {
   .pr-batch-summary {

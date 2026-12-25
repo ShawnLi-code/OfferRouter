@@ -747,6 +747,15 @@ function emptyStateHtml(message, hint) {
   </div>`;
 }
 
+function isAutoGreetBatch(batch) {
+  if (!batch) return false;
+  const summary = text(batch.summary);
+  if (/未开启本站自动首招呼/.test(summary)) return false;
+  if (batch.greetingSynced > 0 || batch.greetingPending > 0 || batch.greetingPartial > 0) return true;
+  if (/实际招呼\s*[1-9]\d*/.test(summary)) return true;
+  return false;
+}
+
 export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
   const esc = helpers.esc || defaultEsc;
   const t = helpers.t || ((_key, zh) => zh);
@@ -757,24 +766,78 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
   const kwDisplayName = helpers.kwDisplayName || ((kw) => kw);
   const h = { esc, t, statusLabel, platformBadgeHtml, fmtTime, fmtDayClock, kwDisplayName };
 
-  const batches = asArray(model?.batches);
-  if (!batches.length) {
+  const allBatches = asArray(model?.batches);
+  if (!allBatches.length) {
     return emptyStateHtml(
       t("patrolReview.emptyBatches", "当前日期暂无巡检批次"),
       t("patrolReview.emptyBatchesHint", "完成一次巡检或切换其他日期后，可在这里查看本批岗位明细与首招呼同步情况。")
     );
   }
+
+  const greetFilter = view.greetFilter || "all";
+  const batches = allBatches.filter((b) => {
+    if (greetFilter === "greet") return isAutoGreetBatch(b);
+    if (greetFilter === "patrol") return !isAutoGreetBatch(b);
+    return true;
+  });
+
+  const greetModeFilterHtml = `<div class="pr-greet-filter" role="group" aria-label="${esc(t("patrolReview.greetFilterAria", "按打招呼模式筛选"))}">
+    <button type="button" class="pr-greet-btn ${greetFilter === "all" ? "active" : ""}" data-pr-greet-filter="all">${esc(t("patrolReview.filterAll", "全部"))} <span>${allBatches.length}</span></button>
+    <button type="button" class="pr-greet-btn ${greetFilter === "greet" ? "active" : ""}" data-pr-greet-filter="greet">⚡ ${esc(t("patrolReview.greetEnabled", "自动打招呼"))}</button>
+    <button type="button" class="pr-greet-btn ${greetFilter === "patrol" ? "active" : ""}" data-pr-greet-filter="patrol">${esc(t("patrolReview.patrolOnly", "仅巡检"))}</button>
+  </div>`;
+
+  const dateFilterBannerHtml = view.dateFilter && view.dateFilter !== "ALL"
+    ? `<div class="pr-date-filter-chip">
+        <span>${esc(view.dateFilter)}</span>
+        <button type="button" class="pr-date-clear" data-pr-clear-date title="${esc(t("patrolReview.showAllDates", "查看全部日期"))}">${esc(t("patrolReview.showAllDatesShort", "看全部 ×"))}</button>
+      </div>`
+    : "";
+
+  if (!batches.length) {
+    return `<div class="pr-workspace">
+      <aside class="pr-workspace-rail">
+        <div class="pr-rail-head">${greetModeFilterHtml}${dateFilterBannerHtml}</div>
+        <div class="pr-batch-tabs" role="tablist"></div>
+      </aside>
+      <div class="pr-workspace-detail">
+        ${emptyStateHtml(
+          t("patrolReview.emptyFilteredBatches", "该筛选下暂无巡检批次"),
+          t("patrolReview.emptyFilteredBatchesHint", "可切换「全部」或清空日期筛选查看其他批次。")
+        )}
+      </div>
+    </div>`;
+  }
+
   let batch = view.activeBatch && batches.some((b) => b.id === view.activeBatch.id) ? view.activeBatch : batches[0];
   if (!batch) batch = batches[0];
 
   const tabsHtml = batches.map((b) => {
     const active = b.id === batch.id;
+    const autoGreet = isAutoGreetBatch(b);
+    const modeTag = b.mode === "SINGLE"
+      ? t("funnel.runs.modeSingle", "快采")
+      : b.mode === "DAY"
+        ? t("patrolReview.modeDay", "归档")
+        : t("funnel.runs.modeDaily", "巡检");
+    const platText = b.platforms.length
+      ? b.platforms.map((p) => (helpers.platformShortLabel ? helpers.platformShortLabel(p) : p)).join("/")
+      : "";
+    const kwPreview = b.keywords.slice(0, 3).map((kw) => `<span class="pr-rail-kw">${esc(kwDisplayName(kw))}</span>`).join("");
     return `<button type="button" role="tab" class="pr-batch-tab ${active ? "active" : ""}" data-pr-batch="${esc(b.id)}" aria-selected="${active}">
-      <span>${esc(batchTabLabel(b))}</span>
-      <span class="pr-tab-count">${esc(b.total)}</span>
+      <div class="pr-rail-top">
+        <span class="pr-rail-title">${esc(batchTabLabel(b))}</span>
+        <span class="pr-tab-count">${esc(b.total)}</span>
+      </div>
+      <div class="pr-rail-meta">
+        <span class="pr-greet-tag ${autoGreet ? "is-on" : "is-off"}">${autoGreet ? "⚡ 自动打招呼" : "仅巡检"}</span>
+        <span class="pr-rail-nums">留 <b>${esc(b.kept ?? b.total)}</b> · 沟 <b class="${b.contacted > 0 ? "is-green" : ""}">${esc(b.contacted)}</b>${platText ? ` · ${esc(platText)}` : ""}</span>
+      </div>
+      ${kwPreview ? `<div class="pr-rail-kws">${kwPreview}</div>` : `<div class="pr-rail-sub">${esc(modeTag)}</div>`}
     </button>`;
   }).join("");
 
+  const activeAutoGreet = isAutoGreetBatch(batch);
   const modeLabel = batch.mode === "SINGLE"
     ? t("funnel.runs.modeSingle", "单词快采")
     : batch.mode === "DAY"
@@ -817,6 +880,8 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
   const summaryNote = displaySummary
     ? `<div class="pr-batch-result" role="note" title="${esc(displaySummary)}">${esc(displaySummary)}</div>`
     : "";
+  const hasLog = Boolean(earlyStopNote || summaryNote);
+  const showLog = Boolean(view.showLog);
   const reasonTop = Object.entries(batch.reasonCounts || {})
     .sort((a, b) => b[1] - a[1])
     .slice(0, 2)
@@ -893,44 +958,57 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
       t("patrolReview.emptyJobsHint", "可清空搜索或切换筛选条件查看本批全部岗位。")
     );
 
-  return `<div class="pr-batch-tabs" role="tablist" aria-label="${esc(t("patrolReview.batchTabsAria", "巡检批次"))}">
-    ${tabsHtml}
-  </div>
-  <section class="pr-batch-card" aria-label="${esc(t("patrolReview.batchSummaryAria", "本批巡检汇总"))}">
-    <div class="pr-batch-summary">
-      <div class="pr-batch-main">
-        <div class="pr-kicker">
-          <span class="pr-done-dot" aria-hidden="true"></span>
-          <span>${esc(statusText)}</span>
-          <span class="pr-sep">·</span>
-          <span>${esc(batch.runId !== null && batch.runId !== undefined ? `#${batch.runId}` : batch.id)}</span>
-          <span class="pr-sep">·</span>
-          <span>${esc(batch.run_date || "—")}</span>
+  return `<div class="pr-workspace">
+    <aside class="pr-workspace-rail">
+      <div class="pr-rail-head">
+        ${greetModeFilterHtml}
+        ${dateFilterBannerHtml}
+      </div>
+      <div class="pr-batch-tabs" role="tablist" aria-label="${esc(t("patrolReview.batchTabsAria", "巡检批次"))}">
+        ${tabsHtml}
+      </div>
+    </aside>
+    <div class="pr-workspace-detail">
+      <section class="pr-batch-card" aria-label="${esc(t("patrolReview.batchSummaryAria", "本批巡检汇总"))}">
+        <div class="pr-batch-summary">
+          <div class="pr-batch-head-row">
+            <div class="pr-batch-main">
+              <div class="pr-kicker">
+                <span class="pr-done-dot" aria-hidden="true"></span>
+                <span>${esc(statusText)}</span>
+                <span class="pr-sep">·</span>
+                <span>${esc(batch.runId !== null && batch.runId !== undefined ? `#${batch.runId}` : batch.id)}</span>
+                <span class="pr-sep">·</span>
+                <span>${esc(batch.run_date || "—")}</span>
+                <span class="pr-greet-tag ${activeAutoGreet ? "is-on" : "is-off"}">${activeAutoGreet ? "⚡ 自动打招呼" : "仅巡检"}</span>
+              </div>
+              <div class="pr-batch-title">${esc(batchDateTitle(batch, t))}</div>
+              <div class="pr-batch-config" title="${esc(configParts.join(" · "))}">${esc(configParts.join(" · ") || modeLabel)}</div>
+              ${kwChips ? `<div class="pr-kw-chips" aria-label="${esc(t("patrolReview.keywordsAria", "巡检关键词"))}">${kwChips}</div>` : ""}
+            </div>
+            <div class="pr-batch-action">
+              ${hasLog ? `<button type="button" class="pr-btn pr-btn-log ${showLog ? "active" : ""}" data-pr-toggle-log aria-expanded="${showLog}" title="${esc(t("patrolReview.logTitle", "查看本批执行摘要与提前切词说明"))}">${esc(t("patrolReview.logBtn", "日志"))}</button>` : ""}
+              <button type="button" class="pr-btn pr-btn-primary" data-pr-open-batch="${esc(batch.id)}" title="${esc(t("patrolReview.openBatchChatsTitle", "只查看本批巡检产生的沟通会话"))}">
+                <span>${esc(t("patrolReview.openBatchChats", "看本批沟通"))}</span>
+                <span class="pr-btn-count">${esc(batch.jobIds.length)}</span>
+                <span aria-hidden="true">→</span>
+              </button>
+            </div>
+          </div>
+          ${hasLog ? `<div class="pr-log-drawer" ${showLog ? "" : "hidden"}>${earlyStopNote}${summaryNote}</div>` : ""}
+          <div class="pr-metrics" aria-label="${esc(t("patrolReview.metricsAria", "批次核心指标"))}">${metricsHtml}</div>
         </div>
-        <div class="pr-batch-title">${esc(batchDateTitle(batch, t))}</div>
-        <div class="pr-batch-config" title="${esc(configParts.join(" · "))}">${esc(configParts.join(" · ") || modeLabel)}</div>
-        ${kwChips ? `<div class="pr-kw-chips" aria-label="${esc(t("patrolReview.keywordsAria", "巡检关键词"))}">${kwChips}</div>` : ""}
-        ${earlyStopNote}
-        ${summaryNote}
+      </section>
+      <div class="pr-toolbar">
+        <div class="pr-filter-tabs" role="group" aria-label="${esc(t("patrolReview.filterAria", "按状态筛选岗位"))}">${filterTabsHtml}</div>
+        <div class="pr-toolbar-right">
+          <span class="pr-result-count" aria-live="polite">${esc(t("patrolReview.resultCount", `显示 ${jobs.length} / ${batch.total} 岗`, { n: jobs.length, total: batch.total }))}</span>
+          <input type="search" class="pr-search" data-pr-search value="${esc(view.search || "")}" placeholder="${esc(t("patrolReview.searchPlaceholder", "搜公司 / 岗位 / 关键词"))}" aria-label="${esc(t("patrolReview.searchAria", "搜索公司、岗位或关键词"))}" autocomplete="off">
+        </div>
       </div>
-      <div class="pr-metrics" aria-label="${esc(t("patrolReview.metricsAria", "批次核心指标"))}">${metricsHtml}</div>
-      <div class="pr-batch-action">
-        <button type="button" class="pr-btn pr-btn-primary" data-pr-open-batch="${esc(batch.id)}" title="${esc(t("patrolReview.openBatchChatsTitle", "只查看本批巡检产生的沟通会话"))}">
-          <span>${esc(t("patrolReview.openBatchChats", "看本批沟通"))}</span>
-          <span class="pr-btn-count">${esc(batch.jobIds.length)}</span>
-          <span aria-hidden="true">→</span>
-        </button>
+      <div class="pr-job-list" role="list" aria-label="${esc(t("patrolReview.jobListAria", "巡检岗位明细"))}">
+        ${jobsHtml}
       </div>
     </div>
-  </section>
-  <div class="pr-toolbar">
-    <div class="pr-filter-tabs" role="group" aria-label="${esc(t("patrolReview.filterAria", "按状态筛选岗位"))}">${filterTabsHtml}</div>
-    <div class="pr-toolbar-right">
-      <span class="pr-result-count" aria-live="polite">${esc(t("patrolReview.resultCount", `显示 ${jobs.length} / ${batch.total} 岗`, { n: jobs.length, total: batch.total }))}</span>
-      <input type="search" class="pr-search" data-pr-search value="${esc(view.search || "")}" placeholder="${esc(t("patrolReview.searchPlaceholder", "搜公司 / 岗位 / 关键词"))}" aria-label="${esc(t("patrolReview.searchAria", "搜索公司、岗位或关键词"))}" autocomplete="off">
-    </div>
-  </div>
-  <div class="pr-job-list" role="list" aria-label="${esc(t("patrolReview.jobListAria", "巡检岗位明细"))}">
-    ${jobsHtml}
   </div>`;
 }

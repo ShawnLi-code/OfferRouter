@@ -519,8 +519,8 @@
         <div id="resumes-container" class="boss-resume-layout"></div>
       </section>
 
-      <!-- VIEW 2.5: Delivery & Communication History + Anti-Duplicate Ledger -->
-      <section id="view-deliveries" class="view-pane scroll-pane" hidden>
+      <!-- VIEW 2.5: Delivery & Communication History + Anti-Duplicate Ledger (Plan A Locked 1-Screen) -->
+      <section id="view-deliveries" class="view-pane cockpit-locked-pane" hidden>
         <div class="view-header">
           <div>
             <h2 data-i18n="deliv.header">沟通记录与防重复台账</h2>
@@ -536,97 +536,109 @@
 
         <div id="platform-health-strip" class="platform-health-strip" hidden></div>
 
-        <div id="delivery-todo-strip" class="alert-strip alert-info" hidden></div>
+        <div class="deliveries-tabs-bar">
+          <div class="segmented" role="tablist" aria-label="沟通跟进模块切换" data-i18n-aria="deliv.tabs.aria">
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-delivery-tab="chat"><span data-i18n="deliv.tab.chat">会话跟进</span> <span id="cnt-deliv-chat">0</span></button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-delivery-tab="ledger"><span data-i18n="deliv.tab.ledger">投递与防重台账</span> <span id="cnt-deliv-ledger">0</span></button>
+          </div>
+          <div id="delivery-todo-strip" class="alert-strip alert-info delivery-todo-inline" hidden></div>
+        </div>
 
-        <section class="chat-review-shell" id="chat-review-shell" data-mobile-pane="list" aria-label="沟通跟进">
-          <section class="cr-list-panel" id="cr-list-panel" aria-label="会话列表">
-            <header class="cr-list-head">
-              <div class="cr-list-title"><h1>沟通跟进</h1><span class="cr-count-pill" id="cr-total-pill">0 个会话</span></div>
-            </header>
-            <div class="cr-filter-zone">
-              <div class="cr-scope-switch" role="group" aria-label="会话范围">
-                <button type="button" class="cr-scope-btn" id="cr-scope-batch" data-cr-scope="batch" aria-pressed="false">本批 <span class="cr-scope-count" id="cr-scope-batch-count">0</span></button>
-                <button type="button" class="cr-scope-btn active" id="cr-scope-all" data-cr-scope="all" aria-pressed="true">全部历史 <span class="cr-scope-count" id="cr-scope-all-count">0</span></button>
-              </div>
-              <div class="cr-search-row">
-                <div class="cr-search-box">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
-                  <input type="search" id="cr-search" placeholder="搜公司 / 岗位 / 消息" aria-label="搜索公司、岗位或聊天消息" autocomplete="off">
-                  <button type="button" class="cr-search-clear" id="cr-search-clear" data-cr-clear-search aria-label="清空搜索" hidden>×</button>
+        <!-- TAB 1: Conversation Workbench (Locked 1-Screen) -->
+        <div id="delivery-panel-chat" class="delivery-tab-panel" role="tabpanel">
+          <section class="chat-review-shell" id="chat-review-shell" data-mobile-pane="list" aria-label="沟通跟进">
+            <section class="cr-list-panel" id="cr-list-panel" aria-label="会话列表">
+              <header class="cr-list-head">
+                <div class="cr-list-title"><h1>沟通跟进</h1><span class="cr-count-pill" id="cr-total-pill">0 个会话</span></div>
+              </header>
+              <div class="cr-filter-zone">
+                <div class="cr-scope-switch" role="group" aria-label="会话范围">
+                  <button type="button" class="cr-scope-btn" id="cr-scope-batch" data-cr-scope="batch" aria-pressed="false">本批 <span class="cr-scope-count" id="cr-scope-batch-count">0</span></button>
+                  <button type="button" class="cr-scope-btn active" id="cr-scope-all" data-cr-scope="all" aria-pressed="true">全部历史 <span class="cr-scope-count" id="cr-scope-all-count">0</span></button>
                 </div>
-                <button type="button" class="cr-need-toggle" id="cr-needs-toggle" data-cr-toggle-needs aria-pressed="false" title="只看 HR 最新消息、等待我回复的会话">
-                  <span class="cr-need-dot" aria-hidden="true"></span>待回复 <span class="cr-need-count" id="cr-need-count">0</span>
-                </button>
-                <button type="button" class="cr-need-toggle cr-ai-toggle" id="cr-ai-toggle" data-cr-toggle-ai aria-pressed="false" title="AI 待回复：本地规则判断 HR 最新消息仍需回复的会话，不代表真实模型判断">
-                  <span class="cr-ai-spark" aria-hidden="true">✦</span>AI待回复 <span class="cr-need-count" id="cr-ai-need-count">0</span>
-                </button>
+                <div class="cr-search-row">
+                  <div class="cr-search-box">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+                    <input type="search" id="cr-search" placeholder="搜公司 / 岗位 / 消息" aria-label="搜索公司、岗位或聊天消息" autocomplete="off">
+                    <button type="button" class="cr-search-clear" id="cr-search-clear" data-cr-clear-search aria-label="清空搜索" hidden>×</button>
+                  </div>
+                  <button type="button" class="cr-need-toggle" id="cr-needs-toggle" data-cr-toggle-needs aria-pressed="false" title="只看 HR 最新消息、等待我回复的会话">
+                    <span class="cr-need-dot" aria-hidden="true"></span>待回复 <span class="cr-need-count" id="cr-need-count">0</span>
+                  </button>
+                  <button type="button" class="cr-need-toggle cr-ai-toggle" id="cr-ai-toggle" data-cr-toggle-ai aria-pressed="false" title="AI 待回复：本地规则判断 HR 最新消息仍需回复的会话，不代表真实模型判断">
+                    <span class="cr-ai-spark" aria-hidden="true">✦</span>AI待回复 <span class="cr-need-count" id="cr-ai-need-count">0</span>
+                  </button>
+                </div>
+                <div class="cr-select-row">
+                  <select id="cr-platform-filter" aria-label="按平台筛选会话"></select>
+                  <select id="cr-time-filter" aria-label="按最后消息时间筛选会话">
+                    <option value="all">全部时间</option>
+                    <option value="today">今天</option>
+                    <option value="d3">近 3 天</option>
+                    <option value="d7">近 7 天</option>
+                    <option value="older">7 天前</option>
+                  </select>
+                </div>
+                <div class="cr-result-row">
+                  <span id="cr-result-meta">按最新消息倒序 · 0 个会话</span>
+                  <button type="button" class="cr-link-btn" id="cr-reset-filters" data-cr-reset-filters hidden>清空筛选</button>
+                </div>
               </div>
-              <div class="cr-select-row">
-                <select id="cr-platform-filter" aria-label="按平台筛选会话"></select>
-                <select id="cr-time-filter" aria-label="按最后消息时间筛选会话">
-                  <option value="all">全部时间</option>
-                  <option value="today">今天</option>
-                  <option value="d3">近 3 天</option>
-                  <option value="d7">近 7 天</option>
-                  <option value="older">7 天前</option>
+              <div class="cr-conv-list" id="cr-conv-list" role="listbox" aria-label="沟通会话列表"></div>
+            </section>
+            <section class="cr-thread-panel" id="cr-thread-panel" aria-label="会话详情">
+              <div class="cr-thread-content" id="cr-thread-content"></div>
+            </section>
+          </section>
+        </div>
+
+        <!-- TAB 2: Delivery KPI & Anti-Duplicate Ledger (Locked 1-Screen, Inner Scroll) -->
+        <div id="delivery-panel-ledger" class="delivery-tab-panel delivery-ledger-panel" role="tabpanel" hidden>
+          <div id="delivery-kpi-strip" class="funnel-grid" style="margin-bottom:10px;"></div>
+
+          <section class="surface-box delivery-ledger-box">
+            <div class="platform-filter-bar" role="group" aria-label="按投递平台筛选" data-i18n-aria="deliv.filter.aria">
+              <button type="button" class="plat-pill active" data-delivery-platform="ALL"><span data-i18n="deliv.plat.all">全部平台</span> <span id="pcnt-all">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="boss">Boss <span id="pcnt-boss">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="zhaopin"><span data-i18n="plat.zhaopin.short">智联</span> <span id="pcnt-zhaopin">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="job51">51job <span id="pcnt-job51">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="nowcoder"><span data-i18n="plat.nowcoder.short">牛客</span> <span id="pcnt-nowcoder">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="liepin"><span data-i18n="plat.liepin.short">猎聘</span> <span id="pcnt-liepin">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="official"><span data-i18n="plat.official.short">官网</span> <span id="pcnt-official">0</span></button>
+              <button type="button" class="plat-pill" data-delivery-platform="email163"><span data-i18n="plat.email163.short">163邮箱</span> <span id="pcnt-email163">0</span></button>
+            </div>
+            <div class="subbar" style="padding:0 0 10px;border-bottom:1px solid var(--border-line);margin-bottom:10px;">
+              <div class="segmented" role="group" aria-label="沟通状态筛选" data-i18n-aria="deliv.stage.aria">
+                <button type="button" class="seg-btn active" data-delivery-filter="ALL"><span data-i18n="deliv.stage.all">全部</span> <span id="dcnt-all">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="UNREAD"><span data-i18n="deliv.stage.unread">未读</span> <span id="dcnt-unread">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="NEW_GREET"><span data-i18n="deliv.stage.newGreet">新招呼</span> <span id="dcnt-new-greet">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="CHATTING"><span data-i18n="deliv.stage.chatting">跟进中</span> <span id="dcnt-chatting">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="EXCHANGED"><span data-i18n="deliv.stage.exchanged">有交换</span> <span id="dcnt-exchanged">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW"><span data-i18n="deliv.stage.interview">面试/通知</span> <span id="dcnt-interview">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="DRAFT"><span data-i18n="deliv.stage.draft">草稿待发</span> <span id="dcnt-draft">0</span></button>
+                <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED"><span data-i18n="deliv.stage.notInterested">不合适</span> <span id="dcnt-not-interested">0</span></button>
+              </div>
+              <div class="subbar-right">
+                <select id="delivery-material-filter" aria-label="按发送内容筛选" data-i18n-aria="deliv.material.aria" class="input-compact">
+                  <option value="ALL" data-i18n="deliv.material.all">全部发送内容</option>
+                  <option value="TEXT_ONLY" data-i18n="deliv.material.text">已发送文字</option>
+                  <option value="WITH_IMAGE" data-i18n="deliv.material.img">已发送文字+图片</option>
                 </select>
+                <select id="delivery-profile-filter" aria-label="按账号筛选" data-i18n-aria="deliv.account.aria" class="input-compact" hidden>
+                  <option value="ALL" data-i18n="deliv.account.all">全部账号</option>
+                </select>
+                <input type="search" id="delivery-search-input" placeholder="搜公司 / 岗位 / 招呼语..." aria-label="搜索沟通记录" data-i18n-placeholder="deliv.searchPlaceholder" data-i18n-aria="deliv.searchAria" class="input-compact" style="width:200px;">
               </div>
-              <div class="cr-result-row">
-                <span id="cr-result-meta">按最新消息倒序 · 0 个会话</span>
-                <button type="button" class="cr-link-btn" id="cr-reset-filters" data-cr-reset-filters hidden>清空筛选</button>
-              </div>
             </div>
-            <div class="cr-conv-list" id="cr-conv-list" role="listbox" aria-label="沟通会话列表"></div>
+            <div class="deliveries-feed" id="deliveries-list">
+              <p class="muted" data-i18n="deliveries.empty">暂无沟通记录。</p>
+            </div>
           </section>
-          <section class="cr-thread-panel" id="cr-thread-panel" aria-label="会话详情">
-            <div class="cr-thread-content" id="cr-thread-content"></div>
-          </section>
-        </section>
-
-        <div id="delivery-kpi-strip" class="funnel-grid" style="margin-bottom:14px;"></div>
-
-        <section class="surface-box">
-          <div class="platform-filter-bar" role="group" aria-label="按投递平台筛选" data-i18n-aria="deliv.filter.aria">
-            <button type="button" class="plat-pill active" data-delivery-platform="ALL"><span data-i18n="deliv.plat.all">全部平台</span> <span id="pcnt-all">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="boss">Boss <span id="pcnt-boss">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="zhaopin"><span data-i18n="plat.zhaopin.short">智联</span> <span id="pcnt-zhaopin">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="job51">51job <span id="pcnt-job51">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="nowcoder"><span data-i18n="plat.nowcoder.short">牛客</span> <span id="pcnt-nowcoder">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="liepin"><span data-i18n="plat.liepin.short">猎聘</span> <span id="pcnt-liepin">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="official"><span data-i18n="plat.official.short">官网</span> <span id="pcnt-official">0</span></button>
-            <button type="button" class="plat-pill" data-delivery-platform="email163"><span data-i18n="plat.email163.short">163邮箱</span> <span id="pcnt-email163">0</span></button>
-          </div>
-          <div class="subbar" style="padding:0 0 12px;border-bottom:1px solid var(--border-line);margin-bottom:12px;">
-            <div class="segmented" role="group" aria-label="沟通状态筛选" data-i18n-aria="deliv.stage.aria">
-              <button type="button" class="seg-btn active" data-delivery-filter="ALL"><span data-i18n="deliv.stage.all">全部</span> <span id="dcnt-all">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="UNREAD"><span data-i18n="deliv.stage.unread">未读</span> <span id="dcnt-unread">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="NEW_GREET"><span data-i18n="deliv.stage.newGreet">新招呼</span> <span id="dcnt-new-greet">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="CHATTING"><span data-i18n="deliv.stage.chatting">跟进中</span> <span id="dcnt-chatting">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="EXCHANGED"><span data-i18n="deliv.stage.exchanged">有交换</span> <span id="dcnt-exchanged">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="INTERVIEW"><span data-i18n="deliv.stage.interview">面试/通知</span> <span id="dcnt-interview">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="DRAFT"><span data-i18n="deliv.stage.draft">草稿待发</span> <span id="dcnt-draft">0</span></button>
-              <button type="button" class="seg-btn" data-delivery-filter="NOT_INTERESTED"><span data-i18n="deliv.stage.notInterested">不合适</span> <span id="dcnt-not-interested">0</span></button>
-            </div>
-            <div class="subbar-right">
-              <select id="delivery-material-filter" aria-label="按发送内容筛选" data-i18n-aria="deliv.material.aria" class="input-compact">
-                <option value="ALL" data-i18n="deliv.material.all">全部发送内容</option>
-                <option value="TEXT_ONLY" data-i18n="deliv.material.text">已发送文字</option>
-                <option value="WITH_IMAGE" data-i18n="deliv.material.img">已发送文字+图片</option>
-              </select>
-              <select id="delivery-profile-filter" aria-label="按账号筛选" data-i18n-aria="deliv.account.aria" class="input-compact" hidden>
-                <option value="ALL" data-i18n="deliv.account.all">全部账号</option>
-              </select>
-              <input type="search" id="delivery-search-input" placeholder="搜公司 / 岗位 / 招呼语..." aria-label="搜索沟通记录" data-i18n-placeholder="deliv.searchPlaceholder" data-i18n-aria="deliv.searchAria" class="input-compact" style="width:200px;">
-            </div>
-          </div>
-          <div class="deliveries-feed" id="deliveries-list">
-            <p class="muted" data-i18n="deliveries.empty">暂无沟通记录。</p>
-          </div>
-        </section>
+        </div>
       </section>
 
       <!-- VIEW 3: Scrape Records, Funnel & Blacklist (Compact 1-Screen Cockpit) -->
-      <section id="view-funnel" class="view-pane scroll-pane" hidden>
+      <section id="view-funnel" class="view-pane cockpit-locked-pane" hidden>
         <div class="view-header">
           <div>
             <h2 data-i18n="funnel.header">巡检记录与转化分析</h2>
@@ -639,14 +651,20 @@
 
         <div class="funnel-tabs-bar">
           <div class="segmented" role="tablist" aria-label="巡检记录模块切换" data-i18n-aria="funnel.tabs.aria">
-            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-funnel-tab="drill" data-i18n="funnel.tab.drill">按日与关键词</button>
+            <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-funnel-tab="batches"><span data-i18n="funnel.tab.batches">巡检批次与打招呼</span> <span id="cnt-patrol-batches">0</span></button>
+            <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="drill" data-i18n="funnel.tab.drill">按日与关键词</button>
             <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="platforms" data-i18n="funnel.tab.platforms">各平台转化与记录</button>
             <button type="button" class="seg-btn" role="tab" aria-selected="false" data-funnel-tab="blacklist"><span data-i18n="funnel.tab.blacklist">企业避坑黑名单</span> <span id="cnt-blacklist">0</span></button>
           </div>
         </div>
 
-        <!-- TAB 1: Per-Day Keyword Drill-Down (Fixed-Height Master-Detail) -->
-        <section id="funnel-panel-drill" class="surface-box telemetry-cockpit" role="tabpanel">
+        <!-- TAB 1: Patrol Batches & Auto-Greeting Review (Locked 2-Column Cockpit) -->
+        <section id="funnel-panel-batches" class="surface-box patrol-batches-cockpit" role="tabpanel">
+          <section id="patrol-review-root" class="pr-root"></section>
+        </section>
+
+        <!-- TAB 2: Per-Day Keyword Drill-Down (Fixed-Height Master-Detail) -->
+        <section id="funnel-panel-drill" class="surface-box telemetry-cockpit" role="tabpanel" hidden>
           <div class="telemetry-split">
             <div class="telemetry-days-col">
               <div class="telemetry-col-head">
@@ -663,6 +681,12 @@
                   <span id="telemetry-detail-sub" class="muted" style="font-size:12px;"></span>
                 </div>
                 <div class="telemetry-detail-controls">
+                  <button type="button" id="telemetry-jump-batches-btn" class="btn-jump-batches" hidden>
+                    <span class="btn-jump-icon" aria-hidden="true">⚡</span>
+                    <span id="telemetry-jump-batches-label" data-i18n="funnel.drill.viewDayBatches">当日巡检批次与打招呼</span>
+                    <span id="telemetry-jump-batches-count" class="btn-jump-count">0</span>
+                    <span aria-hidden="true">→</span>
+                  </button>
                   <input type="search" id="telemetry-kw-search" class="input-compact" placeholder="筛关键词..." aria-label="筛选关键词" data-i18n-placeholder="funnel.drill.kwSearchPlaceholder" data-i18n-aria="funnel.drill.kwSearchAria" style="width:130px;">
                   <div class="mini-seg" role="group" aria-label="关键词排序" data-i18n-aria="funnel.drill.kwSortAria">
                     <button type="button" class="mini-seg-btn active" data-kw-sort="kept" data-i18n="funnel.drill.sortKept">按精选</button>

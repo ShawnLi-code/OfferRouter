@@ -1,12 +1,12 @@
 /* 沟通跟进 · 左右分栏黑金会话工作台（增量样式，复用全局主题变量） */
 .chat-review-shell {
-  flex: 0 0 auto;
+  flex: 1;
   display: grid;
   grid-template-columns: 360px minmax(0, 1fr);
   gap: 12px;
-  height: calc(100vh - 215px);
-  min-height: 560px;
-  margin: 0 0 16px;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
   min-width: 0;
 }
 

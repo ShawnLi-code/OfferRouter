@@ -61,7 +61,8 @@ const state = {
   prevGreetingByJob: new Map(), // jobId -> previous greeting string before AI overwrite
   expandedJdIds: new Set(),
   followupAiTimerId: null,
-  funnelTab: "drill", // "drill" | "platforms" | "blacklist"
+  deliveryTab: "chat", // "chat" | "ledger"
+  funnelTab: "batches", // "batches" | "drill" | "platforms" | "blacklist"
   telemetrySelectedDate: null, // null = auto-pick latest day; "ALL" = all dates summary; "YYYY-MM-DD" = specific day
   telemetryKwSort: "kept", // "kept" | "rate"
   telemetryKwSearch: "",
@@ -4418,13 +4419,13 @@ els.resumeEditForm.addEventListener("submit", async (e) => {
 // VIEW 3 & VIEW 4: Telemetry, Blacklist & Clean Settings
 // ============================================================================
 function switchFunnelTab(tabKey) {
-  state.funnelTab = tabKey || "drill";
+  state.funnelTab = tabKey || "batches";
   document.querySelectorAll("[data-funnel-tab]").forEach((btn) => {
     const active = btn.dataset.funnelTab === state.funnelTab;
     btn.classList.toggle("active", active);
     btn.setAttribute("aria-selected", String(active));
   });
-  ["drill", "platforms", "blacklist"].forEach((k) => {
+  ["batches", "drill", "platforms", "blacklist"].forEach((k) => {
     const panel = document.getElementById(`funnel-panel-${k}`);
     if (panel) panel.hidden = k !== state.funnelTab;
   });
@@ -4433,6 +4434,35 @@ function switchFunnelTab(tabKey) {
 document.querySelectorAll("[data-funnel-tab]").forEach((btn) => {
   btn.addEventListener("click", () => switchFunnelTab(btn.dataset.funnelTab));
 });
+
+function switchDeliveryTab(tabKey) {
+  state.deliveryTab = tabKey === "ledger" ? "ledger" : "chat";
+  document.querySelectorAll("[data-delivery-tab]").forEach((btn) => {
+    const active = btn.dataset.deliveryTab === state.deliveryTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  ["chat", "ledger"].forEach((k) => {
+    const panel = document.getElementById(`delivery-panel-${k}`);
+    if (panel) panel.hidden = k !== state.deliveryTab;
+  });
+}
+
+document.querySelectorAll("[data-delivery-tab]").forEach((btn) => {
+  btn.addEventListener("click", () => switchDeliveryTab(btn.dataset.deliveryTab));
+});
+
+const telemetryJumpBatchesBtn = document.getElementById("telemetry-jump-batches-btn");
+if (telemetryJumpBatchesBtn && telemetryJumpBatchesBtn.dataset.bound !== "1") {
+  telemetryJumpBatchesBtn.dataset.bound = "1";
+  telemetryJumpBatchesBtn.addEventListener("click", () => {
+    patrolReviewUi.dateFilter = getTelemetryActiveDate();
+    patrolReviewUi.batchId = null;
+    patrolReviewUi.showLog = false;
+    switchFunnelTab("batches");
+    renderPatrolReview();
+  });
+}
 
 els.telemetryKwSearch?.addEventListener("input", () => {
   state.telemetryKwSearch = els.telemetryKwSearch.value.trim().toLowerCase();
@@ -4526,6 +4556,9 @@ function getTelemetryActiveDate() {
 const patrolReviewUi = {
   batchId: null,
   status: "all",
+  greetFilter: "all",
+  dateFilter: "ALL",
+  showLog: false,
   search: "",
   expandedJobId: null,
 };
@@ -4533,14 +4566,12 @@ const patrolReviewUi = {
 function ensurePatrolReviewRoot() {
   let root = document.getElementById("patrol-review-root");
   if (root) return root;
-  const panel = document.getElementById("funnel-panel-drill");
+  const panel = document.getElementById("funnel-panel-batches") || document.getElementById("funnel-panel-drill");
   if (!panel) return null;
   root = document.createElement("section");
   root.id = "patrol-review-root";
   root.className = "pr-root";
-  const split = panel.querySelector(".telemetry-split");
-  if (split) panel.insertBefore(root, split);
-  else panel.appendChild(root);
+  panel.appendChild(root);
   return root;
 }
 
@@ -4578,10 +4609,32 @@ function bindPatrolReviewEvents(root) {
   if (!root || root.dataset.bound === "1") return;
   root.dataset.bound = "1";
   root.addEventListener("click", (e) => {
+    const greetBtn = e.target.closest("[data-pr-greet-filter]");
+    if (greetBtn) {
+      patrolReviewUi.greetFilter = greetBtn.dataset.prGreetFilter || "all";
+      patrolReviewUi.batchId = null;
+      patrolReviewUi.showLog = false;
+      renderPatrolReview();
+      return;
+    }
+    const clearDateBtn = e.target.closest("[data-pr-clear-date]");
+    if (clearDateBtn) {
+      patrolReviewUi.dateFilter = "ALL";
+      patrolReviewUi.batchId = null;
+      renderPatrolReview();
+      return;
+    }
+    const toggleLogBtn = e.target.closest("[data-pr-toggle-log]");
+    if (toggleLogBtn) {
+      patrolReviewUi.showLog = !patrolReviewUi.showLog;
+      renderPatrolReview();
+      return;
+    }
     const batchBtn = e.target.closest("[data-pr-batch]");
     if (batchBtn) {
       patrolReviewUi.batchId = batchBtn.dataset.prBatch || null;
       patrolReviewUi.expandedJobId = null;
+      patrolReviewUi.showLog = false;
       renderPatrolReview();
       return;
     }
@@ -4625,7 +4678,9 @@ function renderPatrolReview() {
   if (!root) return;
   bindPatrolReviewEvents(root);
   const model = getPatrolReviewModel();
-  const activeDate = getTelemetryActiveDate();
+  const cntEl = document.getElementById("cnt-patrol-batches");
+  if (cntEl) cntEl.textContent = String(model.batches.length);
+  const activeDate = patrolReviewUi.dateFilter || "ALL";
   const batches = filterPatrolReviewBatches(model.batches, activeDate);
   let activeBatch = batches.find((b) => b.id === patrolReviewUi.batchId) || null;
   if (!activeBatch && batches.length) {
@@ -4711,8 +4766,9 @@ function renderTelemetryDayList() {
           <span>${t("funnel.days.newScraped", `新抓 ${esc(d.new_count)}`, { n: esc(d.new_count) })}</span>
           <span class="num-kept">${t("funnel.days.kept", `留 ${esc(d.kept_count)}`, { n: esc(d.kept_count) })}</span>
           <span class="num-filt">${t("funnel.days.filtered", `滤 ${esc(d.filtered_count)}`, { n: esc(d.filtered_count) })}</span>
-          <span class="muted">${rate}%</span>
+          <span class="rate-num ${rate >= 80 ? "is-high" : rate >= 60 ? "is-mid" : "is-low"}">${rate}%</span>
         </div>
+        <div class="day-rate-bar"><span class="rate-bar ${rate >= 80 ? "is-high" : rate >= 60 ? "is-mid" : "is-low"}"><i style="width:${rate}%"></i></span></div>
         ${preview.length ? `
           <div class="day-kw-preview">
             ${preview.map((kw) => `<span class="day-kw-chip">${esc(kwDisplayName(kw))}</span>`).join("")}
@@ -4752,23 +4808,25 @@ function renderTelemetryDetailPane() {
     }
   }
 
-  // Show patrol run badges for the selected day (or latest 4 runs for ALL)
+  // Replace the old static 20-pill run wall with a single clean jump button to the Batches & Greetings tab
   if (els.telemetryDayRuns) {
-    const matchedRuns = dayObj
-      ? runs.filter((r) => r.run_date === dayObj.run_date)
-      : runs.slice(0, 4);
-    if (matchedRuns.length) {
-      els.telemetryDayRuns.hidden = false;
-      els.telemetryDayRuns.innerHTML = `<span class="runs-strip-label">${dayObj ? t("funnel.runs.dayLabel", "当日批次") : t("funnel.runs.recentLabel", "最近批次")}</span>` + matchedRuns.map((r) => {
-        const modeText = r.mode === "SINGLE" ? t("funnel.runs.modeSingle", "单词快采") : t("funnel.runs.modeDaily", "每日巡检");
-        const timeShort = r.finished_at ? (dayObj ? fmtShortClock(r.finished_at) : fmtDayClock(r.finished_at)) : r.run_date;
-        const quotaTxt = r.planned_quota ? `${r.scanned_count}/${r.planned_quota}` : `${r.scanned_count}`;
-        return `<span class="run-pill"><strong>${esc(timeShort)}</strong> ${esc(modeText)} · ${t("funnel.runs.scan", `扫 ${esc(quotaTxt)} / 留 ${esc(r.kept_count)}`, { q: esc(quotaTxt), n: esc(r.kept_count) })}</span>`;
-      }).join("");
-    } else {
-      els.telemetryDayRuns.hidden = true;
-      els.telemetryDayRuns.innerHTML = "";
+    els.telemetryDayRuns.hidden = true;
+    els.telemetryDayRuns.innerHTML = "";
+  }
+  const jumpBtn = document.getElementById("telemetry-jump-batches-btn");
+  if (jumpBtn) {
+    const matchedCount = dayObj
+      ? runs.filter((r) => r.run_date === dayObj.run_date).length
+      : runs.length;
+    jumpBtn.hidden = matchedCount === 0;
+    const lbl = document.getElementById("telemetry-jump-batches-label");
+    const cnt = document.getElementById("telemetry-jump-batches-count");
+    if (lbl) {
+      lbl.textContent = dayObj
+        ? t("funnel.drill.viewDayBatches", "当日巡检批次与打招呼")
+        : t("funnel.drill.viewAllBatches", "全部巡检批次与打招呼");
     }
+    if (cnt) cnt.textContent = `${matchedCount} 批`;
   }
 
   if (state.telemetryKwSearch) {
@@ -4787,6 +4845,7 @@ function renderTelemetryDetailPane() {
   els.keywordStatsTableBody.innerHTML = kws.length
     ? kws.map((k) => {
         const pct = k.total > 0 ? Math.round((k.kept / k.total) * 100) : 0;
+        const tier = pct >= 80 ? "is-high" : pct >= 60 ? "is-mid" : "is-low";
         const canJump = k.keyword && k.keyword !== "未知来源";
         return `
           <tr>
@@ -4796,8 +4855,8 @@ function renderTelemetryDetailPane() {
             <td class="num-filt">${esc(k.filtered)}</td>
             <td>
               <div class="rate-cell">
-                <span class="rate-bar"><i style="width:${pct}%"></i></span>
-                <span class="rate-num">${pct}%</span>
+                <span class="rate-bar ${tier}"><i style="width:${pct}%"></i></span>
+                <span class="rate-num ${tier}">${pct}%</span>
               </div>
             </td>
             <td style="text-align:right;">
@@ -4822,26 +4881,32 @@ function renderScrapeTelemetry() {
   const replyRate = f.delivered > 0 ? Math.round((f.replied / f.delivered) * 100) : 0;
   const keepRate = st.total_jobs > 0 ? Math.round((st.total_kept / st.total_jobs) * 100) : 0;
 
+  const patrolPct = st.planned_quota > 0 ? Math.min(100, Math.round((st.today_patrol_scanned / st.planned_quota) * 100)) : 0;
+  const newKeepPct = st.today_new_count > 0 ? Math.min(100, Math.round((st.today_new_kept / st.today_new_count) * 100)) : 0;
   els.patrolKpiStrip.innerHTML = `
     <div class="funnel-card kpi-card">
       <div class="kpi-head"><strong>${t("telemetry.kpi.patrolProgress", "今日巡检进度")}</strong>${quotaBadge}</div>
       <div class="kpi-num">${esc(st.today_patrol_scanned)} / ${esc(st.planned_quota)}</div>
       <div class="kpi-sub">${t("telemetry.kpi.patrolSub", `${esc(st.keyword_count)} 词 × ${esc(st.max_per_keyword)} 条/词`, { n: esc(st.keyword_count), m: esc(st.max_per_keyword) })}</div>
+      <div class="kpi-bar"><i class="is-mid" style="width:${Math.max(patrolPct, 3)}%"></i></div>
     </div>
     <div class="funnel-card kpi-card">
       <div class="kpi-head"><strong>${t("telemetry.kpi.newToday", "今日新发现")}</strong></div>
       <div class="kpi-num">${t("telemetry.kpi.newTodayNum", `抓 ${esc(st.today_new_count)} · 留 ${esc(st.today_new_kept)}`, { n: esc(st.today_new_count), m: esc(st.today_new_kept) })}</div>
       <div class="kpi-sub">${t("telemetry.kpi.newTodaySub", `自动过滤 ${esc(st.today_new_filtered)} 条`, { n: esc(st.today_new_filtered) })}</div>
+      <div class="kpi-bar"><i class="is-sky" style="width:${Math.max(newKeepPct, 3)}%"></i></div>
     </div>
     <div class="funnel-card kpi-card">
       <div class="kpi-head"><strong>${t("telemetry.kpi.dedupePool", "历史精选去重池")}</strong></div>
       <div class="kpi-num">${esc(st.total_kept)} / ${esc(st.total_jobs)}</div>
       <div class="kpi-sub">${t("telemetry.kpi.dedupePoolSub", `留存率 ${keepRate}% · 理想薪资 ${esc(st.salary_ideal_count)} 条`, { p: keepRate, n: esc(st.salary_ideal_count) })}</div>
+      <div class="kpi-bar"><i class="${keepRate >= 80 ? "is-high" : keepRate >= 60 ? "is-mid" : "is-low"}" style="width:${Math.max(keepRate, 3)}%"></i></div>
     </div>
     <div class="funnel-card kpi-card">
       <div class="kpi-head"><strong>${t("telemetry.kpi.conversion", "全平台投递转化")}</strong></div>
       <div class="kpi-num">${t("telemetry.kpi.conversionNum", `已投 ${esc(f.delivered ?? 0)} · 回 ${esc(f.replied ?? 0)}`, { n: esc(f.delivered ?? 0), m: esc(f.replied ?? 0) })}</div>
       <div class="kpi-sub">${t("telemetry.kpi.conversionSub", `回复率 ${replyRate}% · 约面/笔试 ${esc(f.interviews ?? 0)}`, { p: replyRate, n: esc(f.interviews ?? 0) })}</div>
+      <div class="kpi-bar"><i class="is-high" style="width:${Math.max(replyRate, 3)}%"></i></div>
     </div>
   `;
 
@@ -5576,6 +5641,8 @@ function renderDeliveries() {
   }
 
   const setCount = (id, n) => { const el = document.getElementById(id); if (el) el.textContent = String(n); };
+  setCount("cnt-deliv-chat", profConvs.length);
+  setCount("cnt-deliv-ledger", profConvs.length);
   setCount("pcnt-all", profConvs.length);
   setCount("pcnt-boss", profConvs.filter((c) => (c.platform || "boss") === "boss").length);
   setCount("pcnt-zhaopin", profConvs.filter((c) => c.platform === "zhaopin").length);
@@ -8598,6 +8665,7 @@ function openBatchChats(jobIds, selectedJobId = null) {
     st.readJobIds.add(target.idKey);
     crEnsureSession(target);
   }
+  switchDeliveryTab("chat");
   if (state.activeView !== "deliveries") {
     switchView("deliveries");
   } else {
