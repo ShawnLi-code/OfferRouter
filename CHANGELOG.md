@@ -4,7 +4,7 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.2.12] - 2026-12-29
+## [1.2.13] - 2026-12-29
 
 ### Added
 - 新增 4 步一站式新手引导（环境与平台登录、岗位画像与简历、AI 与邮件提醒、首投就绪确认），主工作台内置可折叠快速上手条与零岗位空态首投起跑卡。

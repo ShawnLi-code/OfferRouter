@@ -1,3 +1,5 @@
+#![cfg(windows)]
+
 use boss_ai_router_lib::instance::{acquire_or_signal, spawn_show_listener, Acquired};
 use std::sync::mpsc;
 use std::time::Duration;
