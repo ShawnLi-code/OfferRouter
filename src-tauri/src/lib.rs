@@ -728,6 +728,10 @@ pub fn run_cli(cli_args: &[String]) -> i32 {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 pub fn run() {
     let instance = match crate::instance::acquire_or_signal() {
         crate::instance::Acquired::AlreadyRunning => return,
@@ -795,7 +799,7 @@ pub fn run() {
         });
 
     let app = builder
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building OfferRouter Tauri application");
 
     let show_handle = app.handle().clone();
@@ -1099,7 +1103,7 @@ pub fn run_tray_smoke(args: &[String]) -> i32 {
             Ok(())
         });
 
-    let app = match builder.build(tauri::generate_context!()) {
+    let app = match builder.build(app_context()) {
         Ok(app) => app,
         Err(err) => {
             smoke_set(&facts, |f| f.errors.push(format!("tauri build failed: {err}")));
