@@ -1760,7 +1760,7 @@ export const I18N_EN = {
 // shortcut: only versions listed here are translated — an unknown version falls
 // back to the remote (zh) body, so add an entry when shipping a new release.
 export const RELEASE_NOTES_EN = {
-  "1.2.13": `### Added
+  "1.2.14": `### Added
 - 4-step first-run onboarding wizard, a collapsible quick-start rail, and an empty-state first-application card.
 - Full-cycle search and native apply across BOSS, Zhaopin, 51job, Nowcoder, and Liepin with per-platform circuit breakers, three-tier fallback (verified auto-send -> manual handoff -> external browser), and 8-platform native chat stage filtering with strict isolation.
 - Yesterday-unread follow-up view with AI draft generation, exact/relative chat timestamp parsing, newest-first conversation sorting, and unknown-receipt send locks.

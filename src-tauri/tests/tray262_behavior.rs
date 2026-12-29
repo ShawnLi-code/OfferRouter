@@ -8,7 +8,9 @@ use boss_ai_router_lib::tray_policy::{
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+static PAUSE_LOCK: Mutex<()> = Mutex::new(());
 
 // All cases use isolated temporary SQLite databases and fictional data.
 // No browser/network/SMTP/production database/credential is touched.
@@ -36,7 +38,15 @@ impl Drop for TempDir {
     }
 }
 
-struct PausedGuard;
+struct PausedGuard(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl PausedGuard {
+    fn lock() -> Self {
+        let guard = PAUSE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        monitor::set_paused(false);
+        Self(guard)
+    }
+}
 
 impl Drop for PausedGuard {
     fn drop(&mut self) {
@@ -46,8 +56,7 @@ impl Drop for PausedGuard {
 
 #[test]
 fn tray262_pause_toggles_state_payload_and_keeps_manual_actions() {
-    let _guard = PausedGuard;
-    monitor::set_paused(false);
+    let _guard = PausedGuard::lock();
     let tmp = TempDir::new("state");
     let db = Arc::new(Database::open_in_dir(tmp.path()).expect("open temp db"));
     let state = Arc::new(AppState::new(db, Arc::new(NoopEventSink)));
@@ -98,8 +107,7 @@ fn tray262_pause_toggles_state_payload_and_keeps_manual_actions() {
 
 #[test]
 fn tray262_notifier_trigger_is_skipped_while_paused_without_touching_state() {
-    let _guard = PausedGuard;
-    monitor::set_paused(false);
+    let _guard = PausedGuard::lock();
     let tmp = TempDir::new("notifier");
     let db = Arc::new(Database::open_in_dir(tmp.path()).expect("open temp db"));
     db.set_setting("email_notify_enabled", "true").expect("save fake enabled flag");

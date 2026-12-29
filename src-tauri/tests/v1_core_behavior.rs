@@ -4,7 +4,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // V1 core behavior checks against the real production Rust API/DB layer.
 // Every case runs on an isolated temporary SQLite database with fictional
@@ -109,6 +111,7 @@ fn log_by_id<'a>(logs: &'a [Value], id: i64) -> &'a Value {
 
 #[test]
 fn v1_duplicate_greeting_blocks_without_side_effects_and_after_restart() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("dup");
     let company = "虚构示例科技一号有限公司";
     let rt = tokio::runtime::Runtime::new().unwrap();
@@ -175,6 +178,7 @@ fn v1_duplicate_greeting_blocks_without_side_effects_and_after_restart() {
 
 #[test]
 fn v1_failed_or_unknown_delivery_stays_fail_closed_across_restart() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new("unknown");
     let company = "虚构示例科技二号有限公司";
     let hr_key = hr_hash("v1-fictional-hr-002");
