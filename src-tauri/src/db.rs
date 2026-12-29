@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::matcher::is_voice_outbound_job;
 
@@ -14,6 +14,180 @@ mod protected_settings;
 
 pub const DEFAULT_DAILY_LIMIT: i64 = 150;
 pub const DEFAULT_PROFILE_ID: &str = "Profile 1";
+pub const LEGACY_UNKNOWN_PROFILE: &str = "__legacy_unknown__";
+
+pub fn valid_profile_id(profile: &str) -> bool {
+    !profile.is_empty() && profile == profile.trim() && profile != LEGACY_UNKNOWN_PROFILE
+        && profile.len() <= 120 && !profile.chars().any(char::is_control)
+}
+
+// Keep standard browser profile names readable. Hash every other spelling
+// to avoid collisions on case-insensitive Windows filesystems and path traversal.
+pub fn profile_file_key(profile: &str) -> String {
+    if let Some(id) = profile.strip_prefix("Profile ") {
+        if !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("Profile_{id}");
+        }
+    }
+    use sha2::{Digest, Sha256};
+    format!("user_{:x}", Sha256::digest(profile.as_bytes()))
+}
+
+/// Account-scoped settings keys. Anything outside this list remains global
+/// (credentials, LLM config, app-level scheduler markers, etc.).
+pub fn is_profile_setting_key(key: &str) -> bool {
+    matches!(
+        key,
+        "job_profile_preset"
+            | "job_profile_key"
+            | "company_risk_mode"
+            | "watchlist_keywords"
+            | "patrol_keywords"
+            | "search_query"
+            | "search_keywords"
+            | "search_city"
+            | "search_city_name"
+            | "expected_cities"
+            | "custom_include_keywords"
+            | "custom_exclude_keywords"
+            | "custom_smart_tags"
+            | "user_quick_greetings"
+            | "filter_exclude_off_domain"
+            | "filter_exclude_intern"
+            | "filter_exclude_non_qa"
+            | "filter_exclude_remote"
+            | "filter_min_salary_k"
+            | "filter_exp_mode"
+            | "experience_mode"
+            | "expected_salary_min_k"
+            | "boss_native_filter"
+            | "boss_salary_filter"
+            | "target_salary_min_k"
+            | "target_salary_max_k"
+            | "home_address"
+            | "home_city"
+            | "commute_mode"
+            | "deliver_auto_send"
+            | "deliver_send_image"
+            | "scan_mode"
+            | "primary_resume_track"
+            | "platform_daily_limits"
+            | "auto_greet_platforms"
+            | "reply_sync_enabled"
+            | "reply_sync_interval_min"
+            | "reply_sync_platforms"
+            | "reply_sync_mode"
+            | "reply_sync_active_hours"
+            | "last_reply_sync_at"
+            | "last_reply_sync_summary"
+            | "daily_check_enabled"
+            | "daily_check_time"
+            | "last_daily_check_date"
+            | "last_daily_check_summary"
+            | "email_notify_mode"
+            | "email_notify_enabled"
+            | "email_smtp_user"
+            | "email_smtp_to"
+            | "email_smtp_host"
+            | "email_smtp_provider"
+            | "email_smtp_port"
+            | "email_smtp_security"
+            | "email_ordinary_interval_min"
+            | "email_daily_time"
+            | "resume_image_path"
+            | "resume_image_source"
+            | "resume_image_updated_at"
+            | "show_quickstart_rail"
+    )
+}
+
+fn default_settings_pairs() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("active_profile_id", DEFAULT_PROFILE_ID),
+        ("job_profile_preset", "general"),
+        ("job_profile_key", "general"),
+        ("company_risk_mode", "balanced"),
+        ("onboarding_completed", "false"),
+        ("show_quickstart_rail", "true"),
+        ("filter_exclude_off_domain", "true"),
+        ("custom_include_keywords", ""),
+        ("custom_exclude_keywords", ""),
+        ("custom_smart_tags", "[]"),
+        ("user_quick_greetings", "[]"),
+        ("ego_browser_path", ""),
+        ("search_query", ""),
+        ("search_city", "100010000"),
+        ("search_city_name", "全国"),
+        ("expected_cities", "[]"),
+        ("scrape_max_jobs", "5"),
+        ("min_hr_active", "week"),
+        ("delay_min_ms", "4500"),
+        ("delay_max_ms", "8500"),
+        ("auto_web_search", "true"),
+        ("auto_ai_enrich_on_scrape", "false"),
+        ("commute_mode", "transit"),
+        ("auto_check_update", "true"),
+        ("github_repo", "ShawnLi-code/OfferRouter"),
+        ("llm_base_url", "https://api.deepseek.com/v1"),
+        ("llm_model", "deepseek-chat"),
+        ("llm_api_key", ""),
+        ("followup_reply_prompt", DEFAULT_FOLLOWUP_PROMPT),
+        ("primary_resume_track", "A"),
+        ("scan_mode", "single"),
+        ("filter_exclude_intern", "true"),
+        ("filter_exclude_non_qa", "false"),
+        ("filter_exclude_remote", "false"),
+        ("boss_native_filter", "true"),
+        ("boss_salary_filter", ""),
+        ("filter_min_salary_k", "0"),
+        ("target_salary_min_k", "0"),
+        ("target_salary_max_k", "0"),
+        ("filter_exp_mode", "all"),
+        ("experience_mode", "all"),
+        ("home_address", ""),
+        ("home_city", ""),
+        ("amap_api_key", ""),
+        ("deliver_auto_send", "true"),
+        ("deliver_send_image", "true"),
+        ("daily_check_enabled", "true"),
+        ("daily_check_time", "09:30"),
+        ("last_daily_check_date", ""),
+        ("last_daily_check_summary", ""),
+        ("reply_sync_enabled", "false"),
+        ("reply_sync_interval_min", "5"),
+        (
+            "reply_sync_platforms",
+            r#"["boss","zhaopin","job51","nowcoder","liepin","email163"]"#,
+        ),
+        (
+            "auto_greet_platforms",
+            r#"["boss","zhaopin","job51","nowcoder","liepin"]"#,
+        ),
+        ("monitor_paused", "false"),
+        ("email_notify_mode", "tiered"),
+        ("email_smtp_user", ""),
+        ("email_smtp_to", ""),
+        ("email_smtp_host", ""),
+        ("email_smtp_provider", ""),
+        ("email_smtp_port", ""),
+        ("email_smtp_security", ""),
+        ("email_ordinary_interval_min", "30"),
+        ("email_daily_time", "21:30"),
+        ("reply_sync_mode", "incremental"),
+        ("reply_sync_active_hours", "09:00-21:30"),
+        ("last_reply_sync_at", ""),
+        ("last_reply_sync_summary", ""),
+        ("watchlist_keywords", "[]"),
+        ("patrol_keywords", ""),
+        ("search_keywords", ""),
+        ("expected_salary_min_k", "0"),
+        ("platform_daily_limits", "{}"),
+        ("resume_image_path", ""),
+        ("resume_image_source", ""),
+        ("resume_image_updated_at", ""),
+        ("app_version", env!("CARGO_PKG_VERSION")),
+    ]
+}
 
 pub const DEFAULT_FOLLOWUP_PROMPT: &str = "\
 你正在帮求职者在招聘平台上回复 HR 或技术面试官。请严格遵守以下原则：\n\
@@ -50,6 +224,11 @@ pub const PLATFORM_DEFS: &[PlatformDef] = &[
         platform: "nowcoder",
         label: "牛客网",
         short_label: "牛客",
+    },
+    PlatformDef {
+        platform: "liepin",
+        label: "猎聘",
+        short_label: "猎聘",
     },
     PlatformDef {
         platform: "email163",
@@ -199,8 +378,10 @@ fn merged_external_meta(job: &Value) -> Value {
     Value::Object(meta)
 }
 
+#[derive(Clone)]
 pub struct Database {
-    conn: Mutex<Connection>,
+    conn: Arc<Mutex<Connection>>,
+    task_profile: Option<String>,
     pub data_dir: PathBuf,
     pub pdf_dir: PathBuf,
     pub resume_assets_dir: PathBuf,
@@ -235,6 +416,24 @@ impl Database {
     }
 
     pub fn open_at(data_dir: PathBuf, db_path: PathBuf) -> Result<Self, String> {
+        // WAL writers in desktop + multiple CLI/MCP processes can transiently collide during
+        // startup migration transactions (BUSY_SNAPSHOT is not retried by SQLite busy_timeout).
+        // Retry the idempotent open/migration sequence with bounded backoff.
+        let mut last_err = String::new();
+        for attempt in 0u64..8 {
+            match Self::open_at_once(data_dir.clone(), db_path.clone()) {
+                Ok(db) => return Ok(db),
+                Err(e) if e.contains("database is locked") || e.contains("database is busy") => {
+                    last_err = e;
+                    std::thread::sleep(std::time::Duration::from_millis(600 + attempt * 350));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err)
+    }
+
+    fn open_at_once(data_dir: PathBuf, db_path: PathBuf) -> Result<Self, String> {
         let pdf_dir = data_dir.join("pdfs");
         let resume_assets_dir = data_dir.join("resume-assets");
         fs::create_dir_all(&data_dir).map_err(|e| format!("create data_dir failed: {e}"))?;
@@ -246,6 +445,9 @@ impl Database {
         }
 
         let conn = Connection::open(&db_path).map_err(|e| format!("open sqlite failed: {e}"))?;
+        // Cross-process WAL writers (desktop, CLI, MCP) must wait briefly instead of failing instantly.
+        conn.busy_timeout(std::time::Duration::from_secs(15))
+            .map_err(|e| format!("set sqlite busy_timeout failed: {e}"))?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -257,18 +459,15 @@ impl Database {
         .map_err(|e| format!("pragma failed: {e}"))?;
 
         let db = Self {
-            conn: Mutex::new(conn),
+            conn: Arc::new(Mutex::new(conn)),
+            task_profile: None,
             data_dir,
             pdf_dir,
             resume_assets_dir,
             db_path,
         };
-        db.init_schema()?;
-        db.seed_defaults()?;
-        db.migrate_single_account_v1()?;
-        db.migrate_universal_offerrouter_v1()?;
+        db.migrate_multi_profile_v2()?;
         db.repair_legacy_mojibake_and_indexes()?;
-        db.seed_platform_sync_states()?;
         Ok(db)
     }
 
@@ -304,6 +503,7 @@ impl Database {
         let conn = rusqlite::Connection::open_with_flags(
             dir.join("router.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         ).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
         let mut stmt = conn.prepare("SELECT key,value FROM settings WHERE key IN
             ('llm_base_url','llm_api_key','llm_model','greeting_prompt','followup_reply_prompt')")
             .map_err(|e| e.to_string())?;
@@ -319,8 +519,7 @@ impl Database {
         Self::open_at(dir.to_path_buf(), dir.join("router.db"))
     }
 
-    fn init_schema(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+    fn init_schema(conn: &Connection) -> Result<(), String> {
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS settings (
@@ -330,7 +529,7 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS account_tracks (
-              track_key TEXT PRIMARY KEY,
+              track_key TEXT NOT NULL,
               track_label TEXT NOT NULL,
               profile_id TEXT NOT NULL,
               profile_name TEXT NOT NULL,
@@ -338,11 +537,21 @@ impl Database {
               daily_limit INTEGER NOT NULL DEFAULT 150,
               breaker_date TEXT DEFAULT '',
               breaker_reason TEXT DEFAULT '',
-              updated_at TEXT NOT NULL
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (track_key, profile_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS profile_settings (
+              profile_id TEXT NOT NULL,
+              key TEXT NOT NULL,
+              value TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (profile_id, key)
             );
 
             CREATE TABLE IF NOT EXISTS resumes (
-              track_key TEXT PRIMARY KEY,
+              track_key TEXT NOT NULL,
+              profile_id TEXT NOT NULL DEFAULT '',
               source TEXT NOT NULL DEFAULT 'manual',
               candidate_name TEXT NOT NULL DEFAULT '',
               years_label TEXT NOT NULL DEFAULT '',
@@ -353,7 +562,8 @@ impl Database {
               education_json TEXT NOT NULL DEFAULT '[]',
               raw_text TEXT NOT NULL DEFAULT '',
               synced_at TEXT,
-              updated_at TEXT NOT NULL
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (profile_id, track_key)
             );
 
             CREATE TABLE IF NOT EXISTS company_intel (
@@ -376,14 +586,17 @@ impl Database {
             CREATE TABLE IF NOT EXISTS blacklist_companies (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               company_name TEXT NOT NULL,
-              normalized_root TEXT NOT NULL UNIQUE,
+              normalized_root TEXT NOT NULL,
               reason TEXT NOT NULL DEFAULT '手动拉黑',
-              created_at TEXT NOT NULL
+              created_at TEXT NOT NULL,
+              profile_id TEXT NOT NULL DEFAULT '',
+              UNIQUE(normalized_root, profile_id)
             );
 
             CREATE TABLE IF NOT EXISTS jobs (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
-              external_id TEXT UNIQUE,
+              external_id TEXT,
+              account_profile_id TEXT NOT NULL DEFAULT '',
               job_title TEXT NOT NULL,
               company_name TEXT NOT NULL,
               normalized_company TEXT NOT NULL DEFAULT '',
@@ -427,7 +640,8 @@ impl Database {
               status TEXT NOT NULL DEFAULT 'NEW',
               notes TEXT NOT NULL DEFAULT '',
               created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
+              updated_at TEXT NOT NULL,
+              UNIQUE(external_id, account_profile_id)
             );
 
             CREATE TABLE IF NOT EXISTS delivery_logs (
@@ -447,6 +661,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS patrol_runs (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               run_date TEXT NOT NULL,
+              profile_id TEXT NOT NULL DEFAULT '',
               mode TEXT NOT NULL DEFAULT 'PATROL',
               profiles_json TEXT NOT NULL DEFAULT '[]',
               keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -463,7 +678,7 @@ impl Database {
             );
 
             CREATE TABLE IF NOT EXISTS platform_sync_state (
-              platform TEXT PRIMARY KEY,
+              platform TEXT NOT NULL,
               label TEXT NOT NULL,
               profile_id TEXT NOT NULL DEFAULT 'Profile 1',
               enabled INTEGER NOT NULL DEFAULT 1,
@@ -474,21 +689,35 @@ impl Database {
               last_ok_at TEXT NOT NULL DEFAULT '',
               last_cursor_json TEXT NOT NULL DEFAULT '{}',
               last_summary_json TEXT NOT NULL DEFAULT '{}',
-              updated_at TEXT NOT NULL
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (platform, profile_id)
             );
 
             CREATE TABLE IF NOT EXISTS sync_events (
               id INTEGER PRIMARY KEY AUTOINCREMENT,
               platform TEXT NOT NULL,
+              profile_id TEXT NOT NULL DEFAULT '',
               job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
               event_type TEXT NOT NULL,
-              dedup_key TEXT NOT NULL UNIQUE,
+              dedup_key TEXT NOT NULL,
               company_name TEXT NOT NULL DEFAULT '',
               job_title TEXT NOT NULL DEFAULT '',
               summary TEXT NOT NULL DEFAULT '',
               payload_json TEXT NOT NULL DEFAULT '{}',
               notified INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL
+              created_at TEXT NOT NULL,
+              UNIQUE(dedup_key, profile_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS patrol_job_outcomes (
+              run_id INTEGER NOT NULL,
+              job_id INTEGER NOT NULL,
+              profile_id TEXT NOT NULL,
+              outcome_code TEXT NOT NULL,
+              reason_text TEXT NOT NULL,
+              evidence_json TEXT DEFAULT '{}',
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (run_id, job_id)
             );
             CREATE TABLE IF NOT EXISTS event_email_log (
               event_id INTEGER PRIMARY KEY,
@@ -541,23 +770,82 @@ impl Database {
             ("delivery_logs", "platform", "TEXT NOT NULL DEFAULT 'boss'"),
             ("delivery_logs", "proof_json", "TEXT NOT NULL DEFAULT '{}'"),
             ("delivery_logs", "hr_key", "TEXT NOT NULL DEFAULT ''"),
+            ("jobs", "account_profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("patrol_runs", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("sync_events", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("blacklist_companies", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+            ("resumes", "profile_id", "TEXT NOT NULL DEFAULT ''"),
         ];
 
         for (table, col, def_sql) in migrations {
-            Self::ensure_column(&conn, table, col, def_sql)?;
+            Self::ensure_column(conn, table, col, def_sql)?;
         }
 
-        crate::job_sections::migrate(&conn).map_err(|e| format!("job sections: {e}"))?;
+        crate::job_sections::migrate(conn).map_err(|e| format!("job sections: {e}"))?;
+        crate::unread_followup::init_schema(conn)
+            .map_err(|e| format!("unread followup schema: {e}"))?;
+        let table_has_cols = |table: &str, required: &[&str]| -> Result<bool, String> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({})", table))
+                .map_err(|e| e.to_string())?;
+            let existing: HashSet<String> = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(|e| e.to_string())?;
+            Ok(required.iter().all(|c| existing.contains(*c)))
+        };
+
         conn.execute_batch(
             r#"
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
             CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(normalized_company);
+            CREATE INDEX IF NOT EXISTS idx_jobs_account_profile ON jobs(account_profile_id, status);
             CREATE INDEX IF NOT EXISTS idx_company_intel_norm ON company_intel(normalized_company);
             CREATE INDEX IF NOT EXISTS idx_delivery_logs_platform_status ON delivery_logs(platform, status);
             CREATE INDEX IF NOT EXISTS idx_sync_events_notified ON sync_events(notified, created_at);
             "#,
         )
         .map_err(|e| format!("create indexes failed: {e}"))?;
+
+        let optional_indexes: &[(&str, &str, &[&str], &str)] = &[
+            (
+                "delivery_logs",
+                "idx_delivery_logs_profile_job",
+                &["profile_id", "job_id", "id"],
+                "CREATE INDEX IF NOT EXISTS idx_delivery_logs_profile_job ON delivery_logs(profile_id, job_id, id DESC);",
+            ),
+            (
+                "delivery_logs",
+                "idx_delivery_logs_profile_norm_company",
+                &["profile_id", "normalized_company", "id"],
+                "CREATE INDEX IF NOT EXISTS idx_delivery_logs_profile_norm_company ON delivery_logs(profile_id, normalized_company, id DESC);",
+            ),
+            (
+                "delivery_logs",
+                "idx_delivery_logs_profile_company",
+                &["profile_id", "company_name", "id"],
+                "CREATE INDEX IF NOT EXISTS idx_delivery_logs_profile_company ON delivery_logs(profile_id, company_name, id DESC);",
+            ),
+            (
+                "delivery_logs",
+                "idx_delivery_logs_profile_hr",
+                &["profile_id", "hr_key", "id"],
+                "CREATE INDEX IF NOT EXISTS idx_delivery_logs_profile_hr ON delivery_logs(profile_id, hr_key, id DESC);",
+            ),
+            (
+                "patrol_runs",
+                "idx_patrol_runs_profile",
+                &["profile_id", "id"],
+                "CREATE INDEX IF NOT EXISTS idx_patrol_runs_profile ON patrol_runs(profile_id, id DESC);",
+            ),
+        ];
+        for (table, name, cols, sql) in optional_indexes {
+            if table_has_cols(table, cols)? {
+                conn.execute_batch(sql)
+                    .map_err(|e| format!("create index {name} failed: {e}"))?;
+            }
+        }
 
         Ok(())
     }
@@ -574,8 +862,7 @@ impl Database {
         let existing: HashSet<String> = stmt
             .query_map([], |row| row.get::<_, String>(1))
             .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
+            .collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
         if !existing.contains(col) {
             conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {};", table, col, def_sql), [])
                 .map_err(|e| format!("alter table {table}.{col} failed: {e}"))?;
@@ -583,68 +870,9 @@ impl Database {
         Ok(())
     }
 
-    fn seed_defaults(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+    fn seed_defaults(conn: &Connection) -> Result<(), String> {
         let now = now_iso();
-        let default_settings = [
-            ("active_profile_id", DEFAULT_PROFILE_ID),
-            ("job_profile_preset", "general"),
-            ("job_profile_key", "general"),
-            ("company_risk_mode", "balanced"),
-            ("onboarding_completed", "false"),
-            ("filter_exclude_off_domain", "true"),
-            ("custom_include_keywords", ""),
-            ("custom_exclude_keywords", ""),
-            ("custom_smart_tags", "[]"),
-            ("user_quick_greetings", "[]"),
-            ("ego_browser_path", ""),
-            ("search_query", ""),
-            ("search_city", "100010000"),
-            ("search_city_name", "全国"),
-            ("expected_cities", "[]"),
-            ("scrape_max_jobs", "5"),
-            ("min_hr_active", "week"),
-            ("delay_min_ms", "4500"),
-            ("delay_max_ms", "8500"),
-            ("auto_web_search", "true"),
-            ("auto_ai_enrich_on_scrape", "false"),
-            ("commute_mode", "transit"),
-            ("auto_check_update", "true"),
-            ("github_repo", "ShawnLi-code/OfferRouter"),
-            ("llm_base_url", "https://api.deepseek.com/v1"),
-            ("llm_model", "deepseek-chat"),
-            ("llm_api_key", ""),
-            ("followup_reply_prompt", DEFAULT_FOLLOWUP_PROMPT),
-            ("primary_resume_track", "A"),
-            ("scan_mode", "single"),
-            ("filter_exclude_intern", "true"),
-            ("filter_exclude_non_qa", "false"),
-            ("filter_exclude_remote", "false"),
-            ("boss_native_filter", "true"),
-            ("boss_salary_filter", ""),
-            ("filter_min_salary_k", "0"),
-            ("target_salary_min_k", "0"),
-            ("target_salary_max_k", "0"),
-            ("filter_exp_mode", "all"),
-            ("experience_mode", "all"),
-            ("home_address", ""),
-            ("home_city", ""),
-            ("amap_api_key", ""),
-            ("deliver_auto_send", "true"),
-            ("deliver_send_image", "true"),
-            ("daily_check_enabled", "true"),
-            ("daily_check_time", "09:30"),
-            ("last_daily_check_date", ""),
-            ("last_daily_check_summary", ""),
-            ("reply_sync_enabled", "false"),
-            ("reply_sync_interval_min", "15"),
-            ("reply_sync_mode", "incremental"),
-            ("reply_sync_active_hours", "09:00-21:30"),
-            ("last_reply_sync_at", ""),
-            ("last_reply_sync_summary", ""),
-            ("watchlist_keywords", "[]"),
-            ("app_version", env!("CARGO_PKG_VERSION")),
-        ];
+        let default_settings = default_settings_pairs();
 
         for (k, v) in default_settings {
             conn.execute(
@@ -659,12 +887,17 @@ impl Database {
             "UPDATE settings SET value = 'ShawnLi-code/OfferRouter', updated_at = ?1 WHERE key = 'github_repo' AND value = 'ShawnLi-code/boss-ai-router'",
             params![now],
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
         conn.execute(
             "UPDATE settings SET value = 'balanced', updated_at = ?1 WHERE key = 'company_risk_mode' AND value = 'strict_bgcheck'",
             params![now],
         )
-        .ok();
+        .map_err(|e| e.to_string())?;
+        // Keep account-scoped copy normalized too (legacy single-account rows).
+        conn.execute(
+            "UPDATE profile_settings SET value = 'balanced', updated_at = ?1 WHERE key = 'company_risk_mode' AND value = 'strict_bgcheck'",
+            params![now],
+        ).map_err(|e| e.to_string())?;
 
         conn.execute(
             "INSERT OR IGNORE INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, updated_at)
@@ -674,17 +907,16 @@ impl Database {
         .map_err(|e| e.to_string())?;
 
         conn.execute(
-            "INSERT OR IGNORE INTO resumes (track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, updated_at)
-             VALUES (?1, 'manual', '', '', '', '[]', '[]', '[]', '[]', '', ?2)",
-            params!["A", now],
+            "INSERT OR IGNORE INTO resumes (track_key, profile_id, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, updated_at)
+             VALUES (?1, ?2, 'manual', '', '', '', '[]', '[]', '[]', '[]', '', ?3)",
+            params!["A", DEFAULT_PROFILE_ID, now],
         )
         .map_err(|e| e.to_string())?;
 
         Ok(())
     }
 
-    fn migrate_single_account_v1(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+    fn migrate_single_account_v1(conn: &Connection) -> Result<(), String> {
         let done: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'single_account_migration_v1'",
@@ -702,21 +934,35 @@ impl Database {
             .optional()
             .map_err(|e| e.to_string())?;
         let now = now_iso();
-        // Keep job_profile_key aligned with job_profile_preset on upgraded legacy DBs
-        if let Ok(Some(preset)) = conn
+        let active_profile: String = conn
             .query_row(
-                "SELECT value FROM settings WHERE key = 'job_profile_preset'",
+                "SELECT value FROM settings WHERE key = 'active_profile_id'",
                 [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        // Keep job_profile_key aligned with job_profile_preset on upgraded legacy DBs
+        let preset_value: Option<String> = conn
+            .query_row(
+                "SELECT value FROM profile_settings WHERE profile_id = ?1 AND key = 'job_profile_preset'",
+                params![active_profile],
                 |row| row.get::<_, String>(0),
             )
-            .optional()
-        {
+            .optional().map_err(|e| e.to_string())?
+            .or(conn.query_row("SELECT value FROM settings WHERE key = 'job_profile_preset'", [],
+                |row| row.get::<_, String>(0)).optional().map_err(|e| e.to_string())?);
+        if let Some(preset) = preset_value {
             if !preset.trim().is_empty() {
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('job_profile_key', ?1, ?2)",
                     params![preset, now],
                 )
-                .ok();
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO profile_settings (profile_id, key, value, updated_at) VALUES (?1, 'job_profile_key', ?2, ?3)",
+                    params![active_profile, preset, now],
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
         if done.as_deref() == Some("done") {
@@ -727,7 +973,7 @@ impl Database {
                     |r| r.get(0),
                 )
                 .optional()
-                .unwrap_or(None);
+                .map_err(|e| e.to_string())?;
             if cap_migrated.as_deref() != Some("done") {
                 conn.execute(
                     "UPDATE account_tracks SET daily_limit = 150, updated_at = ?1 WHERE daily_limit > 150",
@@ -749,7 +995,7 @@ impl Database {
                 "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('single_account_180_v1', 'true', ?1)",
                 params![now],
             )
-            .ok();
+            .map_err(|e| e.to_string())?;
         }
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('single_account_migration_v1', 'done', ?1)",
@@ -759,8 +1005,7 @@ impl Database {
         Ok(())
     }
 
-    fn migrate_universal_offerrouter_v1(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
+    fn migrate_universal_offerrouter_v1(conn: &Connection) -> Result<(), String> {
         let done: Option<String> = conn
             .query_row(
                 "SELECT value FROM settings WHERE key = 'universal_migration_v1'",
@@ -775,20 +1020,20 @@ impl Database {
         let now = now_iso();
         let job_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
-            .unwrap_or(0);
+            .map_err(|e| e.to_string())?;
         let resume_nonempty: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM resumes WHERE TRIM(raw_text) != '' OR TRIM(summary) != ''",
                 [],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(|e| e.to_string())?;
         if job_count > 0 || resume_nonempty > 0 {
             conn.execute(
                 "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('onboarding_completed', 'true', ?1)",
                 params![now],
             )
-            .ok();
+            .map_err(|e| e.to_string())?;
         }
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('universal_migration_v1', 'done', ?1)",
@@ -798,49 +1043,732 @@ impl Database {
         Ok(())
     }
 
-    fn seed_platform_sync_states(&self) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap();
-        let now = now_iso();
-        // Clean up any stale email_163 row in favor of email163
-        conn.execute("UPDATE jobs SET platform = 'email163' WHERE platform = 'email_163'", []).ok();
-        conn.execute("UPDATE delivery_logs SET platform = 'email163' WHERE platform = 'email_163'", []).ok();
-        conn.execute("UPDATE sync_events SET platform = 'email163' WHERE platform = 'email_163'", []).ok();
-        conn.execute("DELETE FROM platform_sync_state WHERE platform = 'email_163'", []).ok();
+    fn table_pk_columns(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk")?;
+        let rows = stmt.query_map([table], |r| r.get(0))?;
+        rows.collect()
+    }
 
-        let active_profile: String = conn
-            .query_row(
-                "SELECT value FROM settings WHERE key = 'active_profile_id'",
-                [],
-                |r| r.get(0),
+    fn table_has_unique_columns(conn: &Connection, table: &str, expected: &[&str]) -> rusqlite::Result<bool> {
+        let mut stmt =
+            conn.prepare("SELECT name FROM pragma_index_list(?) WHERE [unique]=1 AND partial=0")?;
+        for index in stmt.query_map([table], |r| r.get::<_, String>(0))? {
+            let mut info = conn.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno")?;
+            let cols = info
+                .query_map([index?], |r| r.get::<_, Option<String>>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if cols.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|c| cols.iter().any(|v| v.as_deref() == Some(*c)))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn resolve_job_legacy_profile(
+        conn: &Connection,
+        job_id: i64,
+        assigned: &str,
+        source: &str,
+    ) -> rusqlite::Result<String> {
+        let (a, s) = (assigned.trim(), source.trim());
+        if !a.is_empty() && (s.is_empty() || a == s) {
+            return Ok(a.to_string());
+        }
+        if a.is_empty() && !s.is_empty() {
+            return Ok(s.to_string());
+        }
+        let has_profile_col: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delivery_logs') WHERE name='profile_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_profile_col {
+            return Ok(LEGACY_UNKNOWN_PROFILE.to_string());
+        }
+        conn.query_row(
+            "SELECT CASE WHEN COUNT(DISTINCT TRIM(profile_id)) = 1 THEN MIN(TRIM(profile_id)) ELSE ?2 END
+             FROM delivery_logs WHERE CAST(job_id AS INTEGER) = ?1 AND TRIM(profile_id) != ''",
+            params![job_id, LEGACY_UNKNOWN_PROFILE],
+            |r| r.get(0),
+        )
+    }
+
+    fn check_foreign_keys(conn: &Connection) -> Result<(), String> {
+        let mut stmt = conn
+            .prepare("PRAGMA foreign_key_check")
+            .map_err(|e| e.to_string())?;
+        if stmt.exists([]).map_err(|e| e.to_string())? {
+            return Err("V2 foreign_key_check failed".into());
+        }
+        Ok(())
+    }
+
+    fn replace_v2_table(conn: &Connection, table: &str) -> Result<(), String> {
+        // Only internal, fixed table names reach this helper. New IDs are unique,
+        // so equal counts plus an empty EXCEPT prove equality in both directions.
+        let counts = format!("SELECT (SELECT count(*) FROM {table}) = (SELECT count(*) FROM {table}_v2)");
+        if !conn
+            .query_row(&counts, [], |r| r.get::<_, bool>(0))
+            .map_err(|e| e.to_string())?
+        {
+            return Err(format!("V2 {table} row count mismatch"));
+        }
+        if table == "jobs"
+            && conn
+                .prepare("SELECT CAST(id AS INTEGER) FROM jobs EXCEPT SELECT id FROM jobs_v2")
+                .and_then(|mut stmt| stmt.exists([]))
+                .map_err(|e| e.to_string())?
+        {
+            return Err("V2 jobs ID mismatch".into());
+        }
+        // Preserve AUTOINCREMENT high-water marks even when the highest IDs
+        // have been deleted. Old references must never resolve to new rows.
+        if matches!(table, "jobs" | "sync_events" | "blacklist_companies") {
+            conn.execute(
+                "INSERT INTO sqlite_sequence(name, seq)
+                 SELECT ?1 || '_v2', seq FROM sqlite_sequence WHERE name=?1
+                 AND NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name=?1 || '_v2')",
+                [table],
             )
-            .unwrap_or_else(|_| DEFAULT_PROFILE_ID.to_string());
+            .map_err(|e| e.to_string())?;
+            conn.execute(
+                "UPDATE sqlite_sequence SET seq=max(seq, (SELECT seq FROM sqlite_sequence WHERE name=?1))
+                 WHERE name=?1 || '_v2' AND EXISTS (SELECT 1 FROM sqlite_sequence WHERE name=?1)",
+                [table],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        conn.execute_batch(&format!(
+            "DROP TABLE {table}; ALTER TABLE {table}_v2 RENAME TO {table};"
+        ))
+        .map_err(|e| format!("replace {table}: {e}"))
+    }
 
+    fn migrate_multi_profile_v2(&self) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF")
+            .map_err(|e| e.to_string())?;
+        let result = (|| {
+            if conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                != 0
+            {
+                return Err("V2 cannot disable foreign_keys".to_string());
+            }
+            let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+            Self::init_schema(&tx)?;
+            Self::seed_defaults(&tx)?;
+            Self::migrate_single_account_v1(&tx)?;
+            Self::migrate_universal_offerrouter_v1(&tx)?;
+            Self::rebuild_v2(&tx)?;
+            Self::check_foreign_keys(&tx)?;
+            tx.commit().map_err(|e| e.to_string())
+        })();
+        conn.execute_batch("PRAGMA foreign_keys = ON")
+            .map_err(|e| e.to_string())?;
+        if conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?
+            != 1
+        {
+            return Err("V2 cannot restore foreign_keys".into());
+        }
+        result?;
+        Self::check_foreign_keys(&conn)
+    }
+
+    fn rebuild_v2(conn: &Connection) -> Result<(), String> {
+        let now = now_iso();
+        let active_profile: String = conn.query_row("SELECT value FROM settings WHERE key='active_profile_id'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if !valid_profile_id(&active_profile) {
+            return Err("无效的账号绑定".into());
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('primary_profile_id', ?1, ?2)",
+            params![active_profile, now],
+        ).map_err(|e| e.to_string())?;
+
+        // 1) account_tracks -> composite primary key (track_key, profile_id)
+        if Self::table_pk_columns(conn, "account_tracks").map_err(|e| e.to_string())? != vec!["track_key", "profile_id"] {
+            conn.execute_batch(
+                "CREATE TABLE account_tracks_v2 (
+                    track_key TEXT NOT NULL,
+                    track_label TEXT NOT NULL,
+                    profile_id TEXT NOT NULL,
+                    profile_name TEXT NOT NULL,
+                    resume_strategy TEXT NOT NULL,
+                    daily_limit INTEGER NOT NULL DEFAULT 150,
+                    breaker_date TEXT DEFAULT '',
+                    breaker_reason TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (track_key, profile_id)
+                );
+                INSERT INTO account_tracks_v2
+                    (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at)
+                SELECT track_key, track_label,
+                       CASE WHEN TRIM(COALESCE(profile_id,''))='' THEN (SELECT value FROM settings WHERE key='active_profile_id') ELSE profile_id END,
+                       profile_name, resume_strategy, daily_limit, COALESCE(breaker_date,''), COALESCE(breaker_reason,''), updated_at
+                FROM account_tracks;",
+            )
+            .map_err(|e| format!("migrate account_tracks v2: {e}"))?;
+            Self::replace_v2_table(conn, "account_tracks")?;
+        }
+
+        // 2) resumes -> composite primary key (profile_id, track_key)
+        if Self::table_pk_columns(conn, "resumes").map_err(|e| e.to_string())? != vec!["profile_id", "track_key"] {
+            conn.execute_batch(
+                "CREATE TABLE resumes_v2 (
+                    track_key TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'manual',
+                    candidate_name TEXT NOT NULL DEFAULT '',
+                    years_label TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    experiences_json TEXT NOT NULL DEFAULT '[]',
+                    projects_json TEXT NOT NULL DEFAULT '[]',
+                    education_json TEXT NOT NULL DEFAULT '[]',
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    synced_at TEXT,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (profile_id, track_key)
+                );
+                INSERT INTO resumes_v2
+                    (track_key, profile_id, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at)
+                SELECT r.track_key,
+                       COALESCE(NULLIF(TRIM(r.profile_id),''),
+                                (SELECT at.profile_id FROM account_tracks at WHERE at.track_key = r.track_key
+                                 ORDER BY CASE WHEN at.profile_id = (SELECT value FROM settings WHERE key='active_profile_id') THEN 0 ELSE 1 END LIMIT 1),
+                                (SELECT value FROM settings WHERE key='active_profile_id'),
+                                'Profile 1'),
+                       r.source, r.candidate_name, r.years_label, r.summary, r.skills_json, r.experiences_json,
+                       r.projects_json, r.education_json, r.raw_text, r.synced_at, r.updated_at
+                FROM resumes r;",
+            )
+            .map_err(|e| format!("migrate resumes v2: {e}"))?;
+            Self::replace_v2_table(conn, "resumes")?;
+        }
+
+        // 3) platform_sync_state -> composite primary key (platform, profile_id)
+        if Self::table_pk_columns(conn, "platform_sync_state").map_err(|e| e.to_string())? != vec!["platform", "profile_id"] {
+            conn.execute_batch(
+                "CREATE TABLE platform_sync_state_v2 (
+                    platform TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'Profile 1',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL DEFAULT 'IDLE',
+                    breaker_date TEXT NOT NULL DEFAULT '',
+                    breaker_reason TEXT NOT NULL DEFAULT '',
+                    last_sync_at TEXT NOT NULL DEFAULT '',
+                    last_ok_at TEXT NOT NULL DEFAULT '',
+                    last_cursor_json TEXT NOT NULL DEFAULT '{}',
+                    last_summary_json TEXT NOT NULL DEFAULT '{}',
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY (platform, profile_id)
+                );
+                INSERT INTO platform_sync_state_v2
+                    (platform, label, profile_id, enabled, status, breaker_date, breaker_reason, last_sync_at, last_ok_at, last_cursor_json, last_summary_json, updated_at)
+                SELECT platform, label,
+                       CASE WHEN TRIM(COALESCE(profile_id,''))='' THEN (SELECT value FROM settings WHERE key='active_profile_id') ELSE profile_id END,
+                       enabled, status, breaker_date, breaker_reason, last_sync_at, last_ok_at, last_cursor_json, last_summary_json, updated_at
+                FROM platform_sync_state;",
+            )
+            .map_err(|e| format!("migrate platform_sync_state v2: {e}"))?;
+            Self::replace_v2_table(conn, "platform_sync_state")?;
+        }
+
+        // 4) jobs -> composite unique (external_id, account_profile_id)
+        if !Self::table_has_unique_columns(conn, "jobs", &["external_id", "account_profile_id"]).map_err(|e| e.to_string())? {
+            let job_cols = conn.prepare("SELECT name FROM pragma_table_info('jobs')")
+                .and_then(|mut stmt| stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>())
+                .map_err(|e| e.to_string())?;
+            let mut legacy_profiles: HashMap<i64, String> = HashMap::new();
+            {
+                let acct_expr = if job_cols.contains("account_profile_id") {
+                    "COALESCE(account_profile_id,'')"
+                } else {
+                    "''"
+                };
+                let assigned_expr = if job_cols.contains("assigned_profile_id") {
+                    "COALESCE(assigned_profile_id,'')"
+                } else {
+                    "''"
+                };
+                let source_expr = if job_cols.contains("source_profile_id") {
+                    "COALESCE(source_profile_id,'')"
+                } else {
+                    "''"
+                };
+                let query = format!(
+                    "SELECT CAST(id AS INTEGER), {acct_expr}, {assigned_expr}, {source_expr} FROM jobs"
+                );
+                let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (id, current, assigned, source) = row.map_err(|e| e.to_string())?;
+                    let profile = if !current.trim().is_empty() {
+                        current.trim().to_string()
+                    } else {
+                        Self::resolve_job_legacy_profile(conn, id, &assigned, &source).map_err(|e| e.to_string())?
+                    };
+                    legacy_profiles.insert(id, profile);
+                }
+            }
+            conn.execute_batch(
+                "CREATE TABLE jobs_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    external_id TEXT,
+                    account_profile_id TEXT NOT NULL DEFAULT '',
+                    job_title TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    normalized_company TEXT NOT NULL DEFAULT '',
+                    scale TEXT NOT NULL DEFAULT '',
+                    financing TEXT NOT NULL DEFAULT '',
+                    industry TEXT NOT NULL DEFAULT '',
+                    city TEXT NOT NULL DEFAULT '',
+                    recruiter_title TEXT NOT NULL DEFAULT '',
+                    recruiter_name TEXT NOT NULL DEFAULT '',
+                    recruiter_active TEXT NOT NULL DEFAULT '',
+                    salary_range TEXT NOT NULL DEFAULT '',
+                    experience_req TEXT NOT NULL DEFAULT '',
+                    education_req TEXT NOT NULL DEFAULT '',
+                    jd_text TEXT NOT NULL DEFAULT '',
+                    company_intro TEXT NOT NULL DEFAULT '',
+                    job_url TEXT NOT NULL DEFAULT '',
+                    source_profile_id TEXT NOT NULL DEFAULT '',
+                    parsed_json TEXT NOT NULL DEFAULT '{}',
+                    risk_score INTEGER NOT NULL DEFAULT 10,
+                    zone TEXT NOT NULL DEFAULT 'GREEN',
+                    recommended_track TEXT NOT NULL DEFAULT '常规直投',
+                    manual_track TEXT,
+                    assigned_profile_id TEXT,
+                    evidence_json TEXT NOT NULL DEFAULT '[]',
+                    intel_summary TEXT NOT NULL DEFAULT '',
+                    match_score INTEGER NOT NULL DEFAULT 0,
+                    match_json TEXT NOT NULL DEFAULT '{}',
+                    intel_json TEXT NOT NULL DEFAULT '{}',
+                    tailored_resume_json TEXT NOT NULL DEFAULT '{}',
+                    matched_query TEXT NOT NULL DEFAULT '',
+                    apply_advice TEXT NOT NULL DEFAULT 'REVISE_FIRST',
+                    filter_status TEXT NOT NULL DEFAULT 'PASS',
+                    filter_reason TEXT NOT NULL DEFAULT '',
+                    work_address TEXT NOT NULL DEFAULT '',
+                    area_district TEXT NOT NULL DEFAULT '',
+                    longitude REAL,
+                    latitude REAL,
+                    customer_brand TEXT NOT NULL DEFAULT '',
+                    commute_json TEXT NOT NULL DEFAULT '{}',
+                    custom_greeting TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'NEW',
+                    notes TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT '',
+                    chat_messages_json TEXT NOT NULL DEFAULT '[]',
+                    boss_unread_count INTEGER NOT NULL DEFAULT 0,
+                    boss_stage TEXT NOT NULL DEFAULT '',
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    platform TEXT NOT NULL DEFAULT 'boss',
+                    platform_stage TEXT NOT NULL DEFAULT '',
+                    external_meta_json TEXT NOT NULL DEFAULT '{}',
+                    last_synced_at TEXT NOT NULL DEFAULT '',
+                    jd_body TEXT,
+                    customer_scale TEXT NOT NULL DEFAULT '',
+                    customer_address TEXT NOT NULL DEFAULT '',
+                    UNIQUE(external_id, account_profile_id)
+                 );",
+            )
+            .map_err(|e| format!("create jobs_v2: {e}"))?;
+            let insert_cols = [
+                "id", "external_id", "job_title", "company_name", "normalized_company", "scale",
+                "financing", "industry", "city", "recruiter_title", "recruiter_name", "recruiter_active",
+                "salary_range", "experience_req", "education_req", "jd_text", "company_intro", "job_url",
+                "source_profile_id", "parsed_json", "risk_score", "zone", "recommended_track", "manual_track",
+                "assigned_profile_id", "evidence_json", "intel_summary", "match_score", "match_json",
+                "intel_json", "tailored_resume_json", "matched_query", "apply_advice", "filter_status",
+                "filter_reason", "work_address", "area_district", "longitude", "latitude", "customer_brand",
+                "commute_json", "custom_greeting", "status", "notes", "created_at", "updated_at",
+                "chat_messages_json", "boss_unread_count", "boss_stage", "is_favorite", "platform",
+                "platform_stage", "external_meta_json", "last_synced_at", "jd_body", "customer_scale",
+                "customer_address",
+            ];
+            let available: Vec<&str> = insert_cols
+                .iter()
+                .copied()
+                .filter(|c| job_cols.contains(*c))
+                .collect();
+            let select_list = available
+                .iter()
+                .map(|c| if *c == "id" { "CAST(id AS INTEGER)" } else { *c })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let col_list = available.join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "INSERT INTO jobs_v2 (account_profile_id, {col_list})
+                 SELECT ?1, {select_list} FROM jobs WHERE CAST(id AS INTEGER)=?2"
+            )).map_err(|e| e.to_string())?;
+            for (id, profile) in legacy_profiles {
+                stmt.execute(params![profile, id]).map_err(|e| format!("copy job {id}: {e}"))?;
+            }
+            drop(stmt);
+            Self::replace_v2_table(conn, "jobs")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_platform_status ON jobs(platform, status);
+                 CREATE INDEX IF NOT EXISTS idx_jobs_norm_company ON jobs(normalized_company);
+                 CREATE INDEX IF NOT EXISTS idx_jobs_account_profile ON jobs(account_profile_id, status);
+                 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status);
+                 CREATE INDEX IF NOT EXISTS idx_jobs_filter_updated ON jobs(filter_status, updated_at DESC);",
+            )
+            .map_err(|e| format!("replace jobs v2: {e}"))?;
+        }
+
+        // 5) patrol_runs.profile_id backfill
+        {
+            let mut updates: Vec<(i64, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare("SELECT id, COALESCE(profiles_json,'[]') FROM patrol_runs WHERE TRIM(COALESCE(profile_id,''))=''").map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (id, raw) = row.map_err(|e| e.to_string())?;
+                    let mut unique: HashSet<String> = HashSet::new();
+                    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+                        for item in items {
+                            if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                unique.insert(p.to_string());
+                            }
+                        }
+                    }
+                    let pid = if unique.len() == 1 {
+                        unique.into_iter().next().unwrap()
+                    } else {
+                        LEGACY_UNKNOWN_PROFILE.to_string()
+                    };
+                    updates.push((id, pid));
+                }
+            }
+            for (id, pid) in updates {
+                if conn.execute("UPDATE patrol_runs SET profile_id = ?1 WHERE id = ?2", params![pid, id]).map_err(|e| e.to_string())? != 1 {
+                    return Err("V2 patrol backfill failed".into());
+                }
+            }
+        }
+
+        // 6) sync_events -> unique(dedup_key, profile_id) + backfill
+        if !Self::table_has_unique_columns(conn, "sync_events", &["dedup_key", "profile_id"]).map_err(|e| e.to_string())? {
+            let mut profiles: HashMap<i64, String> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, COALESCE(profile_id,''), job_id, COALESCE(payload_json,'{}') FROM sync_events",
+                ).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }).map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (id, current, job_id, payload_raw) = row.map_err(|e| e.to_string())?;
+                    let mut pid = current.trim().to_string();
+                    if pid.is_empty() {
+                        if let Some(jid) = job_id {
+                            if let Some(p) = conn.query_row(
+                                "SELECT account_profile_id FROM jobs WHERE id = ?1",
+                                params![jid],
+                                |r| r.get::<_, String>(0),
+                            ).optional().map_err(|e| e.to_string())? {
+                                if !p.trim().is_empty() {
+                                    pid = p.trim().to_string();
+                                }
+                            }
+                        }
+                    }
+                    if pid.is_empty() {
+                        if let Ok(payload) = serde_json::from_str::<Value>(&payload_raw) {
+                            if let Some(p) = payload
+                                .get("profile_id")
+                                .or_else(|| payload.get("profileId"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                pid = p.to_string();
+                            }
+                        }
+                    }
+                    if pid.is_empty() {
+                        pid = LEGACY_UNKNOWN_PROFILE.to_string();
+                    }
+                    profiles.insert(id, pid);
+                }
+            }
+            conn.execute_batch(
+                "CREATE TABLE sync_events_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+                    event_type TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    company_name TEXT NOT NULL DEFAULT '',
+                    job_title TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    notified INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(dedup_key, profile_id)
+                 );",
+            )
+            .map_err(|e| format!("create sync_events_v2: {e}"))?;
+            for (id, pid) in profiles {
+                conn.execute(
+                    "INSERT INTO sync_events_v2 (id, platform, profile_id, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at)
+                     SELECT id, platform, ?1, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at
+                     FROM sync_events WHERE id = ?2",
+                    params![pid, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Self::replace_v2_table(conn, "sync_events")?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_sync_events_notified ON sync_events(notified, created_at);",
+            )
+            .map_err(|e| format!("replace sync_events v2: {e}"))?;
+        }
+
+        // 7) blacklist_companies -> unique(normalized_root, profile_id) + backfill
+        if !Self::table_has_unique_columns(conn, "blacklist_companies", &["normalized_root", "profile_id"]).map_err(|e| e.to_string())? {
+            let mut profiles: HashMap<i64, String> = HashMap::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, COALESCE(profile_id,''), COALESCE(normalized_root,''), COALESCE(company_name,'') FROM blacklist_companies",
+                ).map_err(|e| e.to_string())?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                }).map_err(|e| e.to_string())?;
+                for row in rows {
+                    let (id, current, root, cname) = row.map_err(|e| e.to_string())?;
+                    let mut pid = current.trim().to_string();
+                    if pid.is_empty() {
+                        let mut js = conn.prepare(
+                            "SELECT DISTINCT TRIM(account_profile_id) FROM jobs
+                             WHERE (normalized_company = ?1 OR lower(company_name) = lower(?2))
+                               AND TRIM(account_profile_id) != ''",
+                        ).map_err(|e| e.to_string())?;
+                        let found = js.query_map(params![root, cname], |r| r.get::<_, String>(0))
+                            .and_then(|rows| rows.collect::<rusqlite::Result<Vec<_>>>())
+                            .map_err(|e| e.to_string())?;
+                        pid = if found.len() == 1 {
+                            found.into_iter().next().unwrap()
+                        } else {
+                            LEGACY_UNKNOWN_PROFILE.to_string()
+                        };
+                    }
+                    profiles.insert(id, pid);
+                }
+            }
+            conn.execute_batch(
+                "CREATE TABLE blacklist_companies_v2 (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    company_name TEXT NOT NULL,
+                    normalized_root TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '手动拉黑',
+                    created_at TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT '',
+                    UNIQUE(normalized_root, profile_id)
+                 );",
+            )
+            .map_err(|e| format!("create blacklist_v2: {e}"))?;
+            for (id, pid) in profiles {
+                conn.execute(
+                    "INSERT INTO blacklist_companies_v2 (id, company_name, normalized_root, reason, created_at, profile_id)
+                     SELECT id, company_name, normalized_root, reason, created_at, ?1 FROM blacklist_companies WHERE id = ?2",
+                    params![pid, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Self::replace_v2_table(conn, "blacklist_companies")?;
+
+        }
+
+        // Only the historical primary inherits legacy globals. Missing keys
+        // (including the daily scheduler) also upgrade existing V2 installs.
+        let mut stmt = conn.prepare("SELECT key, value, updated_at FROM settings").map_err(|e| e.to_string())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let (key, value, updated) = row.map_err(|e| e.to_string())?;
+            if is_profile_setting_key(&key) {
+                conn.execute(
+                    "INSERT INTO profile_settings (profile_id, key, value, updated_at)
+                     SELECT value, ?1, ?2, ?3 FROM settings WHERE key='primary_profile_id'
+                     ON CONFLICT(profile_id, key) DO NOTHING", params![key, value, updated],
+                ).map_err(|e| e.to_string())?;
+            }
+        }
+        // Keep the legacy cursor and breaker. When both spellings already
+        // exist for one account, retain the old record instead of deleting it.
+        conn.execute_batch(
+            "UPDATE jobs SET platform = 'email163' WHERE platform = 'email_163';
+             UPDATE delivery_logs SET platform = 'email163' WHERE platform = 'email_163';
+             UPDATE sync_events SET platform = 'email163' WHERE platform = 'email_163';
+             UPDATE platform_sync_state AS old SET platform = 'email163'
+             WHERE platform = 'email_163' AND NOT EXISTS (
+                 SELECT 1 FROM platform_sync_state AS current
+                 WHERE current.profile_id = old.profile_id AND current.platform = 'email163'
+             );"
+        ).map_err(|e| e.to_string())?;
+        Self::ensure_profile_ready_on(conn, &active_profile, &now)
+    }
+
+    /// Share the connection, but never follow account switches across an await.
+    pub fn for_profile(&self, profile: &str) -> Result<Self, String> {
+        if !valid_profile_id(profile) {
+            return Err("无效的账号绑定".into());
+        }
+        Ok(Self { task_profile: Some(profile.to_string()), ..self.clone() })
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.active_profile_id_on(&self.conn.lock().unwrap())
+    }
+
+    fn active_profile_id_on(&self, conn: &Connection) -> String {
+        if let Some(profile) = &self.task_profile {
+            return profile.clone();
+        }
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = 'active_profile_id'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| valid_profile_id(s))
+        .unwrap_or_default()
+    }
+
+    /// Ensure a profile has its own baseline rows (settings, track, resume,
+    /// 6 platform states) without copying another profile's state/breakers/cursors.
+    fn ensure_profile_ready_on(conn: &Connection, profile: &str, now: &str) -> Result<(), String> {
+        for (k, v) in default_settings_pairs() {
+            if is_profile_setting_key(k) {
+                conn.execute(
+                    "INSERT OR IGNORE INTO profile_settings (profile_id, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![profile, k, v, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at)
+             VALUES ('A', '主账号投递', ?1, ?2, 'auto', ?3, '', '', ?4)",
+            params![profile, profile, DEFAULT_DAILY_LIMIT, now],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO resumes (track_key, profile_id, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, updated_at)
+             VALUES ('A', ?1, 'manual', '', '', '', '[]', '[]', '[]', '[]', '', ?2)",
+            params![profile, now],
+        )
+        .map_err(|e| e.to_string())?;
         for def in PLATFORM_DEFS {
             conn.execute(
-                "INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
-                 VALUES (?1, ?2, ?3, 1, 'IDLE', ?4)",
-                params![def.platform, def.label, active_profile, now],
+                "INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, breaker_date, breaker_reason, last_sync_at, last_ok_at, last_cursor_json, last_summary_json, updated_at)
+                 VALUES (?1, ?2, ?3, 1, 'IDLE', '', '', '', '', '{}', '{}', ?4)",
+                params![def.platform, def.label, profile, now],
             )
             .map_err(|e| e.to_string())?;
         }
         Ok(())
     }
 
+    /// Switch active profile without touching another account's platform state,
+    /// cursor, breaker, jobs, resumes or settings.
+    pub fn switch_profile(&self, profile: &str) -> Result<(), String> {
+        if !valid_profile_id(profile) || self.task_profile.is_some() {
+            return Err("无效的账号绑定".into());
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        Self::ensure_profile_ready_on(&tx, profile, &now)?;
+        tx.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES ('active_profile_id', ?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![profile, now],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+
     pub fn get_settings(&self) -> HashMap<String, String> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut map = HashMap::new();
         if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM settings") {
             if let Ok(rows) = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
                 for r in rows.flatten() {
-                    map.insert(r.0.clone(), protected_settings::decode(&r.0, r.1));
+                    if !is_profile_setting_key(&r.0) {
+                        map.insert(r.0.clone(), protected_settings::decode(&r.0, r.1));
+                    }
                 }
             }
         }
+        if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM profile_settings WHERE profile_id = ?1") {
+            if let Ok(rows) = stmt.query_map(params![profile], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))) {
+                for r in rows.flatten() {
+                    if is_profile_setting_key(&r.0) {
+                        map.insert(r.0.clone(), protected_settings::decode(&r.0, r.1));
+                    }
+                }
+            }
+        }
+        map.insert("active_profile_id".into(), profile);
         map
     }
 
     pub fn get_setting(&self, key: &str) -> Option<String> {
+        if key == "active_profile_id" {
+            return Some(self.active_profile_id());
+        }
         let conn = self.conn.lock().unwrap();
+        if is_profile_setting_key(key) {
+            let profile = self.active_profile_id_on(&conn);
+            return conn
+                .query_row(
+                    "SELECT value FROM profile_settings WHERE profile_id = ?1 AND key = ?2",
+                    params![profile, key],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .map(|value| protected_settings::decode(key, value));
+        }
         conn.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |row| {
             row.get(0)
         })
@@ -850,22 +1778,65 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<(), String> {
+        if key == "primary_profile_id" {
+            return Err("历史主账号不可修改".into());
+        }
+        if key == "active_profile_id" {
+            return self.switch_profile(value);
+        }
         let value = protected_settings::encode(key, value)?;
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
-        conn.execute(
-            "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
-            params![key, value, now],
-        )
-        .map_err(|e| e.to_string())?;
+        if is_profile_setting_key(key) {
+            let profile = self.active_profile_id_on(&conn);
+            conn.execute(
+                "INSERT INTO profile_settings (profile_id, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![profile, key, value, now],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![key, value, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Ok(())
+    }
+
+    pub fn save_reply_summary(&self, at: &str, summary: &str) -> Result<(), String> {
+        self.set_settings_map(json!({
+            "last_reply_sync_at": at,
+            "last_reply_sync_summary": summary,
+        }).as_object().unwrap())
     }
 
     pub fn set_settings_map(&self, patch: &Map<String, Value>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if patch.contains_key("primary_profile_id") {
+            return Err("历史主账号不可修改".into());
+        }
+        if let Some(value) = patch.get("active_profile_id") {
+            let profile = value.as_str().ok_or("无效的账号绑定")?;
+            if !valid_profile_id(profile) || self.task_profile.is_some() {
+                return Err("无效的账号绑定".into());
+            }
+            Self::ensure_profile_ready_on(&tx, profile, &now)?;
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('active_profile_id', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![profile, now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let active_profile = self.active_profile_id_on(&tx);
         for (k, v) in patch {
+            if k == "active_profile_id" {
+                continue;
+            }
             let val_str = match v {
                 Value::String(s) => s.clone(),
                 Value::Bool(b) => if *b { "true".to_string() } else { "false".to_string() },
@@ -874,26 +1845,36 @@ impl Database {
                 other => other.to_string(),
             };
             let val_str = protected_settings::encode(k, &val_str)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
-                params![k, val_str, now],
-            )
-            .map_err(|e| e.to_string())?;
+            if is_profile_setting_key(k) {
+                tx.execute(
+                    "INSERT INTO profile_settings (profile_id, key, value, updated_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![active_profile, k, val_str, now],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                    params![k, val_str, now],
+                )
+                .map_err(|e| e.to_string())?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn get_tracks(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let active_profile = self.active_profile_id_on(&conn);
         let today = today_date_str();
         let mut tracks = Vec::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at FROM account_tracks ORDER BY track_key",
+            "SELECT track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at FROM account_tracks WHERE profile_id = ?1 ORDER BY track_key",
         ) else {
             return tracks;
         };
         let rows = stmt
-            .query_map([], |row| {
+            .query_map(params![active_profile], |row| {
                 let profile_id: String = row.get(2)?;
                 let breaker_date: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
                 let breaker_reason: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
@@ -915,7 +1896,7 @@ impl Database {
             for r in rows.flatten() {
                 let today_sent: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM delivery_logs WHERE profile_id = ?1 AND status IN ('DELIVERED', 'SENT') AND substr(created_at, 1, 10) = ?2",
+                        "SELECT COUNT(*) FROM delivery_logs WHERE profile_id = ?1 AND status IN ('DELIVERED', 'SENT') AND date(created_at, 'localtime') = ?2",
                         params![r.2, today],
                         |row| row.get(0),
                     )
@@ -941,6 +1922,10 @@ impl Database {
     }
 
     pub fn upsert_track(&self, payload: &Value) -> Result<(), String> {
+        self.save_track(payload, true)
+    }
+
+    pub(crate) fn save_track(&self, payload: &Value, activate: bool) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let track_key = payload
@@ -954,7 +1939,8 @@ impl Database {
         let profile_id = payload
             .get("profile_id")
             .and_then(|v| v.as_str())
-            .unwrap_or(DEFAULT_PROFILE_ID);
+            .filter(|p| valid_profile_id(p))
+            .ok_or("无效的账号绑定")?;
         let profile_name = payload
             .get("profile_name")
             .and_then(|v| v.as_str())
@@ -968,16 +1954,37 @@ impl Database {
             .and_then(|v| v.as_i64())
             .unwrap_or(DEFAULT_DAILY_LIMIT);
 
-        conn.execute(
-            "INSERT OR REPLACE INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at)
+        let tx=conn.unchecked_transaction().map_err(|e|e.to_string())?;
+        if activate && track_key == "A" {
+            if self.task_profile.is_some() {
+                return Err("任务不能切换账号".into());
+            }
+            Self::ensure_profile_ready_on(&tx, profile_id.trim(), &now)?;
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at) VALUES ('active_profile_id', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![profile_id.trim(), now],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.execute(
+            "INSERT INTO account_tracks (track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, breaker_date, breaker_reason, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6,
-               COALESCE((SELECT breaker_date FROM account_tracks WHERE track_key = ?1), ''),
-               COALESCE((SELECT breaker_reason FROM account_tracks WHERE track_key = ?1), ''),
-               ?7)",
+               COALESCE((SELECT breaker_date FROM account_tracks WHERE track_key = ?1 AND profile_id = ?3), ''),
+               COALESCE((SELECT breaker_reason FROM account_tracks WHERE track_key = ?1 AND profile_id = ?3), ''),
+               ?7)
+             ON CONFLICT(track_key, profile_id) DO UPDATE SET
+               track_label = excluded.track_label,
+               profile_name = excluded.profile_name,
+               resume_strategy = excluded.resume_strategy,
+               daily_limit = excluded.daily_limit,
+               breaker_date = COALESCE((SELECT breaker_date FROM account_tracks WHERE track_key = excluded.track_key AND profile_id = excluded.profile_id), excluded.breaker_date),
+               breaker_reason = COALESCE((SELECT breaker_reason FROM account_tracks WHERE track_key = excluded.track_key AND profile_id = excluded.profile_id), excluded.breaker_reason),
+               updated_at = excluded.updated_at",
             params![track_key, track_label, profile_id, profile_name, resume_strategy, daily_limit, now],
         )
         .map_err(|e| e.to_string())?;
-        Ok(())
+        tx.commit().map_err(|e|e.to_string())
     }
 
     pub fn set_track_breaker(&self, profile_id: &str, reason: &str) {
@@ -994,18 +2001,12 @@ impl Database {
     pub fn clear_track_breaker(&self, profile_id: Option<&str>) {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
-        if let Some(pid) = profile_id {
+        let pid = profile_id.map(str::to_owned).unwrap_or_else(|| self.active_profile_id_on(&conn));
+        if valid_profile_id(&pid) {
             conn.execute(
                 "UPDATE account_tracks SET breaker_date = '', breaker_reason = '', updated_at = ?1 WHERE profile_id = ?2",
                 params![now, pid],
-            )
-            .ok();
-        } else {
-            conn.execute(
-                "UPDATE account_tracks SET breaker_date = '', breaker_reason = '', updated_at = ?1",
-                params![now],
-            )
-            .ok();
+            ).ok();
         }
     }
 
@@ -1017,8 +2018,8 @@ impl Database {
              WHERE profile_id = ?1
                AND COALESCE(NULLIF(platform, ''), 'boss') = 'boss'
                AND status IN ('DELIVERED', 'SENT')
-               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED')
-               AND substr(created_at, 1, 10) = ?2",
+               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED', 'UNREAD_FOLLOWUP')
+               AND date(created_at, 'localtime') = ?2",
             params![profile_id, today],
             |r| r.get(0),
         )
@@ -1034,8 +2035,8 @@ impl Database {
              FROM delivery_logs
              WHERE profile_id = ?1
                AND status IN ('DELIVERED', 'SENT')
-               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED')
-               AND substr(created_at, 1, 10) = ?2
+               AND action NOT IN ('BOSS_HISTORY_SYNC', 'PLATFORM_SYNC', 'PLATFORM_IMPORT', 'EMAIL_DRAFT_IMPORT', 'BOSS_ALREADY_CONTACTED', 'UNREAD_FOLLOWUP')
+               AND date(created_at, 'localtime') = ?2
              GROUP BY plat",
         ) {
             if let Ok(rows) = stmt.query_map(params![profile_id, today], |row| {
@@ -1104,10 +2105,11 @@ impl Database {
 
     pub fn get_resume(&self, track_key: &str) -> Option<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         conn.query_row(
             "SELECT track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at
-             FROM resumes WHERE track_key = ?1",
-            params![track_key],
+             FROM resumes WHERE profile_id = ?1 AND track_key = ?2",
+            params![profile, track_key],
             |row| {
                 let skills = parse_json_str(row.get(5).ok(), json!([]));
                 let experiences = parse_json_str(row.get(6).ok(), json!([]));
@@ -1135,13 +2137,14 @@ impl Database {
 
     pub fn get_all_resumes(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at FROM resumes ORDER BY track_key",
+            "SELECT track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at FROM resumes WHERE profile_id = ?1 ORDER BY track_key",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map([], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile], |row| {
             Ok(json!({
                 "track_key": row.get::<_, String>(0)?,
                 "source": row.get::<_, String>(1)?,
@@ -1186,6 +2189,7 @@ impl Database {
 
     pub fn upsert_resume(&self, track_key: &str, data: &Value) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let now = now_iso();
         let source = data.get("source").and_then(|v| v.as_str()).unwrap_or("manual");
         let candidate_name = data
@@ -1210,10 +2214,11 @@ impl Database {
         let synced_at = data.get("synced_at").and_then(|v| v.as_str());
 
         conn.execute(
-            "INSERT OR REPLACE INTO resumes (track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT OR REPLACE INTO resumes (track_key, profile_id, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 track_key,
+                profile,
                 source,
                 candidate_name,
                 years_label,
@@ -1383,13 +2388,14 @@ impl Database {
 
     pub fn list_blacklist(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT id, company_name, normalized_root, reason, created_at FROM blacklist_companies ORDER BY id DESC",
+            "SELECT id, company_name, normalized_root, reason, created_at FROM blacklist_companies WHERE profile_id = ?1 ORDER BY id DESC",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map([], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "company_name": row.get::<_, String>(1)?,
@@ -1423,16 +2429,17 @@ impl Database {
         let norm = normalize_company_name(cname);
         let root = if norm.is_empty() { cname.to_lowercase() } else { norm };
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let now = now_iso();
         conn.execute(
-            "INSERT OR IGNORE INTO blacklist_companies (company_name, normalized_root, reason, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![cname, root, reason, now],
+            "INSERT OR IGNORE INTO blacklist_companies (company_name, normalized_root, reason, created_at, profile_id) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cname, root, reason, now, profile],
         )
         .map_err(|e| e.to_string())?;
         if !root.is_empty() {
             conn.execute(
-                "UPDATE jobs SET zone = 'RED', risk_score = 95, updated_at = ?1 WHERE normalized_company = ?2 OR company_name = ?3",
-                params![now, root, cname],
+                "UPDATE jobs SET zone = 'RED', risk_score = 95, updated_at = ?1 WHERE account_profile_id = ?4 AND (normalized_company = ?2 OR company_name = ?3)",
+                params![now, root, cname, profile],
             )
             .ok();
         }
@@ -1441,8 +2448,12 @@ impl Database {
 
     pub fn remove_blacklist(&self, id: i64) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM blacklist_companies WHERE id = ?1", params![id])
-            .map_err(|e| e.to_string())?;
+        let profile = self.active_profile_id_on(&conn);
+        conn.execute(
+            "DELETE FROM blacklist_companies WHERE id = ?1 AND profile_id = ?2",
+            params![id, profile],
+        )
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -1463,8 +2474,31 @@ impl Database {
             .get("work_time_hint")
             .cloned()
             .unwrap_or(json!(""));
+        let chat_arr = chat_messages.as_array().cloned().unwrap_or_default();
+        let summary = crate::chat_time::summarize_messages(&chat_arr);
+        let meta_last_ms = external_meta.get("last_message_at_ms").and_then(Value::as_i64);
+        let meta_last_date = external_meta
+            .get("last_message_date")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let meta_precision = external_meta
+            .get("last_message_precision")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let last_message_at_ms = summary.msg_ts_ms.or(meta_last_ms);
+        let last_message_date = summary.msg_date.clone().or(meta_last_date);
+        let last_message_precision = if !chat_arr.is_empty() {
+            summary.precision.as_str().to_string()
+        } else {
+            meta_precision.unwrap_or_else(|| summary.precision.as_str().to_string())
+        };
+        let list_order = external_meta.get("list_order").cloned().unwrap_or(Value::Null);
 
-        Ok(json!({
+        Ok(crate::platform_sync::with_native_stage(json!({
             "id": row.get::<_, i64>(0)?,
             "external_id": row.get::<_, Option<String>>(1)?,
             "job_title": row.get::<_, String>(2)?,
@@ -1524,7 +2558,12 @@ impl Database {
             "jd_body": row.get::<_, Option<String>>(54)?,
             "customer_scale": row.get::<_, String>(55)?,
             "customer_address": row.get::<_, String>(56)?,
-        }))
+            "account_profile_id": row.get::<_, String>(57)?,
+            "last_message_at_ms": last_message_at_ms,
+            "last_message_date": last_message_date,
+            "last_message_precision": last_message_precision,
+            "list_order": list_order,
+        })))
     }
 
     const JOB_SELECT_COLS: &'static str = "
@@ -1535,8 +2574,18 @@ impl Database {
         apply_advice, filter_status, filter_reason, work_address, area_district, longitude, latitude,
         customer_brand, commute_json, custom_greeting, status, notes, assigned_profile_id,
         chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
-        platform_stage, last_synced_at, created_at, updated_at, intel_json, jd_body, customer_scale, customer_address
+        platform_stage, last_synced_at, created_at, updated_at, intel_json, jd_body, customer_scale, customer_address,
+        account_profile_id
     ";
+
+    pub fn owns_job(&self, id: i64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        valid_profile_id(&profile) && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND account_profile_id=?2)",
+            params![id, profile], |r| r.get(0),
+        ).unwrap_or(false)
+    }
 
     pub fn get_job_by_id(&self, id: i64) -> Option<Value> {
         let conn = self.conn.lock().unwrap();
@@ -1544,17 +2593,19 @@ impl Database {
         conn.query_row(&sql, params![id], Self::row_to_job)
             .optional()
             .unwrap_or(None)
+            .filter(|job| self.task_profile.as_ref().is_none_or(|p| job["account_profile_id"] == *p))
     }
 
     pub fn get_jobs(&self, filter: &JobFilter) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let sql = format!(
-            "SELECT {} FROM jobs ORDER BY match_score DESC, id DESC",
+            "SELECT {} FROM jobs WHERE account_profile_id = ?1 ORDER BY match_score DESC, id DESC",
             Self::JOB_SELECT_COLS
         );
         let mut all = Vec::new();
         if let Ok(mut stmt) = conn.prepare(&sql) {
-            if let Ok(rows) = stmt.query_map([], Self::row_to_job) {
+            if let Ok(rows) = stmt.query_map(params![profile], Self::row_to_job) {
                 for r in rows.flatten() {
                     all.push(r);
                 }
@@ -1568,6 +2619,7 @@ impl Database {
     /// so loading thousands of jobs takes milliseconds instead of hundreds of milliseconds.
     pub fn get_jobs_for_state(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let sql = "
             SELECT
                 id, external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
@@ -1578,15 +2630,17 @@ impl Database {
                 chat_messages_json, boss_unread_count, boss_stage, is_favorite, platform, external_meta_json,
                 platform_stage, last_synced_at, created_at, updated_at,
                 CASE WHEN tailored_resume_json LIKE '%image_delivery%' THEN COALESCE(json_extract(tailored_resume_json, '$.image_delivery'), 'NONE') ELSE 'NONE' END,
-                CASE WHEN intel_json LIKE '%\"company_report\"%' THEN 1 ELSE 0 END, customer_brand, customer_address
+                CASE WHEN intel_json LIKE '%\"company_report\"%' THEN 1 ELSE 0 END, customer_brand, customer_address,
+                account_profile_id
             FROM jobs
+            WHERE account_profile_id = ?1
             ORDER BY match_score DESC, id DESC
         ";
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(sql) else {
             return out;
         };
-        let Ok(rows) = stmt.query_map([], |row| {
+        let Ok(rows) = stmt.query_map(params![profile], |row| {
             let match_raw: String = row.get::<_, Option<String>>(23)?.unwrap_or_default();
             let match_val = if match_raw.len() > 2 {
                 parse_json_str_ref(&match_raw, json!({}))
@@ -1622,7 +2676,7 @@ impl Database {
             let image_delivery: String = row.get::<_, Option<String>>(44)?.unwrap_or_else(|| "NONE".to_string());
             let company_report_ready: bool = row.get::<_, i64>(45).unwrap_or(0) != 0;
 
-            Ok(json!({
+            Ok(crate::platform_sync::with_native_stage(json!({
                 "id": row.get::<_, i64>(0)?,
                 "external_id": row.get::<_, Option<String>>(1)?,
                 "job_title": row.get::<_, String>(2)?,
@@ -1673,7 +2727,8 @@ impl Database {
                 "company_report_ready": company_report_ready,
                 "customer_brand": row.get::<_, String>(46)?,
                 "customer_address": row.get::<_, String>(47)?,
-            }))
+                "account_profile_id": row.get::<_, String>(48)?,
+            })))
         }) else {
             return out;
         };
@@ -1814,19 +2869,61 @@ impl Database {
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("boss");
+        let active_profile = self.active_profile_id_on(&conn);
+        let account_profile_id = {
+            let explicit = job
+                .get("account_profile_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if !explicit.is_empty() {
+                explicit.to_string()
+            } else {
+                let assigned = job
+                    .get("assigned_profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let source = job
+                    .get("source_profile_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if !assigned.is_empty() && !source.is_empty() && assigned == source {
+                    assigned.to_string()
+                } else if !assigned.is_empty() && source.is_empty() {
+                    assigned.to_string()
+                } else if assigned.is_empty() && !source.is_empty() {
+                    source.to_string()
+                } else {
+                    active_profile.clone()
+                }
+            }
+        };
 
+        if self.task_profile.as_ref().is_some_and(|p| *p != account_profile_id) {
+            return Err("岗位归属与任务账号不一致".into());
+        }
         let existing_id: Option<i64> = if let Some(ref eid) = ext_id {
-            conn.query_row("SELECT id FROM jobs WHERE external_id = ?1", params![eid], |r| r.get(0))
-                .optional()
-                .unwrap_or(None)
+            conn.query_row(
+                "SELECT id FROM jobs WHERE external_id = ?1 AND platform = ?2 AND account_profile_id = ?3",
+                params![eid, platform, account_profile_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
         } else {
             None
         }
         .or_else(|| {
+            // Two platform records can share both a company and a display title.
+            if job["match_external_id_only"] == true {
+                return None;
+            }
             if !norm_company.is_empty() && !job_title.is_empty() {
                 conn.query_row(
-                    "SELECT id FROM jobs WHERE normalized_company = ?1 AND lower(trim(job_title)) = lower(trim(?2)) AND platform = ?3 LIMIT 1",
-                    params![norm_company, job_title, platform],
+                    "SELECT id FROM jobs WHERE normalized_company = ?1 AND lower(trim(job_title)) = lower(trim(?2)) AND platform = ?3 AND account_profile_id = ?4 LIMIT 1",
+                    params![norm_company, job_title, platform, account_profile_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -1853,7 +2950,7 @@ impl Database {
 
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let result = if let Some(id) = existing_id {
-            conn.execute(
+            let changed = tx.execute(
                 "UPDATE jobs SET
                     external_id = COALESCE(?1, external_id),
                     job_title = CASE WHEN ?2 != '' THEN ?2 ELSE job_title END,
@@ -1893,11 +2990,11 @@ impl Database {
                     commute_json = CASE WHEN ?36 != '{}' THEN ?36 ELSE commute_json END,
                     platform = ?37,
                     platform_stage = CASE WHEN ?38 != '' THEN ?38 ELSE platform_stage END,
-                    external_meta_json = CASE WHEN ?39 != '{}' THEN ?39 ELSE external_meta_json END,
+                    external_meta_json = CASE WHEN ?39 != '{}' THEN json_patch(external_meta_json,?39) ELSE external_meta_json END,
                     intel_json = CASE WHEN ?42 != '{}' THEN ?42 ELSE intel_json END,
                     last_synced_at = CASE WHEN ?40 != '' THEN ?40 ELSE last_synced_at END,
                     updated_at = ?41
-                 WHERE id = ?43",
+                 WHERE id = ?43 AND account_profile_id = ?44",
                 params![
                     ext_id,
                     job_title,
@@ -1942,14 +3039,16 @@ impl Database {
                     now,
                     intel_json,
                     id,
+                    account_profile_id,
                 ],
             )
             .map_err(|e| format!("update job failed: {e}"))?;
+            if changed != 1 { return Err("岗位不存在".into()); }
             (id, false)
         } else {
             conn.execute(
                 "INSERT INTO jobs (
-                    external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
+                    external_id, account_profile_id, job_title, company_name, normalized_company, scale, financing, industry, city,
                     recruiter_title, recruiter_name, recruiter_active, salary_range, experience_req, education_req,
                     jd_text, company_intro, job_url, source_profile_id, parsed_json, risk_score, zone, recommended_track,
                     manual_track, assigned_profile_id, evidence_json, intel_summary, match_score, match_json,
@@ -1958,16 +3057,17 @@ impl Database {
                     is_favorite, platform, platform_stage, external_meta_json, last_synced_at, created_at, updated_at
                     , intel_json
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                    ?9, ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
-                    ?23, ?24, ?25, ?26, ?27, ?28,
-                    ?29, ?30, ?31, ?32, ?33, ?34,
-                    ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42,
-                    ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23,
+                    ?24, ?25, ?26, ?27, ?28, ?29,
+                    ?30, ?31, ?32, ?33, ?34, ?35,
+                    ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43,
+                    ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51
                 )",
                 params![
                     ext_id,
+                    account_profile_id,
                     job_title,
                     company_name,
                     norm_company,
@@ -2093,6 +3193,14 @@ impl Database {
                 } else if k == "commute" {
                     sets.push("commute_json = ?".to_string());
                     vals.push(SqlValue::Text(serde_json::to_string(v).unwrap_or_else(|_| "{}".into())));
+                } else if k == "native_stage" {
+                    sets.push("external_meta_json = json_set(CASE WHEN json_valid(external_meta_json) THEN external_meta_json ELSE '{}' END, '$.native_stage', ?)".to_string());
+                    vals.push(SqlValue::Text(v.as_str().unwrap_or("").to_string()));
+                } else if k == "external_meta" {
+                    sets.push("external_meta_json = ?".to_string());
+                    vals.push(SqlValue::Text(
+                        serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+                    ));
                 } else if k == "chat_messages" {
                     sets.push("chat_messages_json = ?".to_string());
                     vals.push(SqlValue::Text(serde_json::to_string(v).unwrap_or_else(|_| "[]".into())));
@@ -2100,12 +3208,15 @@ impl Database {
             }
 
             vals.push(SqlValue::Integer(id));
-            let sql = format!("UPDATE jobs SET {} WHERE id = ?", sets.join(", "));
+            vals.push(SqlValue::Text(self.active_profile_id_on(&conn)));
+            let sql = format!("UPDATE jobs SET {} WHERE id = ? AND account_profile_id = ?", sets.join(", "));
             let params_ref: Vec<&dyn rusqlite::ToSql> =
                 vals.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
             let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-            tx.execute(&sql, params_ref.as_slice())
-                .map_err(|e| format!("update_job_fields failed: {e}"))?;
+            if tx.execute(&sql, params_ref.as_slice())
+                .map_err(|e| format!("update_job_fields failed: {e}"))? != 1 {
+                return Ok(None);
+            }
             if patch.contains_key("jd_text") {
                 crate::job_sections::refresh(&tx, id).map_err(|e| e.to_string())?;
             }
@@ -2118,34 +3229,42 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let fav_int = if is_favorite { 1i64 } else { 0i64 };
+        let profile = self.active_profile_id_on(&conn);
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let mut count = 0usize;
         for &id in ids {
-            count += conn
-                .execute(
-                    "UPDATE jobs SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![fav_int, now, id],
-                )
-                .unwrap_or(0);
+            if tx.execute(
+                "UPDATE jobs SET is_favorite = ?1, updated_at = ?2 WHERE id = ?3 AND account_profile_id = ?4",
+                params![fav_int, now, id, profile],
+            ).map_err(|e| e.to_string())? != 1 {
+                return Err("岗位不存在".into());
+            }
+            count += 1;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
     }
 
     pub fn batch_override_filter(&self, ids: &[i64], filter_status: &str) -> Result<usize, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        let profile = self.active_profile_id_on(&conn);
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
         let mut count = 0usize;
         for &id in ids {
-            count += conn
-                .execute(
-                    "UPDATE jobs SET filter_status = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![filter_status, now, id],
-                )
-                .unwrap_or(0);
+            if tx.execute(
+                "UPDATE jobs SET filter_status = ?1, updated_at = ?2 WHERE id = ?3 AND account_profile_id = ?4",
+                params![filter_status, now, id, profile],
+            ).map_err(|e| e.to_string())? != 1 {
+                return Err("岗位不存在".into());
+            }
+            count += 1;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(count)
     }
 
-    fn insert_delivery_log_on(conn: &Connection, log: &Value, now: &str) -> Result<i64, String> {
+    fn insert_delivery_log_on(&self, conn: &Connection, log: &Value, now: &str) -> Result<i64, String> {
         let job_id = log.get("job_id").and_then(|v| v.as_i64()).unwrap_or(0);
         let company_name = log.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
         let norm_company = {
@@ -2153,7 +3272,13 @@ impl Database {
             if n.is_empty() { normalize_company_name(company_name) } else { n.to_string() }
         };
         let track_key = log.get("track_key").and_then(|v| v.as_str()).unwrap_or("primary");
-        let profile_id = log.get("profile_id").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROFILE_ID);
+        let profile_id = log
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_profile_id_on(conn));
         let action = log.get("action").and_then(|v| v.as_str()).unwrap_or("GREET");
         let greeting_text = log.get("greeting_text").and_then(|v| v.as_str()).unwrap_or("");
         let status = log.get("status").and_then(|v| v.as_str()).unwrap_or("SENT");
@@ -2194,19 +3319,29 @@ impl Database {
     pub fn insert_delivery_log(&self, log: &Value) -> Result<i64, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
-        Self::insert_delivery_log_on(&conn, log, &now)
+        self.insert_delivery_log_on(&conn, log, &now)
     }
 
     pub fn list_delivery_logs(&self, limit: usize) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        Self::list_delivery_logs_on(&conn, &profile, limit)
+    }
+
+    pub fn list_delivery_logs_for_profile(&self, profile_id: &str, limit: usize) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        Self::list_delivery_logs_on(&conn, profile_id, limit)
+    }
+
+    fn list_delivery_logs_on(conn: &Connection, profile_id: &str, limit: usize) -> Vec<Value> {
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, job_id, company_name, normalized_company, track_key, profile_id, action, greeting_text, status, detail, job_title, text_sent, image_sent, image_status, platform, proof_json, created_at
-             FROM delivery_logs ORDER BY id DESC LIMIT ?1",
+             FROM delivery_logs WHERE profile_id = ?1 ORDER BY id DESC LIMIT ?2",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile_id, limit as i64], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "job_id": row.get::<_, i64>(1)?,
@@ -2234,48 +3369,47 @@ impl Database {
         out
     }
 
-    /// 按岗位、公司、HR（哈希）查非草稿投递记录；仅返回判定所需字段，不回传招呼原文。
+    /// 统一历史冲突查询：真实已投/已沟通与发送结果未知均按需拦截；
+    /// DRAFT / 零发送 FAILED / 明确未发送 PREPARED / OFFLINE 等不再误判为冲突。
+    pub fn check_history_conflict(
+        &self,
+        job_id: i64,
+        company_name: &str,
+        hr_key: &str,
+    ) -> Option<crate::history_guard::HistoryConflict> {
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        crate::history_guard::find_history_conflict_on(
+            &conn,
+            &profile,
+            job_id,
+            company_name,
+            hr_key,
+        )
+    }
+
+    pub fn has_job_closed_log(&self, job_id: i64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        crate::history_guard::has_job_closed_log_on(&conn, &profile, job_id)
+    }
+
+    pub fn can_recheck_prepared_job(&self, job_id: i64) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        crate::history_guard::can_recheck_prepared_job_on(&conn, &profile, job_id)
+    }
+
+    /// 按岗位、公司、HR（哈希）查历史冲突；保留旧签名以兼容调用与测试。
     pub fn find_greeting_conflict(
         &self,
         job_id: i64,
         company_name: &str,
         hr_key: &str,
-        include_draft: bool,
+        _include_draft: bool,
     ) -> Option<Value> {
-        let conn = self.conn.lock().unwrap();
-        let company = company_name.trim();
-        let norm = normalize_company_name(company);
-        let hr = hr_key.trim();
-        let status_clause = if include_draft { "1=1" } else { "status != 'DRAFT'" };
-        let sql = format!(
-            "SELECT id, job_id, status, action, profile_id, created_at,
-                    CASE WHEN job_id = ?1 THEN 'job'
-                         WHEN (?2 != '' AND normalized_company = ?2) OR (?3 != '' AND company_name = ?3) THEN 'company'
-                         ELSE 'hr' END AS scope
-             FROM delivery_logs
-             WHERE {status_clause}
-               AND (job_id = ?1
-                 OR (?2 != '' AND normalized_company = ?2)
-                 OR (?3 != '' AND company_name = ?3)
-                 OR (?4 != '' AND hr_key = ?4))
-             ORDER BY CASE WHEN job_id = ?1 THEN 0
-                           WHEN (?2 != '' AND normalized_company = ?2) OR (?3 != '' AND company_name = ?3) THEN 1
-                           ELSE 2 END, id DESC
-             LIMIT 1"
-        );
-        conn.query_row(&sql, params![job_id, norm, company, hr], |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "job_id": row.get::<_, i64>(1)?,
-                "status": row.get::<_, String>(2)?,
-                "action": row.get::<_, String>(3)?,
-                "profile_id": row.get::<_, String>(4)?,
-                "created_at": row.get::<_, String>(5)?,
-                "scope": row.get::<_, String>(6)?,
-            }))
-        })
-        .optional()
-        .unwrap_or(None)
+        self.check_history_conflict(job_id, company_name, hr_key)
+            .map(|conflict| conflict.to_json())
     }
 
     fn normalize_first_greeting_image_fields(
@@ -2290,6 +3424,47 @@ impl Database {
             (false, "UNKNOWN") if allow_unknown_status => Ok(("UNKNOWN", 0)),
             _ => Err("图片回执字段不一致，拒绝写入".into()),
         }
+    }
+
+    /// Resolve precisely one pending native application and its job atomically.
+    pub(crate) fn finish_native_apply(
+        &self,
+        job_id: i64,
+        log_id: i64,
+        platform: &str,
+        outcome: &str,
+        space: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let now = now_iso();
+        let profile = self.active_profile_id_on(&tx);
+        let proof = json!({"source":"auto_apply","outcome":outcome,"taskSpaceId":space});
+        let changed = tx
+            .execute(
+                "UPDATE delivery_logs SET status=?1,detail=?1,proof_json=?2,created_at=?3
+            WHERE id=?4 AND job_id=?5 AND platform=?6 AND profile_id=?7 AND status='PENDING' AND action='AUTO_APPLY'",
+                params![outcome, proof.to_string(), now, log_id, job_id, platform, profile],
+            )
+            .map_err(|e| e.to_string())?;
+        if changed != 1 {
+            return Err("预约已变更，禁止重复确认".into());
+        }
+        let next = match outcome {
+            "SENT" => "DELIVERED",
+            "PREPARED_HANDOFF" => "PREPARED",
+            "ALREADY_CONTACTED" => "CONTACTED",
+            "OFFLINE" => "OFFLINE",
+            _ => "NEW",
+        };
+        let changed=tx.execute("UPDATE jobs SET status=CASE WHEN status='NEW' THEN ?1 ELSE status END,
+            platform_stage=CASE WHEN ?1='DELIVERED' AND platform_stage='' THEN ?2 ELSE platform_stage END,
+            external_meta_json=CASE WHEN ?1='DELIVERED' AND platform_stage='' THEN json_set(external_meta_json,'$.native_stage','APPLIED') ELSE external_meta_json END,
+            updated_at=?3 WHERE id=?4 AND platform=?5 AND account_profile_id=?6",params![next,if platform=="job51" {"已申请"} else {"已投递"},now,job_id,platform,profile]).map_err(|e|e.to_string())?;
+        if changed != 1 {
+            return Err("岗位与预约不一致".into());
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     /// 自动首招呼仅在脚本核实 SENT 后调用：事务更新岗位为已沟通，并把待确认记录改为真实原文/时间。
@@ -2335,16 +3510,20 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        if profile_id != self.active_profile_id_on(&tx) {
+            return Err("首招呼账号不一致".into());
+        }
         let job_updated = tx
             .execute(
                 "UPDATE jobs SET
                     status = CASE WHEN status IN ('REPLIED', 'INTERVIEW') THEN status ELSE 'DELIVERED' END,
-                    platform_stage = CASE WHEN platform_stage = '' THEN '已沟通' ELSE platform_stage END,
+                    platform_stage = CASE WHEN platform_stage = '' THEN '仅沟通' ELSE platform_stage END,
+                    external_meta_json=json_set(external_meta_json,'$.native_stage','CHATTING'),
                     boss_stage = CASE WHEN boss_stage = '' THEN 'CHATTING' ELSE boss_stage END,
                     custom_greeting = CASE WHEN custom_greeting = '' THEN ?1 ELSE custom_greeting END,
                     assigned_profile_id = ?2,
                     updated_at = ?3
-                 WHERE id = ?4",
+                 WHERE id = ?4 AND account_profile_id = ?2",
                 params![text, profile_id, now, job_id],
             )
             .map_err(|e| format!("commit_first_greeting_sent job failed: {e}"))?;
@@ -2362,8 +3541,8 @@ impl Database {
                 "UPDATE delivery_logs
                  SET status = 'SENT', greeting_text = ?1, text_sent = 1, image_sent = ?8, image_status = ?9,
                      detail = ?2, hr_key = ?3, proof_json = ?4, created_at = ?5
-                 WHERE id = ?6 AND job_id = ?7 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
-                params![text, detail, hr_key, proof_json, now, log_id, job_id, image_sent_flag, image_status],
+                 WHERE id = ?6 AND job_id = ?7 AND profile_id = ?10 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
+                params![text, detail, hr_key, proof_json, now, log_id, job_id, image_sent_flag, image_status, profile_id],
             )
             .map_err(|e| format!("commit_first_greeting_sent log failed: {e}"))?;
         if log_updated != 1 {
@@ -2416,8 +3595,8 @@ impl Database {
                 "UPDATE delivery_logs
                  SET status = 'UNKNOWN', greeting_text = '', text_sent = 0, image_sent = ?1, image_status = ?2,
                      detail = ?3, hr_key = ?4, proof_json = ?5
-                 WHERE id = ?6 AND job_id = ?7 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
-                params![image_sent_flag, image_status, detail, hr_key, proof_json, log_id, job_id],
+                 WHERE id = ?6 AND job_id = ?7 AND profile_id = ?8 AND action = 'FIRST_GREETING' AND status = 'PENDING'",
+                params![image_sent_flag, image_status, detail, hr_key, proof_json, log_id, job_id, self.active_profile_id_on(&conn)],
             )
             .map_err(|e| format!("mark_first_greeting_unknown failed: {e}"))?;
         if changed != 1 {
@@ -2430,11 +3609,29 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
         let today = today_date_str();
+        let active_profile = self.active_profile_id_on(&conn);
+        let profile_id = run
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                run.get("profiles")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or(active_profile);
         conn.execute(
-            "INSERT INTO patrol_runs (run_date, mode, profiles_json, keywords_json, planned_quota, scanned_count, new_count, kept_count, filtered_count, status, summary, details_json, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO patrol_runs (run_date, profile_id, mode, profiles_json, keywords_json, planned_quota, scanned_count, new_count, kept_count, filtered_count, status, summary, details_json, started_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 run.get("run_date").and_then(|v| v.as_str()).unwrap_or(&today),
+                profile_id,
                 run.get("mode").and_then(|v| v.as_str()).unwrap_or("PATROL"),
                 serde_json::to_string(run.get("profiles").unwrap_or(&json!([]))).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(run.get("keywords").unwrap_or(&json!([]))).unwrap_or_else(|_| "[]".into()),
@@ -2466,14 +3663,15 @@ impl Database {
 
     pub fn list_patrol_runs(&self, limit: usize) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, run_date, mode, profiles_json, keywords_json, planned_quota, scanned_count, new_count, kept_count, filtered_count, status, summary, details_json, started_at, finished_at
-             FROM patrol_runs ORDER BY id DESC LIMIT ?1",
+             FROM patrol_runs WHERE profile_id = ?1 ORDER BY id DESC LIMIT ?2",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile, limit as i64], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "run_date": row.get::<_, String>(1)?,
@@ -2722,14 +3920,15 @@ impl Database {
     }
 
     pub fn get_funnel_stats_from_jobs(&self, all_jobs: &[Value], city_scope_filter: Option<&JobFilter>) -> Value {
-        let all_refs: Vec<&Value> = all_jobs.iter().collect();
+        let all_refs: Vec<&Value> = all_jobs.iter()
+            .filter(|j| !crate::platform_sync::is_message_center(j)).collect();
         let summary = Self::summarize_funnel_subset(&all_refs);
 
         let by_platform: Vec<Value> = PLATFORM_DEFS
             .iter()
             .map(|def| {
-                let sub: Vec<&Value> = all_jobs
-                    .iter()
+                let sub: Vec<&Value> = all_refs
+                    .iter().copied()
                     .filter(|j| j.get("platform").and_then(|v| v.as_str()).unwrap_or("boss") == def.platform)
                     .collect();
                 let mut m = Self::summarize_funnel_subset(&sub);
@@ -2740,8 +3939,8 @@ impl Database {
             })
             .collect();
 
-        let eligible: Vec<&Value> = all_jobs
-            .iter()
+        let eligible: Vec<&Value> = all_refs
+            .iter().copied()
             .filter(|j| j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "PASS")
             .collect();
         let direct_apply = eligible.iter().filter(|j| j.get("apply_advice").and_then(|v| v.as_str()) == Some("DIRECT_APPLY")).count();
@@ -2755,7 +3954,7 @@ impl Database {
         let mut kept_new = 0usize;
         let mut favorites = 0usize;
         let mut voice_count = 0usize;
-        for j in all_jobs {
+        for &j in &all_refs {
             let fs = j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS");
             let st = j.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             if fs != "FILTERED" {
@@ -2767,7 +3966,7 @@ impl Database {
 
         let mut city_counts: HashMap<String, usize> = HashMap::new();
         let scoped_city_total = if let Some(f) = city_scope_filter {
-            let scoped = Self::filter_jobs_vec(all_jobs.to_vec(), f, true);
+            let scoped = Self::filter_jobs_vec(all_refs.iter().copied().cloned().collect(), f, true);
             for j in &scoped {
                 let raw_city = j.get("city").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if raw_city.is_empty() { continue; }
@@ -2779,7 +3978,7 @@ impl Database {
             scoped.len()
         } else {
             let mut cnt = 0usize;
-            for j in all_jobs {
+            for &j in &all_refs {
                 if j.get("filter_status").and_then(|v| v.as_str()).unwrap_or("PASS") == "FILTERED" {
                     continue;
                 }
@@ -2803,7 +4002,7 @@ impl Database {
             "A": summary,
             "by_platform": by_platform,
             "eligible_jobs": eligible.len(),
-            "filtered_out": all_jobs.len().saturating_sub(eligible.len()),
+            "filtered_out": all_refs.len().saturating_sub(eligible.len()),
             "direct_apply": direct_apply,
             "revise_first": revise_first,
             "low_fit": low_fit,
@@ -2812,7 +4011,7 @@ impl Database {
             "interviews": summary["interviews"],
             "drafts": summary["drafts"],
             "skipped": skipped,
-            "total_jobs": all_jobs.len(),
+            "total_jobs": all_refs.len(),
             "kept_new": kept_new,
             "favorites": favorites,
             "voice_count": voice_count,
@@ -2823,14 +4022,24 @@ impl Database {
 
     pub fn get_platform_sync_states(&self) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        Self::get_platform_sync_states_on(&conn, &profile)
+    }
+
+    pub fn get_platform_sync_states_for_profile(&self, profile_id: &str) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        Self::get_platform_sync_states_on(&conn, profile_id)
+    }
+
+    fn get_platform_sync_states_on(conn: &Connection, profile_id: &str) -> Vec<Value> {
         let today = today_date_str();
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT platform, label, profile_id, enabled, status, breaker_date, breaker_reason, last_sync_at, last_ok_at, last_cursor_json, last_summary_json, updated_at FROM platform_sync_state",
+            "SELECT platform, label, profile_id, enabled, status, breaker_date, breaker_reason, last_sync_at, last_ok_at, last_cursor_json, last_summary_json, updated_at FROM platform_sync_state WHERE profile_id = ?1 ORDER BY platform",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map([], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile_id], |row| {
             let b_date: String = row.get(5)?;
             let b_reason: String = row.get(6)?;
             Ok(json!({
@@ -2857,23 +4066,43 @@ impl Database {
     }
 
     pub fn update_platform_sync_state(&self, platform: &str, patch: &Value) -> Result<(), String> {
+        let profile = patch
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_profile_id());
+        self.update_platform_sync_state_for(&profile, platform, patch)
+    }
+
+    pub fn update_platform_sync_state_for(
+        &self,
+        profile_id: &str,
+        platform: &str,
+        patch: &Value,
+    ) -> Result<(), String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
-        // Liepin supports search but has no delivery-sync adapter to seed this row.
-        if platform == "liepin" && patch.get("breaker_date").is_some() {
-            conn.execute(
-                "INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
-                 VALUES ('liepin', '猎聘', ?1, 0, 'IDLE', ?2)",
-                params![patch["profile_id"].as_str().unwrap_or(DEFAULT_PROFILE_ID), now],
-            ).map_err(|e| e.to_string())?;
-        }
+        let label = PLATFORM_DEFS
+            .iter()
+            .find(|d| d.platform == platform)
+            .map(|d| d.label)
+            .unwrap_or(platform);
+        conn.execute(
+            "INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
+             VALUES (?1, ?2, ?3, 1, 'IDLE', ?4)",
+            params![platform, label, profile_id, now],
+        )
+        .map_err(|e| e.to_string())?;
         let mut sets = vec!["updated_at = ?".to_string()];
         let mut vals: Vec<SqlValue> = vec![SqlValue::Text(now)];
 
         if let Some(obj) = patch.as_object() {
             for (k, v) in obj {
                 match k.as_str() {
-                    "profile_id" | "status" | "breaker_date" | "breaker_reason" | "last_sync_at"
+                    "profile_id" => {}
+                    "status" | "breaker_date" | "breaker_reason" | "last_sync_at"
                     | "last_ok_at" => {
                         sets.push(format!("{} = ?", k));
                         vals.push(SqlValue::Text(v.as_str().unwrap_or("").to_string()));
@@ -2895,8 +4124,9 @@ impl Database {
             }
         }
         vals.push(SqlValue::Text(platform.to_string()));
+        vals.push(SqlValue::Text(profile_id.to_string()));
         let sql = format!(
-            "UPDATE platform_sync_state SET {} WHERE platform = ?",
+            "UPDATE platform_sync_state SET {} WHERE platform = ? AND profile_id = ?",
             sets.join(", ")
         );
         let params_ref: Vec<&dyn rusqlite::ToSql> =
@@ -2909,12 +4139,20 @@ impl Database {
     pub fn insert_sync_event_with_id(&self, event: &Value) -> Result<Option<i64>, String> {
         let conn = self.conn.lock().unwrap();
         let now = now_iso();
+        let profile_id = event
+            .get("profile_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.active_profile_id_on(&conn));
         let changed = conn
             .execute(
-                "INSERT OR IGNORE INTO sync_events (platform, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT OR IGNORE INTO sync_events (platform, profile_id, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     event.get("platform").and_then(|v| v.as_str()).unwrap_or("boss"),
+                    profile_id,
                     event.get("job_id").and_then(|v| v.as_i64()),
                     event.get("event_type").and_then(|v| v.as_str()).unwrap_or("STATUS_CHANGE"),
                     event.get("dedup_key").and_then(|v| v.as_str()).unwrap_or(""),
@@ -3001,14 +4239,15 @@ impl Database {
 
     pub fn list_sync_events(&self, limit: usize) -> Vec<Value> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut out = Vec::new();
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, platform, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at
-             FROM sync_events ORDER BY id DESC LIMIT ?1",
+             FROM sync_events WHERE profile_id = ?1 ORDER BY id DESC LIMIT ?2",
         ) else {
             return out;
         };
-        if let Ok(rows) = stmt.query_map(params![limit as i64], |row| {
+        if let Ok(rows) = stmt.query_map(params![profile, limit as i64], |row| {
             Ok(json!({
                 "id": row.get::<_, i64>(0)?,
                 "platform": row.get::<_, String>(1)?,
@@ -3035,12 +4274,56 @@ impl Database {
         company_name: &str,
         job_title: &str,
     ) -> Option<Value> {
+        self.match_platform_chat("", "", company_name, job_title)
+    }
+
+    pub fn match_platform_chat(
+        &self,
+        platform: &str,
+        external_id: &str,
+        company_name: &str,
+        job_title: &str,
+    ) -> Option<Value> {
+        let profile = self.active_profile_id();
+        self.match_platform_chat_for_profile(platform, external_id, company_name, job_title, &profile)
+    }
+
+    pub fn match_platform_chat_for_profile(
+        &self,
+        platform: &str,
+        external_id: &str,
+        company_name: &str,
+        job_title: &str,
+        profile_id: &str,
+    ) -> Option<Value> {
         let norm_c = normalize_company_name(company_name);
-        let jobs = self.get_jobs(&JobFilter::default());
+        let conn = self.conn.lock().ok()?;
+        let sql = format!(
+            "SELECT {} FROM jobs WHERE account_profile_id = ?5 AND (?1='' OR platform=?1)
+            AND ((?2!='' AND external_id=?2) OR (?3!='' AND normalized_company!=''
+            AND (instr(normalized_company,?3)>0 OR instr(?3,normalized_company)>0))
+            OR (?4!='' AND company_name!='' AND (instr(company_name,?4)>0 OR instr(?4,company_name)>0)))
+            ORDER BY match_score DESC,id DESC",
+            Self::JOB_SELECT_COLS
+        );
+        let mut stmt = conn.prepare(&sql).ok()?;
+        let jobs = stmt
+            .query_map(
+                params![platform, external_id, norm_c, company_name, profile_id],
+                Self::row_to_job,
+            )
+            .ok()?
+            .flatten();
         let target_title = job_title.trim().to_lowercase();
         let mut best: Option<(i32, Value)> = None;
 
         for j in jobs {
+            if !platform.is_empty() && j["platform"] != platform {
+                continue;
+            }
+            if !external_id.is_empty() && j["external_id"] == external_id {
+                return Some(j);
+            }
             let jc = j.get("normalized_company").and_then(|v| v.as_str()).unwrap_or("");
             let jc_raw = j.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
             let jt = j
@@ -3051,14 +4334,24 @@ impl Database {
             let mut score = 0i32;
             if !norm_c.is_empty() && (jc == norm_c || jc.contains(&norm_c) || norm_c.contains(jc)) {
                 score += 100;
-            } else if !company_name.is_empty()
-                && (jc_raw.contains(company_name) || company_name.contains(jc_raw))
+            } else if !company_name.is_empty() && (jc_raw.contains(company_name) || company_name.contains(jc_raw))
             {
                 score += 60;
             } else {
                 continue;
             }
             if !target_title.is_empty() {
+                if !platform.is_empty()
+                    && !jt.is_empty()
+                    && !jt.contains(&target_title)
+                    && !target_title.contains(&jt)
+                    && !matches!(
+                        target_title.as_str(),
+                        "猎聘沟通岗位" | "智联沟通岗位" | "51job投递岗位" | "牛客投递岗位"
+                    )
+                {
+                    continue;
+                }
                 if jt == target_title {
                     score += 50;
                 } else if jt.contains(&target_title) || target_title.contains(&jt) {
@@ -3096,24 +4389,136 @@ impl Database {
         self.update_job_fields(job_id, &patch)
     }
 
+    fn repair_job_chat_times_inner(&self, job_id: i64, dry_run: bool) -> Result<(Option<Value>, bool), String> {
+        let Some(job) = self.get_job_by_id(job_id) else {
+            return Ok((None, false));
+        };
+        let msgs = job
+            .get("chat_messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let ref_iso = now_iso();
+        let (cleaned, changed_msgs) = crate::chat_time::sanitize_chat_messages(&msgs, &ref_iso);
+        let summary = crate::chat_time::summarize_messages(&cleaned);
+        let old_meta = job
+            .get("external_meta")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut meta = old_meta.clone();
+        meta.insert(
+            "last_message_at_ms".to_string(),
+            summary
+                .msg_ts_ms
+                .map(Value::from)
+                .unwrap_or(Value::Null),
+        );
+        meta.insert(
+            "last_message_date".to_string(),
+            summary
+                .msg_date
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+        );
+        meta.insert(
+            "last_message_precision".to_string(),
+            json!(summary.precision.as_str()),
+        );
+        meta.insert(
+            "last_message_time_raw".to_string(),
+            json!(summary.raw.clone()),
+        );
+        let changed_meta = meta != old_meta;
+        if !changed_msgs && !changed_meta {
+            return Ok((Some(job), false));
+        }
+        if dry_run {
+            return Ok((Some(job), true));
+        }
+        let mut patch = Map::new();
+        if changed_msgs {
+            patch.insert("chat_messages".to_string(), json!(cleaned));
+        }
+        if changed_meta {
+            patch.insert("external_meta".to_string(), Value::Object(meta));
+        }
+        let updated = self.update_job_fields(job_id, &patch)?;
+        Ok((updated, true))
+    }
+
+    /// Explicit, idempotent repair for one job's chat message times. Never runs
+    /// automatically when a database is opened, so read-only queries stay clean.
+    pub fn repair_job_chat_times(&self, job_id: i64) -> Result<Option<Value>, String> {
+        Ok(self.repair_job_chat_times_inner(job_id, false)?.0)
+    }
+
+    /// Explicit, idempotent repair for all jobs of the active profile.
+    /// When `dry_run` is true, inspects and reports affected jobs without writing.
+    pub fn repair_chat_message_times_with_options(&self, dry_run: bool) -> Result<Value, String> {
+        let ids: Vec<i64> = {
+            let conn = self.conn.lock().unwrap();
+            let profile = self.active_profile_id_on(&conn);
+            let mut ids = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM jobs WHERE account_profile_id = ?1 ORDER BY id ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map(params![profile], |r| r.get::<_, i64>(0)) {
+                    for r in rows.flatten() {
+                        ids.push(r);
+                    }
+                }
+            }
+            ids
+        };
+        let mut changed_job_ids: Vec<i64> = Vec::new();
+        for id in &ids {
+            let (_, changed) = self.repair_job_chat_times_inner(*id, dry_run)?;
+            if changed {
+                changed_job_ids.push(*id);
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "dryRun": dry_run,
+            "scanned": ids.len(),
+            "changed": changed_job_ids.len(),
+            "changedJobIds": changed_job_ids,
+        }))
+    }
+
+    /// Explicit, idempotent repair for all jobs of the active profile.
+    /// Returns a summary of scanned/changed job ids; safe to call repeatedly.
+    pub fn repair_chat_message_times(&self) -> Result<Value, String> {
+        self.repair_chat_message_times_with_options(false)
+    }
+
     pub fn purge_filtered_jobs(&self) -> usize {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM jobs WHERE filter_status = 'FILTERED'", [])
-            .unwrap_or(0)
+        let profile = self.active_profile_id_on(&conn);
+        conn.execute(
+            "DELETE FROM jobs WHERE filter_status = 'FILTERED' AND account_profile_id = ?1",
+            params![profile],
+        )
+        .unwrap_or(0)
     }
 
     pub fn delete_job(&self, id: i64) -> bool {
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM jobs WHERE id = ?1", params![id])
+        conn.execute("DELETE FROM jobs WHERE id = ?1 AND account_profile_id = ?2", params![id, self.active_profile_id_on(&conn)])
             .map(|c| c > 0)
             .unwrap_or(false)
     }
 
     pub fn list_known_external_ids(&self) -> Vec<String> {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut out = Vec::new();
-        if let Ok(mut stmt) = conn.prepare("SELECT external_id FROM jobs WHERE external_id IS NOT NULL AND external_id != ''") {
-            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT external_id FROM jobs WHERE account_profile_id = ?1 AND external_id IS NOT NULL AND external_id != ''",
+        ) {
+            if let Ok(rows) = stmt.query_map(params![profile], |r| r.get::<_, String>(0)) {
                 for r in rows.flatten() {
                     out.push(r);
                 }
@@ -3123,19 +4528,15 @@ impl Database {
     }
 
     pub fn get_company_delivery_history(&self, company_name: &str) -> Vec<Value> {
-        let norm = normalize_company_name(company_name);
-        let logs = self.list_delivery_logs(500);
-        logs.into_iter()
-            .filter(|l| {
-                let nc = l.get("normalized_company").and_then(|v| v.as_str()).unwrap_or("");
-                let cn = l.get("company_name").and_then(|v| v.as_str()).unwrap_or("");
-                (!norm.is_empty() && nc == norm) || cn == company_name
-            })
-            .collect()
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        crate::history_guard::find_company_logs_on(&conn, &profile, company_name)
     }
 
     pub fn get_company_history_map(&self) -> HashMap<String, Vec<Value>> {
-        let logs = self.list_delivery_logs(500);
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        let logs = crate::history_guard::list_profile_logs_on(&conn, &profile);
         let mut map: HashMap<String, Vec<Value>> = HashMap::new();
         for l in logs {
             let st = l.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -3163,7 +4564,13 @@ impl Database {
     }
 
     pub fn clear_platform_breaker(&self, platform: &str) {
-        let _ = self.update_platform_sync_state(
+        let profile = self.active_profile_id();
+        self.clear_platform_breaker_for(&profile, platform);
+    }
+
+    pub fn clear_platform_breaker_for(&self, profile_id: &str, platform: &str) {
+        let _ = self.update_platform_sync_state_for(
+            profile_id,
             platform,
             &json!({
                 "status": "IDLE",
@@ -3198,18 +4605,348 @@ impl Database {
 
     pub fn ack_sync_events(&self, ids: &[i64]) -> usize {
         let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
         let mut acked = 0usize;
         for &id in ids {
             acked += conn
-                .execute("UPDATE sync_events SET notified = 1 WHERE id = ?1", params![id])
+                .execute(
+                    "UPDATE sync_events SET notified = 1 WHERE id = ?1 AND profile_id = ?2",
+                    params![id, profile],
+                )
                 .unwrap_or(0);
         }
         acked
     }
 
+    pub fn count_legacy_unknown_jobs(&self) -> i64 {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE account_profile_id = ?1",
+            params![LEGACY_UNKNOWN_PROFILE],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn insert_patrol_outcomes(
+        &self,
+        run_id: i64,
+        profile_id: &str,
+        rows: &[Value],
+    ) -> Result<usize, String> {
+        if run_id <= 0 {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = now_iso();
+        let mut count = 0usize;
+        for row in rows {
+            let Some(job_id) = row
+                .get("job_id")
+                .or_else(|| row.get("jobId"))
+                .and_then(|v| v.as_i64())
+            else {
+                continue;
+            };
+            let code = row
+                .get("outcome_code")
+                .or_else(|| row.get("outcomeCode"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("PATROL_ONLY");
+            let reason = row
+                .get("reason_text")
+                .or_else(|| row.get("reasonText"))
+                .or_else(|| row.get("reason"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let evidence = row
+                .get("evidence")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let evidence_json = serde_json::to_string(&evidence).unwrap_or_else(|_| "{}".into());
+            let row_profile = row
+                .get("profile_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile_id);
+            conn.execute(
+                "INSERT INTO patrol_job_outcomes (run_id, job_id, profile_id, outcome_code, reason_text, evidence_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(run_id, job_id) DO UPDATE SET
+                   profile_id = excluded.profile_id,
+                   outcome_code = excluded.outcome_code,
+                   reason_text = excluded.reason_text,
+                   evidence_json = excluded.evidence_json,
+                   created_at = excluded.created_at",
+                params![run_id, job_id, row_profile, code, reason, evidence_json, now],
+            )
+            .map_err(|e| e.to_string())?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    pub fn list_patrol_outcomes(&self, run_id: i64, profile_id: &str) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT o.run_id, o.job_id, o.profile_id, o.outcome_code, o.reason_text, o.evidence_json, o.created_at,
+                    COALESCE(j.job_title,''), COALESCE(j.company_name,''), COALESCE(j.platform,''), COALESCE(j.status,''), COALESCE(j.filter_status,''), COALESCE(j.filter_reason,'')
+             FROM patrol_job_outcomes o
+             LEFT JOIN jobs j ON j.id = o.job_id
+             WHERE o.run_id = ?1 AND o.profile_id = ?2
+             ORDER BY o.job_id ASC",
+        ) else {
+            return out;
+        };
+        if let Ok(rows) = stmt.query_map(params![run_id, profile_id], |row| {
+            Ok(json!({
+                "run_id": row.get::<_, i64>(0)?,
+                "job_id": row.get::<_, i64>(1)?,
+                "profile_id": row.get::<_, String>(2)?,
+                "outcome_code": row.get::<_, String>(3)?,
+                "reason_text": row.get::<_, String>(4)?,
+                "evidence": parse_json_str(row.get(5).ok(), json!({})),
+                "created_at": row.get::<_, String>(6)?,
+                "job_title": row.get::<_, String>(7)?,
+                "company_name": row.get::<_, String>(8)?,
+                "platform": row.get::<_, String>(9)?,
+                "job_status": row.get::<_, String>(10)?,
+                "filter_status": row.get::<_, String>(11)?,
+                "filter_reason": row.get::<_, String>(12)?,
+            }))
+        }) {
+            for row in rows.flatten() {
+                out.push(row);
+            }
+        };
+        out
+    }
+
+    /// Outcomes for the current profile's latest patrol run. Old runs without
+    /// persisted rows are derived conservatively from real job/log state.
+    pub fn latest_patrol_outcomes(&self) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        let profile = self.active_profile_id_on(&conn);
+        let latest: Option<(i64, String, String, String, String, String)> = conn
+            .query_row(
+                "SELECT id, COALESCE(started_at,''), COALESCE(finished_at,''), COALESCE(run_date,''), COALESCE(summary,''), COALESCE(profiles_json,'[]')
+                 FROM patrol_runs WHERE profile_id = ?1 ORDER BY id DESC LIMIT 1",
+                params![profile],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let Some((run_id, started_at, finished_at, run_date, summary, _profiles)) = latest else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        {
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT o.run_id, o.job_id, o.profile_id, o.outcome_code, o.reason_text, o.evidence_json, o.created_at,
+                        COALESCE(j.job_title,''), COALESCE(j.company_name,''), COALESCE(j.platform,''), COALESCE(j.status,''), COALESCE(j.filter_status,''), COALESCE(j.filter_reason,'')
+                 FROM patrol_job_outcomes o
+                 LEFT JOIN jobs j ON j.id = o.job_id
+                 WHERE o.run_id = ?1 AND o.profile_id = ?2
+                 ORDER BY o.job_id ASC",
+            ) else {
+                return Vec::new();
+            };
+            if let Ok(rows) = stmt.query_map(params![run_id, profile], |row| {
+                Ok(json!({
+                    "run_id": row.get::<_, i64>(0)?,
+                    "job_id": row.get::<_, i64>(1)?,
+                    "profile_id": row.get::<_, String>(2)?,
+                    "outcome_code": row.get::<_, String>(3)?,
+                    "reason_text": row.get::<_, String>(4)?,
+                    "evidence": parse_json_str(row.get(5).ok(), json!({})),
+                    "created_at": row.get::<_, String>(6)?,
+                    "job_title": row.get::<_, String>(7)?,
+                    "company_name": row.get::<_, String>(8)?,
+                    "platform": row.get::<_, String>(9)?,
+                    "job_status": row.get::<_, String>(10)?,
+                    "filter_status": row.get::<_, String>(11)?,
+                    "filter_reason": row.get::<_, String>(12)?,
+                }))
+            }) {
+                for row in rows.flatten() {
+                    out.push(row);
+                }
+            };
+        }
+        if !out.is_empty() {
+            return out;
+        }
+        // Legacy derivation for runs created before patrol_job_outcomes existed.
+        let mut jobs: Vec<(i64, String, String, String, String, String, String)> = Vec::new();
+        let collect = |sql: &str, params_ref: &[&dyn rusqlite::ToSql]| -> Vec<(i64, String, String, String, String, String, String)> {
+            let mut v = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params_ref, |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                    ))
+                }) {
+                    for row in rows.flatten() {
+                        v.push(row);
+                    }
+                }
+            }
+            v
+        };
+        if !started_at.trim().is_empty() && !finished_at.trim().is_empty() {
+            jobs = collect(
+                "SELECT id, job_title, company_name, platform, status, filter_status, filter_reason FROM jobs
+                 WHERE account_profile_id = ?1 AND created_at >= ?2 AND created_at <= ?3 ORDER BY id ASC",
+                &[&profile, &started_at, &finished_at],
+            );
+        }
+        if jobs.is_empty() && !run_date.trim().is_empty() {
+            jobs = collect(
+                "SELECT id, job_title, company_name, platform, status, filter_status, filter_reason FROM jobs
+                 WHERE account_profile_id = ?1 AND substr(COALESCE(created_at,''),1,10) = ?2 ORDER BY id ASC",
+                &[&profile, &run_date],
+            );
+        }
+        for (job_id, title, company, platform, job_status, filter_status, filter_reason) in jobs {
+            let latest_log: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT COALESCE(status,''), COALESCE(action,'') FROM delivery_logs
+                     WHERE job_id = ?1 AND profile_id = ?2 ORDER BY id DESC LIMIT 1",
+                    params![job_id, profile],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            let (code, reason) = match latest_log.as_ref().map(|(s, _)| s.as_str()) {
+                Some("SENT") | Some("DELIVERED") => (
+                    "SENT",
+                    "已确认发送首招呼".to_string(),
+                ),
+                Some("PREPARED") => (
+                    "PREPARED_HANDOFF",
+                    "已打开聊天页但未收到平台发送回执，为防重复未自动补发，请打开原页核实".to_string(),
+                ),
+                Some("UNKNOWN") | Some("PENDING") => (
+                    "RECEIPT_UNKNOWN",
+                    "已尝试发送但未收到平台回执，为防重复未自动补发，请打开原页核实".to_string(),
+                ),
+                _ => {
+                    if job_status == "PREPARED" {
+                        (
+                            "PREPARED_HANDOFF",
+                            "已打开聊天页但未收到平台发送回执，为防重复未自动补发，请打开原页核实".to_string(),
+                        )
+                    } else if filter_status == "FILTERED" {
+                        (
+                            "FILTERED_OUT",
+                            if filter_reason.trim().is_empty() {
+                                "岗位未通过筛选，未发起打招呼".to_string()
+                            } else {
+                                format!("岗位未通过筛选（{}），未发起打招呼", filter_reason.trim())
+                            },
+                        )
+                    } else if job_status == "NEW" {
+                        (
+                            "NOT_SELECTED_CAP",
+                            "本轮自动打招呼已达发送上限或未排入发送队列，未发起打招呼".to_string(),
+                        )
+                    } else if matches!(job_status.as_str(), "DELIVERED" | "CONTACTED" | "REPLIED" | "INTERVIEW") {
+                        ("SENT", "该岗位已有沟通/投递记录".to_string())
+                    } else {
+                        (
+                            "PATROL_ONLY",
+                            "本轮仅巡检未发起自动打招呼，未发送".to_string(),
+                        )
+                    }
+                }
+            };
+            out.push(json!({
+                "run_id": run_id,
+                "job_id": job_id,
+                "profile_id": profile,
+                "outcome_code": code,
+                "reason_text": reason,
+                "evidence": {
+                    "derived": true,
+                    "run_summary": summary,
+                    "job_status": job_status,
+                    "filter_status": filter_status,
+                    "latest_log_status": latest_log.as_ref().map(|(s, _)| s.clone()),
+                },
+                "created_at": finished_at,
+                "job_title": title,
+                "company_name": company,
+                "platform": platform,
+                "job_status": job_status,
+                "filter_status": filter_status,
+                "filter_reason": filter_reason,
+            }));
+        }
+        out
+    }
+
+    pub fn resume_dir(&self, write: bool) -> Result<PathBuf, String> {
+        let profile = self.active_profile_id();
+        if !valid_profile_id(&profile) {
+            return Err("无效的账号绑定".into());
+        }
+        let dir = self.resume_assets_dir.join(profile_file_key(&profile));
+        if write {
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        }
+        let empty = match fs::symlink_metadata(&dir) {
+            Ok(m) if m.is_dir() && !m.is_symlink() => {
+                let root = self.resume_assets_dir.canonicalize().map_err(|e| e.to_string())?;
+                if dir.canonicalize().map_err(|e| e.to_string())? != root.join(profile_file_key(&profile)) {
+                    return Err("图片简历目录无效".into());
+                }
+                fs::read_dir(&dir).map_err(|e| e.to_string())?.next().is_none()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            _ => return Err("图片简历目录无效".into()),
+        };
+        let chosen = if !write && empty && self.get_setting("primary_profile_id").as_deref() == Some(&profile)
+        {
+            self.resume_assets_dir.clone()
+        } else {
+            dir
+        };
+        for name in [
+            "meta.json",
+            "resume-source.pdf",
+            "resume-image.png",
+            "resume-image.jpg",
+            "resume-image.jpeg",
+            "resume-image.webp",
+        ] {
+            match fs::symlink_metadata(chosen.join(name)) {
+                Ok(m) if m.is_file() && !m.is_symlink() => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err("图片简历文件无效".into()),
+            }
+        }
+        Ok(chosen)
+    }
+
     pub fn get_resume_image_meta(&self) -> Value {
-        let s = self.get_settings();
-        let meta_path = self.resume_assets_dir.join("meta.json");
+        let Ok(db) = self.for_profile(&self.active_profile_id()) else {
+            return json!({"exists":false});
+        };
+        let Ok(dir) = db.resume_dir(false) else {
+            return json!({"exists":false});
+        };
+        let s = db.get_settings();
+        let meta_path = dir.join("meta.json");
         let meta_json: Value = fs::read_to_string(&meta_path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -3226,24 +4963,41 @@ impl Database {
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
             .unwrap_or("");
+        let allowed = [
+            "resume-image.png",
+            "resume-image.jpg",
+            "resume-image.jpeg",
+            "resume-image.webp",
+        ];
         let rel = if !setting_rel.is_empty() {
             setting_rel
         } else if !meta_img_file.is_empty() {
             meta_img_file
         } else {
-            "resume-image.png"
+            allowed
+                .iter()
+                .copied()
+                .find(|name| dir.join(name).is_file())
+                .unwrap_or(allowed[0])
         };
-
-        let file_path = {
-            let p = PathBuf::from(rel);
-            if p.is_absolute() {
-                p
-            } else {
-                self.resume_assets_dir.join(rel)
-            }
+        // A legacy absolute path is usable only when it names this directory's file.
+        let Some(name) = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| allowed.contains(n))
+        else {
+            return json!({"exists":false});
         };
-        let exists = file_path.exists();
-        let fs_meta = if exists { fs::metadata(&file_path).ok() } else { None };
+        let file_path = dir.join(name);
+        if rel != name && Path::new(rel) != file_path {
+            return json!({"exists":false});
+        }
+        let exists = file_path.is_file();
+        let fs_meta = if exists {
+            fs::metadata(&file_path).ok()
+        } else {
+            None
+        };
         let bytes = fs_meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let mtime_iso = fs_meta
             .and_then(|m| m.modified().ok())
@@ -3285,7 +5039,7 @@ impl Database {
         } else {
             image_file
         };
-        let has_pdf = self.resume_assets_dir.join("resume-source.pdf").exists();
+        let has_pdf = dir.join("resume-source.pdf").exists();
 
         json!({
             "exists": exists,
@@ -3310,12 +5064,10 @@ impl Database {
         bytes: u64,
         width: u64,
         height: u64,
-    ) -> Value {
+    ) -> Result<Value, String> {
+        let db = self.for_profile(&self.active_profile_id())?;
         let now = now_iso();
-        let _ = self.set_setting("resume_image_path", image_file);
-        let _ = self.set_setting("resume_image_source", source_name);
-        let _ = self.set_setting("resume_image_updated_at", &now);
-        let meta_path = self.resume_assets_dir.join("meta.json");
+        let meta_path = db.resume_dir(true)?.join("meta.json");
         let meta_doc = json!({
             "source_name": source_name,
             "image_file": image_file,
@@ -3324,9 +5076,63 @@ impl Database {
             "height": if height > 0 { Value::Number(height.into()) } else { Value::Null },
             "updated_at": now,
         });
-        if let Ok(serialized) = serde_json::to_string_pretty(&meta_doc) {
-            let _ = fs::write(&meta_path, serialized);
-        }
-        self.get_resume_image_meta()
+        fs::write(meta_path, meta_doc.to_string()).map_err(|e| e.to_string())?;
+        db.set_settings_map(json!({
+            "resume_image_path":image_file, "resume_image_source":source_name, "resume_image_updated_at":now
+        }).as_object().unwrap())?;
+        Ok(db.get_resume_image_meta())
+    }
+
+    pub fn load_unread_followup_locks(
+        &self,
+        profile_id: &str,
+        platform: &str,
+    ) -> crate::unread_followup::UnreadFollowupLockView {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::load_lock_view(&conn, profile_id, platform)
+    }
+
+    pub fn claim_unread_followup(
+        &self,
+        req: &crate::unread_followup::ClaimFollowupRequest,
+    ) -> Result<i64, crate::unread_followup::FollowupConflict> {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::claim_attempt(&conn, req)
+    }
+
+    pub fn mark_unread_followup_sent(
+        &self,
+        ledger_id: i64,
+        receipt_after: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::mark_sent(&conn, ledger_id, receipt_after, reason)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_unread_followup_unknown(
+        &self,
+        ledger_id: i64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::mark_unknown(&conn, ledger_id, reason)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn mark_unread_followup_cancelled(
+        &self,
+        ledger_id: i64,
+        reason: &str,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::mark_cancelled(&conn, ledger_id, reason)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_unread_followup_ledger(&self, profile_id: &str) -> Vec<Value> {
+        let conn = self.conn.lock().unwrap();
+        crate::unread_followup::list_ledger_for_profile(&conn, profile_id)
     }
 }

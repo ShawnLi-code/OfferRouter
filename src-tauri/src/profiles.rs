@@ -261,7 +261,7 @@ pub fn get_job_profile_preset(key: &str) -> JobProfilePreset {
             taxonomy: product_taxonomy(),
             default_smart_tags: vec![],
         },
-        "ops_mkt" => JobProfilePreset {
+        "ops_mkt" | "ops" => JobProfilePreset {
             key: "ops_mkt",
             label: "运营 / 增长 / 市场营销",
             desc: "用户运营、新媒体内容、投放增长、私域 SOP、电商与商业化变现。",

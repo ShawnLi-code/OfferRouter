@@ -13,7 +13,7 @@ pub fn shared_llm_client() -> Result<&'static reqwest::Client, String> {
         return Ok(c);
     }
     let built = reqwest::Client::builder()
-        .timeout(Duration::from_secs(65))
+        .timeout(Duration::from_secs(135))
         .connect_timeout(Duration::from_secs(12))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
@@ -173,10 +173,37 @@ pub fn parse_models_response(body: &str) -> Result<Vec<String>, String> {
     Ok(models)
 }
 
-fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
-    use std::error::Error as _;
+pub(crate) const DRAFT_CLIENT_TIMEOUT_SECS: u64 = 135;
+pub(crate) const DRAFT_CLIENT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub(crate) const MAGPIE_DRAFT_MAX_TOKENS: u32 = 32768;
+pub(crate) const THIRD_PARTY_DRAFT_MAX_TOKENS: u32 = 8192;
+
+pub(crate) fn is_local_magpie_endpoint(endpoint: &str) -> bool {
+    let normalized = format!("{}/", endpoint.trim().trim_end_matches('/').to_ascii_lowercase());
+    normalized.starts_with("http://127.0.0.1:3425/")
+        || normalized.starts_with("http://localhost:3425/")
+}
+
+pub(crate) fn should_use_low_reasoning(
+    settings: &HashMap<String, String>,
+    endpoint: &str,
+) -> bool {
+    settings.contains_key("_preview_free")
+        || settings.get("llm_model").is_some_and(|m| m.trim() == "group/free")
+        || is_local_magpie_endpoint(endpoint)
+}
+
+pub(crate) fn draft_max_tokens(settings: &HashMap<String, String>, endpoint: &str) -> u32 {
+    if should_use_low_reasoning(settings, endpoint) {
+        MAGPIE_DRAFT_MAX_TOKENS
+    } else {
+        THIRD_PARTY_DRAFT_MAX_TOKENS
+    }
+}
+
+pub(crate) fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
     let mut chain = Vec::new();
-    let mut cur = err.source();
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(src) = cur {
         let msg = src.to_string();
         if !msg.is_empty() && chain.last().map(|s: &String| s != &msg).unwrap_or(true) {
@@ -191,11 +218,7 @@ fn format_reqwest_error(prefix: &str, err: &reqwest::Error) -> String {
     } else {
         "网络请求异常"
     };
-    if chain.is_empty() {
-        format!("{prefix}：{hint}（{err}）")
-    } else {
-        format!("{prefix}：{hint}（{}）", chain.join(" -> "))
-    }
+    format!("{prefix}：{hint}（{}）", chain.join(" -> "))
 }
 
 pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
@@ -376,27 +399,34 @@ pub async fn refine_match_with_llm(
         }
     };
 
-    let res = client
+    let mut request_body = json!({
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": draft_max_tokens(settings, &url),
+        "messages": [
+            { "role": "system", "content": "你是求职匹配复核助手，只输出合法 JSON，不要输出思考过程。" },
+            { "role": "user", "content": prompt }
+        ]
+    });
+    if should_use_low_reasoning(settings, &url) {
+        request_body["reasoning_effort"] = json!("low");
+    }
+
+    let resp = match client
         .post(&url)
         .header("Authorization", format!("Bearer {api_key}"))
-        .json(&json!({
-            "model": model,
-            "temperature": 0.3,
-            "max_tokens": 4096,
-            "messages": [
-                { "role": "system", "content": "你是求职匹配复核助手，只输出合法 JSON，不要输出思考过程。" },
-                { "role": "user", "content": prompt }
-            ]
-        }))
+        .json(&request_body)
         .send()
-        .await;
-
-    let Ok(resp) = res else {
-        return json!({
-            "used_llm": false,
-            "reason": format!("LLM 请求超时或网络异常: {}", res.unwrap_err()),
-            "score": base_score,
-        });
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return json!({
+                "used_llm": false,
+                "reason": format_reqwest_error("LLM 请求失败", &err),
+                "score": base_score,
+            });
+        }
     };
 
     if !resp.status().is_success() {
@@ -736,7 +766,8 @@ pub(crate) fn draft_client(settings: &HashMap<String, String>) -> Result<reqwest
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(65))
+        .connect_timeout(Duration::from_secs(DRAFT_CLIENT_CONNECT_TIMEOUT_SECS))
+        .timeout(Duration::from_secs(DRAFT_CLIENT_TIMEOUT_SECS))
         .build().map_err(|e| e.to_string())
 }
 
@@ -780,6 +811,7 @@ where
 
     let mut last_err = String::new();
     let preview = settings.contains_key("_preview_free") || model=="group/free";
+    let low_reasoning = should_use_low_reasoning(settings, &url);
     let usage = (model == "group/free" && url.starts_with("http://127.0.0.1:3425/"))
         .then(|| dirs::home_dir()?.join(".config/magpie/usage.jsonl").canonicalize().ok())
         .flatten().and_then(|path| Some((std::fs::metadata(&path).ok()?.len(),path)));
@@ -789,21 +821,25 @@ where
         } else {
             "只输出一行精简合法 JSON，严禁多余文字或思考说明，保证 JSON 完整闭合。"
         };
+        let mut body = json!({
+            "model": model,
+            "temperature": temperature,
+            "max_tokens": draft_max_tokens(settings, &url),
+            "messages": [
+                { "role": "system", "content": sys_msg },
+                { "role": "user", "content": prompt }
+            ]
+        });
+        if low_reasoning {
+            body["reasoning_effort"] = json!("low");
+        }
         let response = client
             .post(&url)
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&json!({
-                "model": model,
-                "temperature": temperature,
-                "max_tokens": 8192,
-                "messages": [
-                    { "role": "system", "content": sys_msg },
-                    { "role": "user", "content": prompt }
-                ]
-            }))
+            .json(&body)
             .send()
             .await
-            .map_err(|e| format!("LLM 请求失败: {e}"))?;
+            .map_err(|e| format_reqwest_error("LLM 请求失败", &e))?;
         if !response.status().is_success() {
             if preview { return Err(preview_http_error(response).await); }
             let code = response.status().as_u16();
@@ -1410,6 +1446,184 @@ mod verified_magpie_receipt_tests {
         let pretty = serde_json::to_string_pretty(&valid_row(ID, FAST))
             .expect("offline fixture should serialize");
         assert_eq!(verified_magpie_receipt(&pretty, ID), None);
+    }
+}
+
+#[cfg(test)]
+mod magpie_draft_compat_tests {
+    use super::*;
+
+    #[test]
+    fn local_magpie_endpoint_detection_is_scoped() {
+        for endpoint in [
+            "http://127.0.0.1:3425/v1",
+            "http://127.0.0.1:3425/v1/chat/completions",
+            "http://localhost:3425/",
+            "http://LOCALHOST:3425/v1",
+        ] {
+            assert!(is_local_magpie_endpoint(endpoint), "应识别: {endpoint}");
+        }
+        for endpoint in [
+            "https://127.0.0.1:3425/v1",
+            "http://127.0.0.1:3426/v1",
+            "http://example.invalid:3425/v1",
+            "http://127.0.0.1:34250/v1",
+        ] {
+            assert!(!is_local_magpie_endpoint(endpoint), "不应识别: {endpoint}");
+        }
+    }
+
+    #[test]
+    fn low_reasoning_only_targets_magpie_or_preview() {
+        let plain = HashMap::from([
+            ("llm_model".into(), "third-party-model".into()),
+            ("llm_base_url".into(), "https://api.example.invalid/v1".into()),
+        ]);
+        assert!(!should_use_low_reasoning(&plain, "https://api.example.invalid/v1/chat/completions"));
+        assert!(should_use_low_reasoning(&plain, "http://127.0.0.1:3425/v1/chat/completions"));
+
+        let group = HashMap::from([
+            ("llm_model".into(), "group/free".into()),
+            ("llm_base_url".into(), "http://127.0.0.1:3425/v1".into()),
+        ]);
+        assert!(should_use_low_reasoning(&group, "http://127.0.0.1:3425/v1/chat/completions"));
+
+        let mut preview = plain.clone();
+        preview.insert("_preview_free".into(), String::new());
+        assert!(should_use_low_reasoning(&preview, "http://127.0.0.1:12345/v1/chat/completions"));
+    }
+
+    #[test]
+    fn draft_max_tokens_uses_safe_bounds_for_magpie_and_third_party() {
+        let plain = HashMap::from([
+            ("llm_model".into(), "third-party-model".into()),
+            ("llm_base_url".into(), "https://api.example.invalid/v1".into()),
+        ]);
+        assert_eq!(
+            draft_max_tokens(&plain, "https://api.example.invalid/v1/chat/completions"),
+            THIRD_PARTY_DRAFT_MAX_TOKENS
+        );
+        assert_eq!(THIRD_PARTY_DRAFT_MAX_TOKENS, 8192);
+        assert_eq!(
+            draft_max_tokens(&plain, "http://127.0.0.1:3425/v1/chat/completions"),
+            MAGPIE_DRAFT_MAX_TOKENS
+        );
+        assert_eq!(MAGPIE_DRAFT_MAX_TOKENS, 32768);
+
+        let group = HashMap::from([
+            ("llm_model".into(), "group/free".into()),
+            ("llm_base_url".into(), "http://127.0.0.1:3425/v1".into()),
+        ]);
+        assert_eq!(
+            draft_max_tokens(&group, "http://127.0.0.1:3425/v1/chat/completions"),
+            32768
+        );
+
+        let mut preview = plain.clone();
+        preview.insert("_preview_free".into(), String::new());
+        assert_eq!(
+            draft_max_tokens(&preview, "http://127.0.0.1:12345/v1/chat/completions"),
+            32768
+        );
+    }
+
+    #[tokio::test]
+    async fn refine_match_with_llm_respects_magpie_and_third_party_budgets() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        for (expect_magpie, model) in [(true, "group/free"), (false, "third-party-model")] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}/v1", listener.local_addr().unwrap());
+            let worker = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = n.trim().parse().unwrap();
+                    }
+                }
+                let mut bytes = vec![0; len];
+                reader.read_exact(&mut bytes).unwrap();
+                let payload: Value = serde_json::from_slice(&bytes).unwrap();
+                if expect_magpie {
+                    assert_eq!(payload["max_tokens"], 32768, "{payload}");
+                    assert_eq!(payload["reasoning_effort"], "low", "{payload}");
+                } else {
+                    assert_eq!(payload["max_tokens"], 8192, "{payload}");
+                    assert!(payload.get("reasoning_effort").is_none(), "{payload}");
+                }
+                let content = json!({
+                    "refined_score": 88,
+                    "verdict": "推荐沟通",
+                    "gap_analysis": ["虚构缺口"],
+                    "greeting": "您好，虚构首招呼。"
+                })
+                .to_string();
+                let reply = json!({
+                    "model": "fiction-model",
+                    "choices": [{ "message": { "content": content } }]
+                })
+                .to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                )
+                .unwrap();
+                stream.flush().unwrap();
+            });
+            let mut settings = HashMap::from([
+                ("llm_base_url".into(), base),
+                ("llm_api_key".into(), "fiction".into()),
+                ("llm_model".into(), model.into()),
+            ]);
+            if expect_magpie {
+                settings.insert("_preview_free".into(), String::new());
+            }
+            let out = refine_match_with_llm(
+                &json!({"job_title": "虚构岗位", "company_name": "虚构公司", "jd_text": "虚构 JD"}),
+                &json!({"summary": "虚构简介", "skills": ["Python"], "raw_text": "虚构简历"}),
+                &json!({"score": 80}),
+                &settings,
+            )
+            .await;
+            assert_eq!(out["used_llm"], true, "{out}");
+            assert_eq!(out["score"], 88, "{out}");
+            worker.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn format_reqwest_error_keeps_timeout_classification_and_source_chain() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(40))
+            .build()
+            .unwrap();
+        let err = client
+            .get(format!("http://{addr}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout());
+        let formatted = format_reqwest_error("LLM 请求失败", &err);
+        assert!(formatted.contains("请求超时（请检查网络/代理节点响应）"), "{formatted}");
+        assert!(formatted.contains("error sending request for url"), "{formatted}");
+        assert!(formatted.contains(" -> "), "应保留 source() 链: {formatted}");
+        worker.join().unwrap();
     }
 }
 

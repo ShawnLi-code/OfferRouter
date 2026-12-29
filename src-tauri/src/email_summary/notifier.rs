@@ -194,6 +194,243 @@ fn platform_display(raw: &str) -> String {
     clean(crate::platform_sync::platform_label(&norm), 24)
 }
 
+fn profile_email_label(profile_id: &str) -> String {
+    let label = clean(profile_id, 32);
+    if label.is_empty() {
+        "默认账号".to_string()
+    } else {
+        label
+    }
+}
+
+fn escape_html(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Decorate a notification subject/plain body with the account profile label.
+/// Idempotent so already-decorated values are not double-prefixed.
+pub fn decorate_email(profile_id: &str, subject: &str, body: &str) -> (String, String) {
+    let label = profile_email_label(profile_id);
+    let clean_subject: String = subject
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let subject_out = if clean_subject.contains("[账号 ") {
+        clean_subject
+    } else if let Some(rest) = clean_subject.strip_prefix("[OfferRouter]") {
+        format!("[OfferRouter][账号 {label}]{rest}")
+    } else {
+        format!("[账号 {label}] {clean_subject}")
+    };
+    let body_out = if body.trim_start().starts_with("账号标识：") {
+        body.to_string()
+    } else {
+        format!("账号标识：{label}\n{body}")
+    };
+    (subject_out, body_out)
+}
+
+/// Pure HTML alternative renderer (escaped, clean card layout). Mirrors the
+/// Python SMTP adapter's HTML alternative for offline tests.
+pub fn render_email_html(profile_id: &str, subject: &str, body: &str) -> String {
+    let label = escape_html(&profile_email_label(profile_id));
+    let subject_html = escape_html(subject.trim());
+    let mut sections = String::new();
+    let mut list_open = false;
+    let mut paragraph = String::new();
+    let flush_paragraph = |paragraph: &mut String, sections: &mut String, list_open: &mut bool| {
+        let text = paragraph.trim();
+        if text.is_empty() {
+            paragraph.clear();
+            return;
+        }
+        if *list_open {
+            sections.push_str("</ul>");
+            *list_open = false;
+        }
+        sections.push_str(&format!(
+            "<p style=\"margin:0 0 12px;line-height:1.65;color:#1f2937\">{}</p>",
+            escape_html(text)
+        ));
+        paragraph.clear();
+    };
+    for line in body.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_paragraph(&mut paragraph, &mut sections, &mut list_open);
+            continue;
+        }
+        if trimmed.starts_with("----") {
+            flush_paragraph(&mut paragraph, &mut sections, &mut list_open);
+            if list_open {
+                sections.push_str("</ul>");
+                list_open = false;
+            }
+            sections.push_str("<hr style=\"border:0;border-top:1px solid #e5e7eb;margin:16px 0\">");
+            continue;
+        }
+        if trimmed.len() > 2
+            && trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && (trimmed.contains(". ") || trimmed.contains("、"))
+        {
+            if !list_open {
+                flush_paragraph(&mut paragraph, &mut sections, &mut list_open);
+                sections.push_str("<ul style=\"margin:0 0 12px;padding-left:20px;color:#1f2937;line-height:1.65\">");
+                list_open = true;
+            }
+            sections.push_str(&format!(
+                "<li style=\"margin:0 0 6px\">{}</li>",
+                escape_html(trimmed)
+            ));
+            continue;
+        }
+        if list_open {
+            sections.push_str("</ul>");
+            list_open = false;
+        }
+        if !paragraph.is_empty() {
+            paragraph.push(' ');
+        }
+        paragraph.push_str(trimmed);
+    }
+    flush_paragraph(&mut paragraph, &mut sections, &mut list_open);
+    if list_open {
+        sections.push_str("</ul>");
+    }
+    format!(
+        "<!doctype html><html><body style=\"margin:0;padding:20px;background:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif\"><div style=\"max-width:680px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:22px\"><div style=\"font-size:13px;color:#64748b;margin-bottom:6px\">OfferRouter 通知 · 账号标识：{label}</div><h2 style=\"font-size:18px;margin:0 0 16px;color:#0f172a\">{subject_html}</h2>{sections}<div style=\"margin-top:18px;font-size:12px;color:#94a3b8\">本邮件仅发送脱敏摘要，完整聊天仅保存在本地 OfferRouter；不会自动回复。</div></div></body></html>"
+    )
+}
+
+/// Pure render entry returning decorated (subject, plain text, HTML alternative).
+pub fn render_email_parts(profile_id: &str, subject: &str, body: &str) -> (String, String, String) {
+    let (subject_out, body_out) = decorate_email(profile_id, subject, body);
+    let html = render_email_html(profile_id, &subject_out, &body_out);
+    (subject_out, body_out, html)
+}
+
+fn ensure_state_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    def_sql: &str,
+) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({})", table))
+        .map_err(|e| e.to_string())?;
+    let existing: HashSet<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?;
+    if !existing.contains(col) {
+        conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {};", table, col, def_sql),
+            [],
+        )
+        .map_err(|e| format!("alter state {table}.{col}: {e}"))?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn state_table_pk(conn: &Connection, table: &str) -> Vec<String> {
+    let mut cols: Vec<(i64, String)> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({})", table)) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(5)?, r.get::<_, String>(1)?))
+        }) {
+            for (pk, name) in rows.flatten() {
+                if pk > 0 {
+                    cols.push((pk, name));
+                }
+            }
+        }
+    }
+    cols.sort_by_key(|(pk, _)| *pk);
+    cols.into_iter().map(|(_, n)| n).collect()
+}
+
+fn migrate_state_profile_columns(conn: &Connection, primary_profile: &str) -> Result<(), String> {
+    for (table, col, def) in [
+        ("seen", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+        ("pending", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+        ("outbox", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+        ("hr_burst", "profile_id", "TEXT NOT NULL DEFAULT ''"),
+        ("outbox", "retry_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("outbox", "max_retries", "INTEGER NOT NULL DEFAULT 3"),
+        ("outbox", "next_retry_at", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        // Only pre-profile tables inherit the historical primary. An empty
+        // owner on a modern outbox row has no authority to send.
+        if ensure_state_column(conn, table, col, def)? && col == "profile_id" {
+            conn.execute(
+                &format!("UPDATE {table} SET profile_id = ?1 WHERE profile_id = ''"),
+                params![primary_profile],
+            ).map_err(|e| e.to_string())?;
+        }
+    }
+    if state_table_pk(conn, "seen") != vec!["profile_id", "dedupe_key"] {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS seen_v2 (
+                profile_id TEXT NOT NULL DEFAULT '',
+                dedupe_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'SEEN',
+                first_seen_at TEXT NOT NULL,
+                PRIMARY KEY (profile_id, dedupe_key)
+             );
+             INSERT OR IGNORE INTO seen_v2(profile_id, dedupe_key, kind, status, first_seen_at)
+             SELECT COALESCE(NULLIF(TRIM(profile_id),''), ''), dedupe_key, kind, status, first_seen_at FROM seen;
+             DROP TABLE seen;
+             ALTER TABLE seen_v2 RENAME TO seen;",
+        )
+        .map_err(|e| format!("migrate seen profile: {e}"))?;
+    }
+    if state_table_pk(conn, "hr_burst") != vec!["profile_id", "hr_key"] {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hr_burst_v2 (
+                profile_id TEXT NOT NULL DEFAULT '',
+                hr_key TEXT NOT NULL,
+                last_immediate_at TEXT NOT NULL,
+                PRIMARY KEY (profile_id, hr_key)
+             );
+             INSERT OR IGNORE INTO hr_burst_v2(profile_id, hr_key, last_immediate_at)
+             SELECT COALESCE(NULLIF(TRIM(profile_id),''), ''), hr_key, last_immediate_at FROM hr_burst;
+             DROP TABLE hr_burst;
+             ALTER TABLE hr_burst_v2 RENAME TO hr_burst;",
+        )
+        .map_err(|e| format!("migrate hr_burst profile: {e}"))?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_pending_lookup_v2 ON pending(profile_id, category, status, hr_key);
+         CREATE INDEX IF NOT EXISTS idx_pending_due_v2 ON pending(profile_id, category, status, due_at);
+         CREATE INDEX IF NOT EXISTS idx_outbox_profile_status ON outbox(profile_id, status);",
+    )
+    .map_err(|e| e.to_string())?;
+    // Legacy meta keys belong to the original primary.
+    for key in ["initialized", "cursor", "initialized_at", "daily_batch_date"] {
+        if let Some(value) = meta_get(conn, key)? {
+            let scoped = format!("{key}@{primary_profile}");
+            if meta_get(conn, &scoped)?.is_none() {
+                meta_set(conn, &scoped, &value)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_state(db: &Database) -> Result<Connection, String> {
     std::fs::create_dir_all(&db.data_dir).map_err(|e| format!("create_state_dir: {e}"))?;
     let conn = Connection::open(state_db_path(db)).map_err(|e| format!("open_state_db: {e}"))?;
@@ -209,13 +446,16 @@ fn open_state(db: &Database) -> Result<Connection, String> {
             value TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS seen (
-            dedupe_key TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT '',
+            dedupe_key TEXT NOT NULL,
             kind TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'SEEN',
-            first_seen_at TEXT NOT NULL
+            first_seen_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, dedupe_key)
         );
         CREATE TABLE IF NOT EXISTS pending (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
+            profile_id TEXT NOT NULL DEFAULT '',
             category TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'QUEUED',
             hr_key TEXT NOT NULL DEFAULT '',
@@ -234,10 +474,9 @@ fn open_state(db: &Database) -> Result<Connection, String> {
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_pending_lookup ON pending(category, status, hr_key);
-        CREATE INDEX IF NOT EXISTS idx_pending_due ON pending(category, status, due_at);
         CREATE TABLE IF NOT EXISTS outbox (
             batch_id TEXT PRIMARY KEY,
+            profile_id TEXT NOT NULL DEFAULT '',
             category TEXT NOT NULL,
             subject_token TEXT NOT NULL,
             subject TEXT NOT NULL,
@@ -245,17 +484,27 @@ fn open_state(db: &Database) -> Result<Connection, String> {
             item_count INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL DEFAULT 'PENDING',
             error TEXT NOT NULL DEFAULT '',
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 3,
+            next_retry_at TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_outbox_status ON outbox(status);
         CREATE TABLE IF NOT EXISTS hr_burst (
-            hr_key TEXT PRIMARY KEY,
-            last_immediate_at TEXT NOT NULL
+            profile_id TEXT NOT NULL DEFAULT '',
+            hr_key TEXT NOT NULL,
+            last_immediate_at TEXT NOT NULL,
+            PRIMARY KEY (profile_id, hr_key)
         );
         "#,
     )
     .map_err(|e| format!("init_state_schema: {e}"))?;
+    let primary = db.get_setting("primary_profile_id").filter(|p| crate::db::valid_profile_id(p))
+        .ok_or("INVALID_PRIMARY_PROFILE")?;
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    migrate_state_profile_columns(&tx, &primary)?;
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(conn)
 }
 
@@ -277,11 +526,24 @@ fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn seen_contains(conn: &Connection, key: &str) -> Result<bool, String> {
+fn meta_get_profile(conn: &Connection, profile: &str, key: &str) -> Result<Option<String>, String> {
+    meta_get(conn, &format!("{key}@{profile}"))
+}
+
+fn meta_set_profile(
+    conn: &Connection,
+    profile: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    meta_set(conn, &format!("{key}@{profile}"), value)
+}
+
+fn seen_contains(conn: &Connection, profile: &str, key: &str) -> Result<bool, String> {
     let found: Option<i64> = conn
         .query_row(
-            "SELECT 1 FROM seen WHERE dedupe_key = ?1",
-            params![key],
+            "SELECT 1 FROM seen WHERE profile_id = ?1 AND dedupe_key = ?2",
+            params![profile, key],
             |r| r.get(0),
         )
         .optional()
@@ -289,12 +551,18 @@ fn seen_contains(conn: &Connection, key: &str) -> Result<bool, String> {
     Ok(found.is_some())
 }
 
-fn mark_seen(conn: &Connection, key: &str, kind: &str, now_s: &str) -> Result<bool, String> {
+fn mark_seen(
+    conn: &Connection,
+    profile: &str,
+    key: &str,
+    kind: &str,
+    now_s: &str,
+) -> Result<bool, String> {
     let changed = conn
         .execute(
-            "INSERT OR IGNORE INTO seen(dedupe_key, kind, status, first_seen_at)
-             VALUES (?1, ?2, 'SEEN', ?3)",
-            params![key, kind, now_s],
+            "INSERT OR IGNORE INTO seen(profile_id, dedupe_key, kind, status, first_seen_at)
+             VALUES (?1, ?2, ?3, 'SEEN', ?4)",
+            params![profile, key, kind, now_s],
         )
         .map_err(|e| e.to_string())?;
     Ok(changed > 0)
@@ -314,18 +582,26 @@ fn job_is_rejected(job: &Value) -> bool {
 fn ensure_initialized_tx(
     tx: &Transaction<'_>,
     db: &Database,
+    profile: &str,
     now: &DateTime<FixedOffset>,
     explicit_events: &[Value],
 ) -> Result<(), String> {
-    if meta_get(tx, "initialized")?.as_deref() == Some("1") {
+    if meta_get_profile(tx, profile, "initialized")?.as_deref() == Some("1") {
         return Ok(());
     }
     let now_s = iso_at(now);
-    let max_id = db
-        .list_sync_events(1)
-        .first()
-        .and_then(|e| e.get("id").and_then(Value::as_i64))
-        .unwrap_or(0);
+    let primary_profile = db
+        .get_setting("primary_profile_id")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::db::DEFAULT_PROFILE_ID.to_string());
+    let max_id = if profile == primary_profile {
+        db.list_sync_events(1)
+            .first()
+            .and_then(|e| e.get("id").and_then(Value::as_i64))
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let explicit_min = explicit_events
         .iter()
         .filter_map(|e| e.get("id").and_then(Value::as_i64))
@@ -340,20 +616,20 @@ fn ensure_initialized_tx(
     };
     for row in db.list_event_email_log(5000) {
         if let Some(id) = row.get("event_id").and_then(Value::as_i64) {
-            mark_seen(tx, &format!("legacy_event:{id}"), "legacy", &now_s)?;
+            mark_seen(tx, profile, &format!("legacy_event:{id}"), "legacy", &now_s)?;
         }
     }
     // Old rejected jobs are history only; new rejections are queued after init.
     for job in db.get_jobs(&JobFilter::default()) {
         if job_is_rejected(&job) {
             if let Some(id) = job.get("id").and_then(Value::as_i64) {
-                mark_seen(tx, &format!("reject:job:{id}"), "reject_baseline", &now_s)?;
+                mark_seen(tx, profile, &format!("reject:job:{id}"), "reject_baseline", &now_s)?;
             }
         }
     }
-    meta_set(tx, "initialized", "1")?;
-    meta_set(tx, "cursor", &baseline.to_string())?;
-    meta_set(tx, "initialized_at", &now_s)?;
+    meta_set_profile(tx, profile, "initialized", "1")?;
+    meta_set_profile(tx, profile, "cursor", &baseline.to_string())?;
+    meta_set_profile(tx, profile, "initialized_at", &now_s)?;
     Ok(())
 }
 
@@ -576,6 +852,20 @@ fn classify_event(db: &Database, ev: &Value) -> Candidate {
         anomaly_label: event_type.to_string(),
     };
 
+    // Double defense: events explicitly marked historical or produced by a
+    // full_history backfill must never create email notifications.
+    let payload_historical = payload.get("historical").and_then(Value::as_bool) == Some(true)
+        || ev.get("historical").and_then(Value::as_bool) == Some(true);
+    let payload_full_history = payload
+        .get("sync_mode")
+        .and_then(Value::as_str)
+        .map(|s| s == "full_history")
+        .unwrap_or(false)
+        || ev.get("sync_mode").and_then(Value::as_str) == Some("full_history");
+    if payload_historical || payload_full_history {
+        return candidate;
+    }
+
     // Non-HR sender metadata (when present) must never trigger notifications.
     let sender = payload
         .get("sender")
@@ -693,6 +983,7 @@ fn classify_event(db: &Database, ev: &Value) -> Candidate {
 
 fn create_outbox(
     tx: &Transaction<'_>,
+    profile_id: &str,
     category: &str,
     token: &str,
     subject: &str,
@@ -700,11 +991,7 @@ fn create_outbox(
     item_count: usize,
     now_s: &str,
 ) -> Result<String, String> {
-    let safe_subject: String = subject
-        .replace(['\r', '\n'], " ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let (safe_subject, safe_body) = decorate_email(profile_id, subject, body);
     let batch_id = format!(
         "{}-{}-{:016x}",
         category.to_lowercase(),
@@ -712,14 +999,15 @@ fn create_outbox(
         rand::random::<u64>()
     );
     tx.execute(
-        "INSERT INTO outbox(batch_id, category, subject_token, subject, body, item_count, status, error, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', '', ?7, ?7)",
+        "INSERT INTO outbox(batch_id, profile_id, category, subject_token, subject, body, item_count, status, error, retry_count, max_retries, next_retry_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'PENDING', '', 0, 3, '', ?8, ?8)",
         params![
             batch_id,
+            profile_id,
             category,
             token,
             safe_subject,
-            body,
+            safe_body,
             item_count as i64,
             now_s
         ],
@@ -902,7 +1190,8 @@ fn compute_delivery_stats(
     by_platform.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     stats.by_platform = by_platform;
 
-    let jobs = db.get_jobs_for_state();
+    let mut jobs = db.get_jobs_for_state();
+    jobs.retain(|j| !crate::platform_sync::is_message_center(j));
     stats.total_jobs = jobs.len();
     for job in &jobs {
         let st = job.get("status").and_then(Value::as_str).unwrap_or("");
@@ -992,6 +1281,7 @@ fn render_daily_email(
 
 fn enqueue_ordinary(
     tx: &Transaction<'_>,
+    profile: &str,
     cand: &Candidate,
     now: &DateTime<FixedOffset>,
     today: &str,
@@ -1000,8 +1290,8 @@ fn enqueue_ordinary(
     let now_s = iso_at(now);
     let existing: Option<i64> = tx
         .query_row(
-            "SELECT id FROM pending WHERE category = 'ORDINARY' AND status = 'QUEUED' AND hr_key = ?1 ORDER BY id DESC LIMIT 1",
-            params![cand.hr_key],
+            "SELECT id FROM pending WHERE profile_id = ?1 AND category = 'ORDINARY' AND status = 'QUEUED' AND hr_key = ?2 ORDER BY id DESC LIMIT 1",
+            params![profile, cand.hr_key],
             |r| r.get(0),
         )
         .optional()
@@ -1018,9 +1308,10 @@ fn enqueue_ordinary(
     } else {
         let due_at = iso_at(&(*now + ChronoDuration::minutes(window_minutes.max(1))));
         tx.execute(
-            "INSERT INTO pending(category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
-             VALUES ('ORDINARY', 'QUEUED', ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, '', ?10, ?10, ?10, ?10)",
+            "INSERT INTO pending(profile_id, category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
+             VALUES (?1, 'ORDINARY', 'QUEUED', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, '', ?11, ?11, ?11, ?11)",
             params![
+                profile,
                 cand.hr_key,
                 cand.platform,
                 cand.job_id,
@@ -1040,6 +1331,7 @@ fn enqueue_ordinary(
 
 fn enqueue_rejection(
     tx: &Transaction<'_>,
+    profile: &str,
     cand: &Candidate,
     now_s: &str,
     today: &str,
@@ -1048,13 +1340,14 @@ fn enqueue_rejection(
         .job_id
         .map(|id| format!("reject:job:{id}"))
         .unwrap_or_else(|| format!("reject:{}", cand.event_key));
-    if !mark_seen(tx, &reject_key, "reject", now_s)? {
+    if !mark_seen(tx, profile, &reject_key, "reject", now_s)? {
         return Ok(false);
     }
     tx.execute(
-        "INSERT INTO pending(category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
-         VALUES ('REJECTION', 'QUEUED', ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, '', '', ?9, ?9, ?9, ?9)",
+        "INSERT INTO pending(profile_id, category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
+         VALUES (?1, 'REJECTION', 'QUEUED', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, '', '', ?10, ?10, ?10, ?10)",
         params![
+            profile,
             cand.hr_key,
             cand.platform,
             cand.job_id,
@@ -1077,10 +1370,12 @@ pub fn tick_and_prepare(
     now: DateTime<FixedOffset>,
     explicit_events: &[Value],
 ) -> Result<TickReport, String> {
+    let db = &db.for_profile(&db.active_profile_id())?;
     let _guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = open_state(db)?;
+    let profile = db.active_profile_id();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    ensure_initialized_tx(&tx, db, &now, explicit_events)?;
+    ensure_initialized_tx(&tx, db, &profile, &now, explicit_events)?;
 
     let now_s = iso_at(&now);
     let now_u = now.with_timezone(&Utc);
@@ -1090,8 +1385,9 @@ pub fn tick_and_prepare(
         .get("email_ordinary_interval_min")
         .map(|s| super::mail_config::normalize_interval(Some(s.as_str())))
         .unwrap_or(super::mail_config::DEFAULT_ORDINARY_INTERVAL_MIN);
+    let realtime = settings.get("email_notify_mode").is_some_and(|s| s=="realtime");
     let burst_suppress_minutes = ordinary_window_minutes;
-    let cursor = meta_get(&tx, "cursor")?
+    let cursor = meta_get_profile(&tx, &profile, "cursor")?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
 
@@ -1104,6 +1400,11 @@ pub fn tick_and_prepare(
         }
     }
     for ev in explicit_events {
+        if let Some(ev_profile) = ev.get("profile_id").and_then(Value::as_str) {
+            if !ev_profile.trim().is_empty() && ev_profile.trim() != profile {
+                continue;
+            }
+        }
         if let Some(id) = ev.get("id").and_then(Value::as_i64) {
             if id > cursor {
                 by_id.entry(id).or_insert_with(|| ev.clone());
@@ -1133,15 +1434,36 @@ pub fn tick_and_prepare(
         if !seen_event_keys.insert(event_key.clone()) {
             continue;
         }
-        if id > 0 && seen_contains(&tx, &format!("legacy_event:{id}"))? {
+        if id > 0 && seen_contains(&tx, &profile, &format!("legacy_event:{id}"))? {
             continue;
         }
-        if !mark_seen(&tx, &event_key, "event", &now_s)? {
+        if !mark_seen(&tx, &profile, &event_key, "event", &now_s)? {
             continue;
         }
         let mut cand = classify_event(db, ev);
         if cand.category == Category::Ignore {
             continue;
+        }
+        if realtime && matches!(cand.category,Category::Invite|Category::Contact|Category::Ordinary) {
+            if !matches!(cand.hr_name.as_str(),""|"HR"|"未知HR") {
+                cand.hr_key=hash_hex(&format!("{}|{}|{}",cand.platform,cand.company,cand.hr_name));
+            }
+            // First message goes immediately. Queue the rest for the end of the
+            // fixed two-minute window, even across application restarts.
+            let previous:Option<String>=tx.query_row(
+                "SELECT last_immediate_at FROM hr_burst WHERE profile_id=?1 AND hr_key=?2",params![profile,cand.hr_key],|r|r.get(0)
+            ).optional().map_err(|e|e.to_string())?;
+            if let Some(last)=previous.as_deref().and_then(parse_iso) {
+                let deadline=last+ChronoDuration::minutes(2);
+                if now_u < deadline {
+                    enqueue_ordinary(&tx,&profile,&cand,&now,&today,2)?;
+                    tx.execute("UPDATE pending SET due_at=?1 WHERE profile_id=?3 AND hr_key=?2 AND status='QUEUED' AND category='ORDINARY'",
+                        params![iso_at(&deadline.fixed_offset()),cand.hr_key,profile]).map_err(|e|e.to_string())?;
+                    report.queued_ordinary+=1;
+                    report.accepted_items+=1;
+                    continue;
+                }
+            }
         }
         cand.event_key = event_key;
         report.new_candidates += 1;
@@ -1236,7 +1558,7 @@ pub fn tick_and_prepare(
     }
 
     for cand in rejection_cands {
-        if enqueue_rejection(&tx, &cand, &now_s, &today)? {
+        if enqueue_rejection(&tx, &profile, &cand, &now_s, &today)? {
             report.queued_rejections += 1;
             report.accepted_items += 1;
         }
@@ -1250,7 +1572,7 @@ pub fn tick_and_prepare(
             .clone()
             .unwrap_or_else(|| format!("anomaly:{}", cand.event_key));
         let key = format!("{base}:{today}");
-        if mark_seen(&tx, &key, "anomaly_day", &now_s)? {
+        if mark_seen(&tx, &profile, &key, "anomaly_day", &now_s)? {
             new_anomalies.push(cand);
         }
     }
@@ -1258,7 +1580,7 @@ pub fn tick_and_prepare(
         let n = new_anomalies.len();
         let subject = format!("[OfferRouter][{TOKEN_REPLY}] 异常提醒（{n} 条）");
         let body = render_anomaly_email(&new_anomalies, &now);
-        create_outbox(&tx, CATEGORY_ANOMALY, TOKEN_REPLY, &subject, &body, n, &now_s)?;
+        create_outbox(&tx, &profile, CATEGORY_ANOMALY, TOKEN_REPLY, &subject, &body, n, &now_s)?;
         report.anomaly_batches += 1;
         report.outbox_created += 1;
         report.accepted_items += n;
@@ -1283,22 +1605,22 @@ pub fn tick_and_prepare(
             total_msgs
         );
         let body = render_immediate_email(groups, &now);
-        create_outbox(tx, category, token, &subject, &body, groups.len(), &now_s)?;
+        create_outbox(tx, &profile, category, token, &subject, &body, groups.len(), &now_s)?;
         for g in groups {
             // An earlier queued ordinary reply from the same HR is absorbed into
             // this immediate notification so it is not emailed a second time.
             let absorbed = tx
                 .execute(
                     "UPDATE pending SET status = 'ABSORBED', updated_at = ?1
-                     WHERE category = 'ORDINARY' AND status = 'QUEUED' AND hr_key = ?2",
-                    params![now_s, g.hr_key],
+                     WHERE profile_id = ?3 AND category = 'ORDINARY' AND status = 'QUEUED' AND hr_key = ?2",
+                    params![now_s, g.hr_key, profile],
                 )
                 .map_err(|e| e.to_string())?;
             report.absorbed_ordinary += absorbed;
             tx.execute(
-                "INSERT INTO hr_burst(hr_key, last_immediate_at) VALUES (?1, ?2)
-                 ON CONFLICT(hr_key) DO UPDATE SET last_immediate_at = excluded.last_immediate_at",
-                params![g.hr_key, now_s],
+                "INSERT INTO hr_burst(profile_id, hr_key, last_immediate_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(profile_id, hr_key) DO UPDATE SET last_immediate_at = excluded.last_immediate_at",
+                params![profile, g.hr_key, now_s],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1309,14 +1631,22 @@ pub fn tick_and_prepare(
     };
     emit_immediate(&tx, &invite_groups, &mut report)?;
     emit_immediate(&tx, &contact_groups, &mut report)?;
+    if realtime {
+        for cand in queue_ordinary.drain(..) {
+            enqueue_ordinary(&tx,&profile,&cand,&now,&today,2)?;
+            tx.execute("UPDATE pending SET due_at=?1 WHERE profile_id=?3 AND hr_key=?2 AND status='QUEUED' AND category='ORDINARY'",
+                params![now_s,cand.hr_key,profile]).map_err(|e|e.to_string())?;
+            report.accepted_items+=1;
+        }
+    }
 
     // Queue ordinary replies, absorbing a same-HR burst just after an immediate
     // notification so rapid consecutive messages do not cause a second email.
     for cand in queue_ordinary {
         let last_burst: Option<String> = tx
             .query_row(
-                "SELECT last_immediate_at FROM hr_burst WHERE hr_key = ?1",
-                params![cand.hr_key],
+                "SELECT last_immediate_at FROM hr_burst WHERE profile_id = ?1 AND hr_key = ?2",
+                params![profile, cand.hr_key],
                 |r| r.get(0),
             )
             .optional()
@@ -1332,7 +1662,7 @@ pub fn tick_and_prepare(
                 }
             }
         }
-        enqueue_ordinary(&tx, &cand, &now, &today, ordinary_window_minutes)?;
+        enqueue_ordinary(&tx, &profile, &cand, &now, &today, ordinary_window_minutes)?;
         report.queued_ordinary += 1;
         report.accepted_items += 1;
     }
@@ -1347,10 +1677,10 @@ pub fn tick_and_prepare(
             continue;
         };
         let key = format!("reject:job:{job_id}");
-        if seen_contains(&tx, &key)? {
+        if seen_contains(&tx, &profile, &key)? {
             continue;
         }
-        if !mark_seen(&tx, &key, "reject_scan", &now_s)? {
+        if !mark_seen(&tx, &profile, &key, "reject_scan", &now_s)? {
             continue;
         }
         let company = job.get("company_name").and_then(Value::as_str).unwrap_or("未知公司");
@@ -1383,9 +1713,10 @@ pub fn tick_and_prepare(
         };
         // mark_seen was already done above; insert pending directly.
         tx.execute(
-            "INSERT INTO pending(category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
-             VALUES ('REJECTION', 'QUEUED', ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, '', '', ?9, ?9, ?9, ?9)",
+            "INSERT INTO pending(profile_id, category, status, hr_key, platform, job_id, company_name, job_title, hr_name, snippet, msg_count, day, due_at, batch_id, first_seen_at, last_seen_at, created_at, updated_at)
+             VALUES (?1, 'REJECTION', 'QUEUED', ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, '', '', ?10, ?10, ?10, ?10)",
             params![
+                profile,
                 cand.hr_key,
                 cand.platform,
                 cand.job_id,
@@ -1402,6 +1733,68 @@ pub fn tick_and_prepare(
         report.accepted_items += 1;
     }
 
+    // Realtime mode must not leave rejection rows stuck forever: merge queued
+    // rejections into one immediate daily-token notification (tiered mode keeps
+    // the nightly combined rejection + stats email below).
+    if realtime {
+        let mut rejections: Vec<PendingRow> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id, hr_key, platform, company_name, job_title, hr_name, snippet, msg_count, due_at, last_seen_at
+                     FROM pending WHERE profile_id = ?1 AND category = 'REJECTION' AND status = 'QUEUED' ORDER BY id ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![profile], |r| {
+                    Ok(PendingRow {
+                        id: r.get(0)?,
+                        hr_key: r.get(1)?,
+                        platform: r.get(2)?,
+                        company: r.get(3)?,
+                        title: r.get(4)?,
+                        hr_name: r.get(5)?,
+                        snippet: r.get(6)?,
+                        msg_count: r.get(7)?,
+                        due_at: r.get(8)?,
+                        last_seen_at: r.get(9)?,
+                    })
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows.flatten() {
+                rejections.push(row);
+            }
+        }
+        if !rejections.is_empty() {
+            let stats = compute_delivery_stats(db, &now, &today);
+            let subject = format!(
+                "[OfferRouter][{TOKEN_DAILY}] 拒绝/不合适提醒（{} 条）",
+                rejections.len()
+            );
+            let body = render_daily_email(&rejections, &stats, &today, &now);
+            let batch_id = create_outbox(
+                &tx,
+                &profile,
+                CATEGORY_DAILY,
+                TOKEN_DAILY,
+                &subject,
+                &body,
+                rejections.len(),
+                &now_s,
+            )?;
+            for row in &rejections {
+                tx.execute(
+                    "UPDATE pending SET status = 'CLAIMED', batch_id = ?1, updated_at = ?2
+                     WHERE id = ?3 AND profile_id = ?4 AND status = 'QUEUED'",
+                    params![batch_id, now_s, row.id, profile],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            report.daily_batches += 1;
+            report.outbox_created += 1;
+        }
+    }
+
     // Due ordinary replies: all queues whose 30-minute window elapsed are sent
     // together, one entry per HR/thread.
     let mut due_rows: Vec<PendingRow> = Vec::new();
@@ -1409,11 +1802,11 @@ pub fn tick_and_prepare(
         let mut stmt = tx
             .prepare(
                 "SELECT id, hr_key, platform, company_name, job_title, hr_name, snippet, msg_count, due_at, last_seen_at
-                 FROM pending WHERE category = 'ORDINARY' AND status = 'QUEUED' ORDER BY id ASC",
+                 FROM pending WHERE profile_id = ?1 AND category = 'ORDINARY' AND status = 'QUEUED' ORDER BY id ASC",
             )
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map(params![profile], |r| {
                 Ok(PendingRow {
                     id: r.get(0)?,
                     hr_key: r.get(1)?,
@@ -1460,6 +1853,7 @@ pub fn tick_and_prepare(
         let body = render_ordinary_email(&merged, &now);
         let batch_id = create_outbox(
             &tx,
+            &profile,
             CATEGORY_REPLY,
             TOKEN_REPLY,
             &subject,
@@ -1468,10 +1862,15 @@ pub fn tick_and_prepare(
             &now_s,
         )?;
         for row in &due_rows {
+            if realtime {
+                tx.execute("INSERT INTO hr_burst(profile_id, hr_key, last_immediate_at) VALUES (?1, ?2, ?3)
+                    ON CONFLICT(profile_id, hr_key) DO UPDATE SET last_immediate_at=excluded.last_immediate_at",
+                    params![profile, row.hr_key, now_s]).map_err(|e|e.to_string())?;
+            }
             tx.execute(
                 "UPDATE pending SET status = 'CLAIMED', batch_id = ?1, updated_at = ?2
-                 WHERE id = ?3 AND status = 'QUEUED'",
-                params![batch_id, now_s, row.id],
+                 WHERE id = ?3 AND profile_id = ?4 AND status = 'QUEUED'",
+                params![batch_id, now_s, row.id, profile],
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1486,18 +1885,18 @@ pub fn tick_and_prepare(
         .and_then(parse_hhmm_minutes)
         .unwrap_or_else(|| parse_hhmm_minutes(DEFAULT_DAILY_TIME).unwrap_or(1290));
     let now_minutes = now.hour() as i64 * 60 + now.minute() as i64;
-    let daily_batch_today = meta_get(&tx, "daily_batch_date")?.as_deref() == Some(today.as_str());
-    if now_minutes >= daily_time && !daily_batch_today {
+    let daily_batch_today = meta_get_profile(&tx, &profile, "daily_batch_date")?.as_deref() == Some(today.as_str());
+    if !realtime && now_minutes >= daily_time && !daily_batch_today {
         let mut rejections: Vec<PendingRow> = Vec::new();
         {
             let mut stmt = tx
                 .prepare(
                     "SELECT id, hr_key, platform, company_name, job_title, hr_name, snippet, msg_count, due_at, last_seen_at
-                     FROM pending WHERE category = 'REJECTION' AND status = 'QUEUED' ORDER BY id ASC",
+                     FROM pending WHERE profile_id = ?1 AND category = 'REJECTION' AND status = 'QUEUED' ORDER BY id ASC",
                 )
                 .map_err(|e| e.to_string())?;
             let rows = stmt
-                .query_map([], |r| {
+                .query_map(params![profile], |r| {
                     Ok(PendingRow {
                         id: r.get(0)?,
                         hr_key: r.get(1)?,
@@ -1522,6 +1921,7 @@ pub fn tick_and_prepare(
             let body = render_daily_email(&rejections, &stats, &today, &now);
             let batch_id = create_outbox(
                 &tx,
+                &profile,
                 CATEGORY_DAILY,
                 TOKEN_DAILY,
                 &subject,
@@ -1532,18 +1932,18 @@ pub fn tick_and_prepare(
             for row in &rejections {
                 tx.execute(
                     "UPDATE pending SET status = 'CLAIMED', batch_id = ?1, updated_at = ?2
-                     WHERE id = ?3 AND status = 'QUEUED'",
-                    params![batch_id, now_s, row.id],
+                     WHERE id = ?3 AND profile_id = ?4 AND status = 'QUEUED'",
+                    params![batch_id, now_s, row.id, profile],
                 )
                 .map_err(|e| e.to_string())?;
             }
-            meta_set(&tx, "daily_batch_date", &today)?;
+            meta_set_profile(&tx, &profile, "daily_batch_date", &today)?;
             report.daily_batches += 1;
             report.outbox_created += 1;
         }
     }
 
-    meta_set(&tx, "cursor", &max_event_id.to_string())?;
+    meta_set_profile(&tx, &profile, "cursor", &max_event_id.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
     Ok(report)
 }
@@ -1561,63 +1961,134 @@ fn sanitize_error_code(raw: &str) -> String {
     }
 }
 
-/// Send every PENDING outbox row exactly once (CAS PENDING -> SENDING before
-/// invoking the sender). Failed rows stay FAILED and are not auto-retried, which
-/// prevents duplicate mail on ambiguous timeout outcomes.
+/// Send every due PENDING outbox row for the active profile exactly once
+/// (CAS PENDING -> SENDING before invoking the sender). Failures are retried
+/// with exponential backoff (2m / 10m / 30m) up to max_retries, then DEAD_LETTER.
 pub fn dispatch_outbox(
     db: &Database,
     sender: &mut dyn FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<TickReport, String> {
+    dispatch_outbox_at(db, Local::now().fixed_offset(), sender)
+}
+
+pub fn dispatch_outbox_at(
+    db: &Database,
+    now: DateTime<FixedOffset>,
+    sender: &mut dyn FnMut(&str, &str) -> Result<(), String>,
+) -> Result<TickReport, String> {
+    dispatch_rows(db, now, Some(&db.active_profile_id()), &mut |_, s, b| sender(s, b))
+}
+
+/// The transport receives the configuration of the claimed row, even if a
+/// profile switch happens after the SELECT or between two deliveries.
+pub fn dispatch_configured_outbox_at(
+    db: &Database,
+    now: DateTime<FixedOffset>,
+    sender: &mut dyn FnMut(&super::mail_config::RuntimeMailConfig, &str, &str) -> Result<(), String>,
+) -> Result<TickReport, String> {
+    dispatch_rows(db, now, None, &mut |owner, subject, body| {
+        let cfg = super::mail_config::resolve_runtime_config(owner)?;
+        sender(&cfg, subject, body)
+    })
+}
+
+fn dispatch_rows(
+    db: &Database,
+    now: DateTime<FixedOffset>,
+    only_profile: Option<&str>,
+    sender: &mut dyn FnMut(&Database, &str, &str) -> Result<(), String>,
+) -> Result<TickReport, String> {
     let _guard = dispatch_lock().lock().unwrap_or_else(|e| e.into_inner());
     let conn = open_state(db)?;
+    let now_u = now.with_timezone(&Utc);
     let mut report = TickReport::default();
-    let rows: Vec<(String, String, String, String)> = {
+    let rows: Vec<(String, String, String, String, i64, i64, String, String)> = {
         let mut stmt = conn
-            .prepare("SELECT batch_id, category, subject, body FROM outbox WHERE status = 'PENDING' ORDER BY rowid ASC")
+            .prepare("SELECT batch_id, category, subject, body, COALESCE(retry_count,0), COALESCE(max_retries,3), COALESCE(next_retry_at,''), profile_id FROM outbox WHERE status = 'PENDING' AND (?1 IS NULL OR profile_id = ?1) ORDER BY rowid ASC")
             .map_err(|e| e.to_string())?;
         let mapped = stmt
-            .query_map([], |r| {
+            .query_map(params![only_profile], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
                 ))
             })
             .map_err(|e| e.to_string())?;
-        mapped.flatten().collect()
+        mapped.collect::<rusqlite::Result<_>>().map_err(|e| e.to_string())?
     };
-    for (batch_id, _category, subject, body) in rows {
-        let now_s = crate::db::now_iso();
+    for (batch_id, _category, subject, body, retry_count, max_retries, next_retry_at, profile) in rows {
+        let Ok(owner) = db.for_profile(&profile) else { continue };
+        if only_profile.is_none() && !super::mail_config::is_active(&owner) {
+            continue;
+        }
+        if !next_retry_at.trim().is_empty() {
+            if let Some(due) = parse_iso(&next_retry_at) {
+                if due > now_u {
+                    continue;
+                }
+            }
+        }
+        let now_s = iso_at(&now);
         let claimed = conn
             .execute(
-                "UPDATE outbox SET status = 'SENDING', updated_at = ?1 WHERE batch_id = ?2 AND status = 'PENDING'",
-                params![now_s, batch_id],
+                "UPDATE outbox SET status = 'SENDING', updated_at = ?1 WHERE batch_id = ?2 AND profile_id = ?3 AND status = 'PENDING'",
+                params![now_s, batch_id, profile],
             )
             .map_err(|e| e.to_string())?;
         if claimed != 1 {
             continue;
         }
-        let result = sender(&subject, &body);
-        let done_s = crate::db::now_iso();
-        let (status, error) = match result {
-            Ok(()) => ("SENT", String::new()),
-            Err(code) => ("FAILED", sanitize_error_code(&code)),
-        };
-        conn.execute(
-            "UPDATE outbox SET status = ?1, error = ?2, updated_at = ?3 WHERE batch_id = ?4",
-            params![status, error, done_s, batch_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE pending SET status = ?1, updated_at = ?2 WHERE batch_id = ?3 AND status = 'CLAIMED'",
-            params![status, done_s, batch_id],
-        )
-        .map_err(|e| e.to_string())?;
-        if status == "SENT" {
-            report.sent += 1;
-        } else {
-            report.failed += 1;
+        let result = sender(&owner, &subject, &body);
+        let done_s = iso_at(&now);
+        match result {
+            Ok(()) => {
+                conn.execute(
+                    "UPDATE outbox SET status = 'SENT', error = '', updated_at = ?1 WHERE batch_id = ?2 AND profile_id = ?3",
+                    params![done_s, batch_id, profile],
+                )
+                .map_err(|e| e.to_string())?;
+                conn.execute(
+                    "UPDATE pending SET status = 'SENT', updated_at = ?1 WHERE batch_id = ?2 AND profile_id = ?3 AND status = 'CLAIMED'",
+                    params![done_s, batch_id, profile],
+                )
+                .map_err(|e| e.to_string())?;
+                report.sent += 1;
+            }
+            Err(code) => {
+                let error = sanitize_error_code(&code);
+                if retry_count < max_retries {
+                    let next_count = retry_count + 1;
+                    let delay_min = match retry_count {
+                        0 => 2,
+                        1 => 10,
+                        _ => 30,
+                    };
+                    let next_at = iso_at(&(now + ChronoDuration::minutes(delay_min)));
+                    conn.execute(
+                        "UPDATE outbox SET status = 'PENDING', error = ?1, retry_count = ?2, next_retry_at = ?3, updated_at = ?4 WHERE batch_id = ?5 AND profile_id = ?6",
+                        params![error, next_count, next_at, done_s, batch_id, profile],
+                    )
+                    .map_err(|e| e.to_string())?;
+                } else {
+                    conn.execute(
+                        "UPDATE outbox SET status = 'DEAD_LETTER', error = ?1, retry_count = ?2, next_retry_at = '', updated_at = ?3 WHERE batch_id = ?4 AND profile_id = ?5",
+                        params![error, retry_count, done_s, batch_id, profile],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    conn.execute(
+                        "UPDATE pending SET status = 'DEAD_LETTER', updated_at = ?1 WHERE batch_id = ?2 AND profile_id = ?3 AND status = 'CLAIMED'",
+                        params![done_s, batch_id, profile],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                report.failed += 1;
+            }
         }
     }
     Ok(report)
@@ -1632,7 +2103,7 @@ pub fn tick_with_sender(
     sender: &mut dyn FnMut(&str, &str) -> Result<(), String>,
 ) -> Result<TickReport, String> {
     let mut report = tick_and_prepare(db, now, explicit_events)?;
-    let dispatch = dispatch_outbox(db, sender)?;
+    let dispatch = dispatch_outbox_at(db, now, sender)?;
     report.sent += dispatch.sent;
     report.failed += dispatch.failed;
     Ok(report)
@@ -1672,12 +2143,13 @@ pub fn read_state_status(db: &Database) -> Value {
         return out;
     };
     let _ = conn.busy_timeout(StdDuration::from_secs(2));
+    let profile = db.active_profile_id();
     let mut recent: Vec<Value> = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT batch_id, category, subject, status, error, item_count, created_at, updated_at
-         FROM outbox ORDER BY rowid DESC LIMIT 10",
+        "SELECT batch_id, category, subject, status, error, item_count, created_at, updated_at, profile_id, COALESCE(retry_count,0), COALESCE(max_retries,3), COALESCE(next_retry_at,'')
+         FROM outbox WHERE profile_id = ?1 ORDER BY rowid DESC LIMIT 10",
     ) {
-        if let Ok(rows) = stmt.query_map([], |r| {
+        if let Ok(rows) = stmt.query_map(params![profile], |r| {
             Ok(json!({
                 "batch_id": r.get::<_, String>(0)?,
                 "category": r.get::<_, String>(1)?,
@@ -1687,6 +2159,10 @@ pub fn read_state_status(db: &Database) -> Value {
                 "item_count": r.get::<_, i64>(5)?,
                 "created_at": r.get::<_, String>(6)?,
                 "updated_at": r.get::<_, String>(7)?,
+                "profile_id": r.get::<_, String>(8)?,
+                "retry_count": r.get::<_, i64>(9)?,
+                "max_retries": r.get::<_, i64>(10)?,
+                "next_retry_at": r.get::<_, String>(11)?,
             }))
         }) {
             recent = rows.flatten().collect();
@@ -1702,8 +2178,8 @@ pub fn read_state_status(db: &Database) -> Value {
     out["recent"] = json!(recent);
     let pending_ordinary: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM pending WHERE category = 'ORDINARY' AND status = 'QUEUED'",
-            [],
+            "SELECT COUNT(*) FROM pending WHERE profile_id = ?1 AND category = 'ORDINARY' AND status = 'QUEUED'",
+            params![profile],
             |r| r.get(0),
         )
         .optional()
@@ -1712,8 +2188,8 @@ pub fn read_state_status(db: &Database) -> Value {
         .unwrap_or(0);
     let pending_rejections: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM pending WHERE category = 'REJECTION' AND status = 'QUEUED'",
-            [],
+            "SELECT COUNT(*) FROM pending WHERE profile_id = ?1 AND category = 'REJECTION' AND status = 'QUEUED'",
+            params![profile],
             |r| r.get(0),
         )
         .optional()
@@ -1722,16 +2198,19 @@ pub fn read_state_status(db: &Database) -> Value {
         .unwrap_or(0);
     out["pending_ordinary"] = json!(pending_ordinary);
     out["pending_rejections"] = json!(pending_rejections);
-    out["daily_batch_date"] = json!(meta_get(&conn, "daily_batch_date").ok().flatten().unwrap_or_default());
-    out["initialized"] = json!(meta_get(&conn, "initialized").ok().flatten().as_deref() == Some("1"));
+    out["daily_batch_date"] = json!(meta_get_profile(&conn, &profile, "daily_batch_date").ok().flatten().unwrap_or_default());
+    out["initialized"] = json!(meta_get_profile(&conn, &profile, "initialized").ok().flatten().as_deref() == Some("1"));
+    out["profile_id"] = json!(profile);
     out
 }
 
 fn init_state_only(db: &Database, now: DateTime<FixedOffset>) -> Result<(), String> {
+    let db = &db.for_profile(&db.active_profile_id())?;
     let _guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = open_state(db)?;
+    let profile = db.active_profile_id();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    ensure_initialized_tx(&tx, db, &now, &[])?;
+    ensure_initialized_tx(&tx, db, &profile, &now, &[])?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1739,20 +2218,22 @@ fn init_state_only(db: &Database, now: DateTime<FixedOffset>) -> Result<(), Stri
 /// queued work and advance the event watermark so re-enabling later never
 /// replays messages received while the switch was off.
 pub fn cancel_pending_and_advance(db: &Database) -> Result<(), String> {
+    let db = &db.for_profile(&db.active_profile_id())?;
     let _guard = engine_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = open_state(db)?;
+    let profile = db.active_profile_id();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = Local::now().fixed_offset();
     let now_s = iso_at(&now);
-    ensure_initialized_tx(&tx, db, &now, &[])?;
+    ensure_initialized_tx(&tx, db, &profile, &now, &[])?;
     tx.execute(
-        "UPDATE outbox SET status = 'CANCELLED', updated_at = ?1 WHERE status = 'PENDING'",
-        params![now_s],
+        "UPDATE outbox SET status = 'CANCELLED', updated_at = ?1 WHERE profile_id = ?2 AND status IN ('PENDING', 'SENDING')",
+        params![now_s, profile],
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "UPDATE pending SET status = 'DROPPED', updated_at = ?1 WHERE status IN ('QUEUED', 'CLAIMED')",
-        params![now_s],
+        "UPDATE pending SET status = 'DROPPED', updated_at = ?1 WHERE profile_id = ?2 AND status IN ('QUEUED', 'CLAIMED')",
+        params![now_s, profile],
     )
     .map_err(|e| e.to_string())?;
     let max_id = db
@@ -1760,11 +2241,11 @@ pub fn cancel_pending_and_advance(db: &Database) -> Result<(), String> {
         .first()
         .and_then(|e| e.get("id").and_then(Value::as_i64))
         .unwrap_or(0);
-    let cursor = meta_get(&tx, "cursor")?
+    let cursor = meta_get_profile(&tx, &profile, "cursor")?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     if max_id > cursor {
-        meta_set(&tx, "cursor", &max_id.to_string())?;
+        meta_set_profile(&tx, &profile, "cursor", &max_id.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())
 }
@@ -1781,9 +2262,10 @@ pub fn on_settings_changed(db: &Database) {
     }
 }
 
-fn send_via_backend(db: &Database, subject: &str, body: &str) -> Result<(), String> {
-    let cfg = super::mail_config::resolve_runtime_config(db)?;
-    super::run_python_smtp_configured(subject, body, &cfg).map_err(|e| e.to_string())
+fn dispatch_configured(db: &Database) -> Result<TickReport, String> {
+    dispatch_configured_outbox_at(db, Local::now().fixed_offset(), &mut |cfg, subject, body| {
+        super::run_python_smtp_configured(subject, body, cfg).map_err(|e| e.to_string())
+    })
 }
 
 fn start_scheduler_from_paths(data_dir: PathBuf, db_path: PathBuf) {
@@ -1805,15 +2287,13 @@ fn start_scheduler_from_paths(data_dir: PathBuf, db_path: PathBuf) {
                 if !crate::monitor::automatic_checks_allowed() {
                     continue;
                 }
-                if !super::mail_config::is_active(&db) {
+                let Ok(db) = db.for_profile(&db.active_profile_id()) else { continue };
+                if super::mail_config::is_active(&db) {
+                    let _ = tick_and_prepare(&db, Local::now().fixed_offset(), &[]);
+                } else {
                     let _ = cancel_pending_and_advance(&db);
-                    continue;
                 }
-                let now = Local::now().fixed_offset();
-                if tick_and_prepare(&db, now, &[]).is_ok() {
-                    let mut sender = |s: &str, b: &str| send_via_backend(&db, s, b);
-                    let _ = dispatch_outbox(&db, &mut sender);
-                }
+                let _ = dispatch_configured(&db);
             }
         });
     if spawned.is_err() {
@@ -1823,6 +2303,7 @@ fn start_scheduler_from_paths(data_dir: PathBuf, db_path: PathBuf) {
 
 /// Production hook called from the existing email_summary wrapper.
 pub fn trigger_with_arc(db: Arc<Database>, events: &[Value]) -> Option<usize> {
+    let db = Arc::new(db.for_profile(&db.active_profile_id()).ok()?);
     if !crate::monitor::automatic_checks_allowed() {
         return None;
     }
@@ -1849,8 +2330,7 @@ pub fn trigger_with_arc(db: Arc<Database>, events: &[Value]) -> Option<usize> {
                 let _ = cancel_pending_and_advance(&db_for_send);
                 return;
             }
-            let mut sender = |s: &str, b: &str| send_via_backend(&db_for_send, s, b);
-            let _ = dispatch_outbox(&db_for_send, &mut sender);
+            let _ = dispatch_configured(&db_for_send);
         });
     if report.accepted_items > 0 {
         Some(report.accepted_items)
@@ -1871,7 +2351,7 @@ pub fn scheduler_tick_with_sender(
         return Ok(TickReport::default());
     }
     let mut report = tick_and_prepare(db, now, &[])?;
-    let dispatch = dispatch_outbox(db, sender)?;
+    let dispatch = dispatch_outbox_at(db, now, sender)?;
     report.sent += dispatch.sent;
     report.failed += dispatch.failed;
     Ok(report)
@@ -1880,7 +2360,7 @@ pub fn scheduler_tick_with_sender(
 fn render_test_email(now: &DateTime<FixedOffset>) -> String {
     let mut body = String::new();
     body.push_str("OfferRouter 邮件通知测试（设置页手动确认）\n");
-    body.push_str("这是一封配置校验测试邮件，用于确认 163 SMTP SSL 465 与收件邮箱可用。\n");
+    body.push_str("这是一封配置校验测试邮件，用于确认当前 SMTP 配置与收件邮箱可用。\n");
     body.push_str("本邮件不包含完整聊天，不会触发自动回复，也不会自动发送其他通知。\n");
     body.push_str(&format!(
         "生成时间：{}\n",
@@ -1896,19 +2376,21 @@ pub fn send_test_email_with_sender(
 ) -> Result<Value, String> {
     let _guard = dispatch_lock().lock().unwrap_or_else(|e| e.into_inner());
     let mut conn = open_state(db)?;
+    let profile = db.active_profile_id();
     let now = Local::now().fixed_offset();
     let now_s = iso_at(&now);
     let subject = format!("[OfferRouter][{TOKEN_REPLY}] 邮件通知测试");
     let body = render_test_email(&now);
+    let (final_subject, final_body) = decorate_email(&profile, &subject, &body);
     let tx = conn.transaction().map_err(|e| e.to_string())?;
-    let batch_id = create_outbox(&tx, "TEST", TOKEN_REPLY, &subject, &body, 1, &now_s)?;
+    let batch_id = create_outbox(&tx, &profile, "TEST", TOKEN_REPLY, &subject, &body, 1, &now_s)?;
     tx.execute(
         "UPDATE outbox SET status = 'SENDING', updated_at = ?1 WHERE batch_id = ?2",
         params![now_s, batch_id],
     )
     .map_err(|e| e.to_string())?;
     tx.commit().map_err(|e| e.to_string())?;
-    let result = sender(&subject, &body);
+    let result = sender(&final_subject, &final_body);
     let done_s = iso_at(&Local::now().fixed_offset());
     let (status, error) = match result {
         Ok(()) => ("SENT", String::new()),
@@ -1929,8 +2411,9 @@ pub fn send_test_email_with_sender(
 }
 
 pub fn send_test_email_production(db: &Database) -> Result<Value, String> {
+    let db = &db.for_profile(&db.active_profile_id())?;
     let cfg = super::mail_config::resolve_runtime_config(db).map_err(|code| match code.as_str() {
-        "授权码未保存" | "SECRET_NOT_SAVED" => "请先保存 163 授权码".to_string(),
+        "授权码未保存" | "SECRET_NOT_SAVED" => "请先保存 SMTP 授权码".to_string(),
         "SECRET_DECRYPT_FAILED" => "授权码无法解密，请重新保存".to_string(),
         "发件邮箱格式无效" | "收件邮箱格式无效" => code,
         _ => "邮件配置不完整或授权码不可用".to_string(),
@@ -1944,16 +2427,37 @@ pub fn send_test_email_production(db: &Database) -> Result<Value, String> {
 /// Production status payload; preserves the existing keys consumed by the UI.
 pub fn status_payload(db: &Database) -> Value {
     let public = super::mail_config::public_config(db);
-    if public.active {
-        let now = Local::now().fixed_offset();
-        if init_state_only(db, now).is_ok() {
-            start_scheduler_from_paths(db.data_dir.clone(), db.db_path.clone());
-        }
-    }
     let mut out = read_state_status(db);
     out["configured"] = json!(public.configured);
     out["enabled"] = json!(public.enabled);
     out["active"] = json!(public.active);
+    out["email_notify_mode"]=json!(public.notify_mode);
     out["config"] = super::mail_config::format_public_status(&public);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pure_email_renderer_escapes_html_and_labels_profile() {
+        let (subject, text, html) = render_email_parts(
+            "Profile 2",
+            "[OfferRouter][ORJobReply7Q92] 脱敏样例",
+            "虚构公司 <script>alert(1)</script>\n----\n1. 条目 <b>一</b>",
+        );
+        assert!(subject.contains("[账号 Profile 2]"));
+        assert!(subject.contains("ORJobReply7Q92"));
+        assert!(text.starts_with("账号标识：Profile 2"));
+        assert!(text.contains("虚构公司"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert"));
+        assert!(html.contains("<li"));
+        assert!(html.contains("Profile 2"));
+        // Decorating already-decorated content must be idempotent.
+        let (subject2, text2) = decorate_email("Profile 2", &subject, &text);
+        assert_eq!(subject2, subject);
+        assert_eq!(text2, text);
+    }
 }

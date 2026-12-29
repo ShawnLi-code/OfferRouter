@@ -90,6 +90,10 @@ async fn preview_at(dir: &Path, input: Value) -> Result<Value, String> {
         }
         group_settings(&mut settings)?;
         if mode != "greeting" {
+            #[cfg(test)]
+            if let Some(port) = input["_mock_port"].as_u64() {
+                settings.insert("llm_base_url".into(), format!("http://127.0.0.1:{port}/v1"));
+            }
             let mut result = generate(&settings, &input).await;
             result["model_identity"] = json!(identity(&result));
             result["configured_model"] = json!(configured_model);
@@ -475,13 +479,10 @@ async fn pinned_reply_forces_single_model_without_fallback() {
 
 #[cfg(test)]
 #[tokio::test]
-#[ignore = "requires loopback 127.0.0.1:3425; skips if occupied"]
 async fn group_reply_502_single_attempt_and_model_identity() {
     use std::io::{BufRead, BufReader, Read, Write};
-    let listener = match std::net::TcpListener::bind("127.0.0.1:3425") {
-        Ok(l) => l,
-        Err(_) => return,
-    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let dir = std::env::temp_dir().join(format!("offer-draft-group-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = Database::open_in_dir(&dir).unwrap();
@@ -528,6 +529,7 @@ async fn group_reply_502_single_attempt_and_model_identity() {
         }
     });
     let input = json!({
+        "_mock_port":port,
         "mode":"reply",
         "route":"group/free",
         "job":{"job_title":"虚构测试岗位","company_name":"虚构公司"},
@@ -561,4 +563,6 @@ async fn group_reply_502_single_attempt_and_model_identity() {
     assert_eq!(templates.len(), 1, "{ok}");
     assert_eq!(templates[0]["text"], "您好，我做过订单接口测试，熟悉 Python。");
     worker.join().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }

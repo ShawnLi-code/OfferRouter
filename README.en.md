@@ -1,6 +1,6 @@
 > Chinese version: [README.md](README.md)
 
-> **AI integration** · Download the separate `OfferRouter-AI-*.tar.gz` for your platform from [Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest). Extract it and run `offerrouter list` for all 61 operations. CLI and stdio MCP share the same tools. With an absolute OFFERROUTER_DATA_DIR, trusted clients can send messages and change data without a confirmation dialog. Restrict access with OFFERROUTER_TOOLS. [Configuration examples](AI.md)
+> **AI integration** · Download the separate `OfferRouter-AI-*.tar.gz` for your platform from [Releases](https://github.com/ShawnLi-code/OfferRouter/releases/latest). Extract it and run `offerrouter list` for all 69 operations. CLI and stdio MCP share the same tools. With an absolute OFFERROUTER_DATA_DIR, trusted clients can send messages and change data without a confirmation dialog. Restrict access with OFFERROUTER_TOOLS. [Configuration examples](AI.md)
 
 <div align="center">
 

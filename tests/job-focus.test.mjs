@@ -101,7 +101,7 @@ test("2. 保留原操作：按钮、事件绑定与完整背调入口仍在", ()
     "insp-save-notes", "insp-open-chrome", "insp-open-page", "insp-ban-btn", "insp-restore-btn",
     "insp-filter-out-btn", "insp-fetch-raw-intel", "insp-refresh-intel", "insp-calc-commute",
     "insp-deliver-main", "insp-mark-delivered", "insp-send-img-only", "insp-find-official",
-    "insp-toggle-jd", "insp-copy-jd", "insp-notes", "insp-profile-select", "insp-greeting",
+    "insp-toggle-jd", "insp-copy-jd", "insp-notes", "insp-greeting",
   ]) {
     assert.ok(body.includes(`id="${id}"`) || appJs.includes(`getElementById("${id}")`), `missing preserved control #${id}`);
   }

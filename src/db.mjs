@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getJobProfilePreset, parseKeywordList } from "./profiles.mjs";
+import { classifyDeliveryLogForHistory, normalizeCompanyCanonical } from "./history-guard.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const PROJECT_ROOT = path.resolve(__dirname, "..");
@@ -286,7 +287,13 @@ export function platformLabel(platform = "boss") {
   return PLATFORM_DEFS.find((d) => d.platform === p)?.label || p;
 }
 const now = () => new Date().toISOString();
-export const todayStr = () => new Date().toISOString().slice(0, 10);
+export const todayStr = (date = new Date()) => {
+  const d = date instanceof Date ? date : new Date(date);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+};
 
 export function normalizeCompanyRoot(name = "") {
   let s = String(name || "").trim();
@@ -299,33 +306,81 @@ export function normalizeCompanyRoot(name = "") {
 }
 
 // Backfill normalized_company on existing rows cleanly
-db.prepare("SELECT id, company_name FROM jobs WHERE normalized_company = ''").all().forEach((r) => {
-  db.prepare("UPDATE jobs SET normalized_company = ? WHERE id = ?").run(normalizeCompanyRoot(r.company_name), r.id);
-});
-db.prepare("SELECT id, company_name FROM delivery_logs WHERE normalized_company = ''").all().forEach((r) => {
-  db.prepare("UPDATE delivery_logs SET normalized_company = ? WHERE id = ?").run(normalizeCompanyRoot(r.company_name), r.id);
-});
-db.exec(`
-  UPDATE delivery_logs
-  SET job_title = COALESCE((SELECT j.job_title FROM jobs j WHERE j.id = delivery_logs.job_id), '')
-  WHERE job_title = '';
-  UPDATE delivery_logs
-  SET text_sent = 1
-  WHERE status = 'DELIVERED' AND text_sent = 0 AND action != 'SEND_IMAGE_ONLY';
-  UPDATE jobs SET platform = 'boss' WHERE platform = '' OR platform IS NULL;
-  UPDATE delivery_logs
-  SET platform = COALESCE(NULLIF(platform, ''), (SELECT j.platform FROM jobs j WHERE j.id = delivery_logs.job_id), 'boss')
-  WHERE platform = '' OR platform IS NULL;
-`);
+// Native V2 owns migrations. Never replay V1 backfills or single-account cleanup on it.
+function hasColumn(table, column, primary = false) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some(c => c.name === column && (!primary || c.pk));
+}
+const scopedJobs = hasColumn("jobs", "account_profile_id");
+const scopedSync = hasColumn("platform_sync_state", "profile_id", true);
+const scopedTracks = hasColumn("account_tracks", "profile_id", true);
+const scopedResumes = hasColumn("resumes", "profile_id");
+const scopedEvents = hasColumn("sync_events", "profile_id");
+const scopedBlacklist = hasColumn("blacklist_companies", "profile_id");
+const scopedRuns = hasColumn("patrol_runs", "profile_id");
+const scopedSettings = hasColumn("profile_settings", "profile_id");
+const isV2 = scopedJobs || scopedSync || scopedTracks || scopedSettings || scopedResumes || scopedEvents || scopedBlacklist || scopedRuns;
 
-function seedPlatformSyncStates() {
+// Resolve inside SQLite so prepared statements follow account switches.
+// A quarantined owner is never a selectable account.
+const activeSql = `COALESCE(
+  NULLIF(NULLIF((SELECT trim(value) FROM settings WHERE key='active_profile_id'), ''), '__legacy_unknown__'),
+  (SELECT CASE WHEN count(DISTINCT trim(profile_id)) = 1 THEN min(trim(profile_id)) END
+    FROM account_tracks WHERE track_key='A' AND trim(profile_id) NOT IN ('', '__legacy_unknown__')),
+  'Profile 1')`;
+function activeProfile() {
+  return db.prepare(`SELECT ${activeSql} AS profile`).get().profile;
+}
+const jobScope = scopedJobs ? `account_profile_id = ${activeSql}` : "1";
+const profileScope = `profile_id = ${activeSql}`;
+const trackScope = scopedTracks ? profileScope : "1";
+const syncScope = scopedSync ? profileScope : "1";
+const logScope = scopedJobs ? profileScope : "1";
+
+// Keep aligned with db.rs::is_profile_setting_key.
+const profileKeys = new Set(`
+  job_profile_preset job_profile_key company_risk_mode watchlist_keywords patrol_keywords
+  search_query search_keywords search_city search_city_name expected_cities
+  custom_include_keywords custom_exclude_keywords custom_smart_tags user_quick_greetings
+  filter_exclude_off_domain filter_exclude_intern filter_exclude_non_qa filter_exclude_remote
+  filter_min_salary_k filter_exp_mode experience_mode expected_salary_min_k boss_native_filter
+  boss_salary_filter target_salary_min_k target_salary_max_k home_address home_city commute_mode
+  deliver_auto_send deliver_send_image scan_mode primary_resume_track platform_daily_limits
+  auto_greet_platforms reply_sync_enabled reply_sync_interval_min reply_sync_platforms
+  reply_sync_mode reply_sync_active_hours last_reply_sync_at last_reply_sync_summary
+  email_notify_mode email_notify_enabled email_smtp_user email_smtp_to email_smtp_host
+  email_smtp_provider email_smtp_port email_smtp_security email_ordinary_interval_min
+  email_daily_time resume_image_path resume_image_source resume_image_updated_at
+`.trim().split(/\s+/));
+
+function backfillV1() {
+  db.prepare("SELECT id, company_name FROM jobs WHERE normalized_company = ''").all().forEach((r) => {
+    db.prepare("UPDATE jobs SET normalized_company = ? WHERE id = ?").run(normalizeCompanyRoot(r.company_name), r.id);
+  });
+  db.prepare("SELECT id, company_name FROM delivery_logs WHERE normalized_company = ''").all().forEach((r) => {
+    db.prepare("UPDATE delivery_logs SET normalized_company = ? WHERE id = ?").run(normalizeCompanyRoot(r.company_name), r.id);
+  });
+  db.exec(`
+    UPDATE delivery_logs
+    SET job_title = COALESCE((SELECT j.job_title FROM jobs j WHERE j.id = delivery_logs.job_id), '')
+    WHERE job_title = '';
+    UPDATE delivery_logs
+    SET text_sent = 1
+    WHERE status = 'DELIVERED' AND text_sent = 0 AND action != 'SEND_IMAGE_ONLY';
+    UPDATE jobs SET platform = 'boss' WHERE platform = '' OR platform IS NULL;
+    UPDATE delivery_logs
+    SET platform = COALESCE(NULLIF(platform, ''), (SELECT j.platform FROM jobs j WHERE j.id = delivery_logs.job_id), 'boss')
+    WHERE platform = '' OR platform IS NULL;
+  `);
+}
+
+function seedPlatformSyncStates(profile = DEFAULT_PROFILE_ID) {
   const stmt = db.prepare(`
     INSERT OR IGNORE INTO platform_sync_state (platform, label, profile_id, enabled, status, updated_at)
     VALUES (?, ?, ?, 1, 'IDLE', ?)
   `);
   const ts = now();
   for (const def of PLATFORM_DEFS) {
-    stmt.run(def.platform, def.label, DEFAULT_PROFILE_ID, ts);
+    stmt.run(def.platform, def.label, profile, ts);
   }
 }
 
@@ -534,15 +589,25 @@ function migrateUniversalOfferRouterV1() {
   upsertSetting.run("offerrouter_universal_v1", "true", ts);
 }
 
-seedDefaults();
-migrateSingleAccountV1();
-migrateUniversalOfferRouterV1();
-seedPlatformSyncStates();
+if (!isV2) {
+  backfillV1();
+  seedDefaults();
+  migrateSingleAccountV1();
+  migrateUniversalOfferRouterV1();
+}
+seedPlatformSyncStates(scopedSync ? activeProfile() : DEFAULT_PROFILE_ID);
 
 export function getSettings() {
   const rows = db.prepare("SELECT key, value FROM settings").all();
   const map = {};
-  for (const r of rows) map[r.key] = r.value;
+  for (const r of rows) {
+    if (!scopedSettings || !profileKeys.has(r.key)) map[r.key] = r.value;
+  }
+  if (isV2) map.active_profile_id = activeProfile();
+  if (scopedSettings) {
+    const local = db.prepare("SELECT key, value FROM profile_settings WHERE profile_id = ?").all(map.active_profile_id);
+    for (const r of local) if (profileKeys.has(r.key)) map[r.key] = r.value;
+  }
   return map;
 }
 
@@ -552,17 +617,28 @@ export function saveSettings(partial) {
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `);
   const ts = now();
+  const local = scopedSettings && db.prepare(`
+    INSERT INTO profile_settings(profile_id, key, value, updated_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(profile_id, key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+  if (isV2 && partial.active_profile_id != null) {
+    const next = String(partial.active_profile_id).trim();
+    if (!next || next === "__legacy_unknown__") throw new Error("Invalid active profile");
+    stmt.run("active_profile_id", next, ts);
+    if (scopedSync) seedPlatformSyncStates(next);
+  }
+  const profile = scopedSettings && activeProfile();
   for (const [k, v] of Object.entries(partial)) {
-    if (v !== undefined && v !== null) {
-      stmt.run(k, String(v), ts);
-    }
+    if (v == null || (isV2 && k === "active_profile_id")) continue;
+    if (local && profileKeys.has(k)) local.run(profile, k, String(v), ts);
+    else stmt.run(k, String(v), ts);
   }
   return getSettings();
 }
 
 export function getAccountTracks() {
   const today = todayStr();
-  return db.prepare("SELECT * FROM account_tracks ORDER BY track_key ASC").all().map((t) => ({
+  return db.prepare(`SELECT * FROM account_tracks WHERE ${trackScope} ORDER BY track_key ASC`).all().map((t) => ({
     ...t,
     breaker_active: t.breaker_date === today,
   }));
@@ -576,9 +652,9 @@ export function updateAccountTrack(trackKey, data) {
         daily_limit = COALESCE(?, daily_limit),
         resume_strategy = COALESCE(?, resume_strategy),
         updated_at = ?
-    WHERE track_key = ?
+    WHERE track_key = ? AND ${trackScope}
   `).run(
-    data.profile_id ?? null,
+    scopedTracks ? null : data.profile_id ?? null,
     data.profile_name ?? null,
     data.daily_limit ?? null,
     data.resume_strategy ?? null,
@@ -592,7 +668,7 @@ export function tripProfileBreaker(profileId, reason = "触发安全验证") {
   db.prepare(`
     UPDATE account_tracks
     SET breaker_date = ?, breaker_reason = ?, updated_at = ?
-    WHERE profile_id = ?
+    WHERE profile_id = ? AND ${trackScope}
   `).run(todayStr(), reason, now(), profileId);
   return getAccountTracks();
 }
@@ -601,13 +677,13 @@ export function clearTrackBreaker(trackKey) {
   db.prepare(`
     UPDATE account_tracks
     SET breaker_date = '', breaker_reason = '', updated_at = ?
-    WHERE track_key = ?
+    WHERE track_key = ? AND ${trackScope}
   `).run(now(), trackKey);
   return getAccountTracks();
 }
 
 export function isProfileBreakerActive(profileId) {
-  const row = db.prepare("SELECT breaker_date, breaker_reason FROM account_tracks WHERE profile_id = ?").get(profileId);
+  const row = db.prepare(`SELECT breaker_date, breaker_reason FROM account_tracks WHERE profile_id = ? AND ${trackScope}`).get(profileId);
   if (!row) return null;
   if (row.breaker_date === todayStr()) {
     return { active: true, reason: row.breaker_reason || "今日曾触发安全验证" };
@@ -617,7 +693,7 @@ export function isProfileBreakerActive(profileId) {
 
 export function listPlatformSyncStates() {
   const today = todayStr();
-  const rows = db.prepare("SELECT * FROM platform_sync_state").all();
+  const rows = db.prepare(`SELECT * FROM platform_sync_state WHERE ${syncScope}`).all();
   const order = new Map(PLATFORM_DEFS.map((d, i) => [d.platform, i]));
   rows.sort((a, b) => (order.get(a.platform) ?? 99) - (order.get(b.platform) ?? 99));
   return rows.map((r) => ({
@@ -631,7 +707,7 @@ export function listPlatformSyncStates() {
 
 export function getPlatformSyncState(platform) {
   const p = normalizePlatform(platform);
-  const row = db.prepare("SELECT * FROM platform_sync_state WHERE platform = ?").get(p);
+  const row = db.prepare(`SELECT * FROM platform_sync_state WHERE platform = ? AND ${syncScope}`).get(p);
   if (!row) return null;
   const today = todayStr();
   return {
@@ -645,7 +721,7 @@ export function getPlatformSyncState(platform) {
 
 export function isPlatformBreakerActive(platform) {
   const p = normalizePlatform(platform);
-  const row = db.prepare("SELECT breaker_date, breaker_reason, status FROM platform_sync_state WHERE platform = ?").get(p);
+  const row = db.prepare(`SELECT breaker_date, breaker_reason, status FROM platform_sync_state WHERE platform = ? AND ${syncScope}`).get(p);
   if (!row) return null;
   if (row.breaker_date === todayStr()) {
     return { active: true, platform: p, status: row.status, reason: row.breaker_reason || "今日曾触发登录失效或安全验证" };
@@ -656,6 +732,10 @@ export function isPlatformBreakerActive(platform) {
 export function updatePlatformSyncState(platform, patch = {}) {
   const p = normalizePlatform(platform);
   const ts = now();
+  if (scopedSync) {
+    db.prepare(`INSERT OR IGNORE INTO platform_sync_state(platform, label, profile_id, updated_at)
+      VALUES (?, ?, ${activeSql}, ?)`).run(p, platformLabel(p), ts);
+  }
   db.prepare(`
     UPDATE platform_sync_state
     SET profile_id = COALESCE(?, profile_id),
@@ -668,9 +748,9 @@ export function updatePlatformSyncState(platform, patch = {}) {
         last_cursor_json = COALESCE(?, last_cursor_json),
         last_summary_json = COALESCE(?, last_summary_json),
         updated_at = ?
-    WHERE platform = ?
+    WHERE platform = ? AND ${syncScope}
   `).run(
-    patch.profile_id ?? null,
+    scopedSync ? null : patch.profile_id ?? null,
     patch.enabled !== undefined && patch.enabled !== null ? (patch.enabled ? 1 : 0) : null,
     patch.status ?? null,
     patch.breaker_date ?? null,
@@ -706,18 +786,21 @@ export function clearPlatformBreaker(platform) {
 }
 
 export function recordSyncEvent(evt = {}) {
+  if (scopedEvents && evt.job_id != null && !getJob(evt.job_id)) {
+    throw new Error("Sync event outside active profile");
+  }
   const platform = normalizePlatform(evt.platform);
   const dedupKey = String(evt.dedup_key || "").trim();
   if (!dedupKey) throw new Error("sync_event requires non-empty dedup_key");
-  const existing = db.prepare("SELECT * FROM sync_events WHERE dedup_key = ?").get(dedupKey);
+  const existing = db.prepare(`SELECT * FROM sync_events WHERE ${scopedEvents ? profileScope : "1"} AND dedup_key = ?`).get(dedupKey);
   if (existing) {
     return { inserted: false, event: hydrateSyncEvent(existing) };
   }
   const ts = evt.created_at || now();
   const info = db.prepare(`
-    INSERT INTO sync_events (
+    INSERT INTO sync_events (${scopedEvents ? "profile_id," : ""}
       platform, job_id, event_type, dedup_key, company_name, job_title, summary, payload_json, notified, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (${scopedEvents ? `${activeSql}, ` : ""}?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     platform,
     evt.job_id ?? null,
@@ -730,12 +813,12 @@ export function recordSyncEvent(evt = {}) {
     evt.notified ? 1 : 0,
     ts
   );
-  const row = db.prepare("SELECT * FROM sync_events WHERE id = ?").get(info.lastInsertRowid);
+  const row = db.prepare(`SELECT * FROM sync_events WHERE ${scopedEvents ? profileScope : "1"} AND id = ?`).get(info.lastInsertRowid);
   return { inserted: true, event: hydrateSyncEvent(row) };
 }
 
 export function listSyncEvents({ unnotifiedOnly = false, platform = null, limit = 100 } = {}) {
-  const conds = [];
+  const conds = scopedEvents ? [profileScope] : [];
   const params = [];
   if (unnotifiedOnly) {
     conds.push("notified = 0");
@@ -760,7 +843,7 @@ export function ackSyncEvents(eventIds = []) {
     : [];
   if (ids.length === 0) return 0;
   const placeholders = ids.map(() => "?").join(", ");
-  const info = db.prepare(`UPDATE sync_events SET notified = 1 WHERE id IN (${placeholders})`).run(...ids);
+  const info = db.prepare(`UPDATE sync_events SET notified = 1 WHERE ${scopedEvents ? profileScope : "1"} AND id IN (${placeholders})`).run(...ids);
   return info.changes || 0;
 }
 
@@ -773,14 +856,14 @@ function hydrateSyncEvent(row) {
 }
 
 export function listBlacklist() {
-  return db.prepare("SELECT * FROM blacklist_companies ORDER BY id DESC").all();
+  return db.prepare(`SELECT * FROM blacklist_companies WHERE ${scopedBlacklist ? profileScope : "1"} ORDER BY id DESC`).all();
 }
 
 export function addBlacklistCompanies(names = [], reason = "手动拉黑") {
   const stmt = db.prepare(`
-    INSERT INTO blacklist_companies (company_name, normalized_root, reason, created_at)
-    VALUES (?, ?, ?, ?)
-    ON CONFLICT(normalized_root) DO UPDATE SET reason = excluded.reason
+    INSERT INTO blacklist_companies (${scopedBlacklist ? "profile_id," : ""}company_name, normalized_root, reason, created_at)
+    VALUES (${scopedBlacklist ? `${activeSql}, ` : ""}?, ?, ?, ?)
+    ON CONFLICT(normalized_root${scopedBlacklist ? ", profile_id" : ""}) DO UPDATE SET reason = excluded.reason
   `);
   const ts = now();
   let added = 0;
@@ -796,14 +879,14 @@ export function addBlacklistCompanies(names = [], reason = "手动拉黑") {
 }
 
 export function removeBlacklistCompany(id) {
-  db.prepare("DELETE FROM blacklist_companies WHERE id = ?").run(id);
+  db.prepare(`DELETE FROM blacklist_companies WHERE ${scopedBlacklist ? profileScope : "1"} AND id = ?`).run(id);
   return listBlacklist();
 }
 
 export function checkBlacklisted(companyName) {
   const root = normalizeCompanyRoot(companyName);
   if (!root) return null;
-  const rows = db.prepare("SELECT * FROM blacklist_companies").all();
+  const rows = db.prepare(`SELECT * FROM blacklist_companies WHERE ${scopedBlacklist ? profileScope : "1"}`).all();
   return rows.find((r) => r.normalized_root === root || root.includes(r.normalized_root) || r.normalized_root.includes(root)) || null;
 }
 
@@ -814,7 +897,7 @@ export function createBlacklistLookup() {
     if (r.normalized_root) exactMap.set(r.normalized_root, r);
   }
   return (companyName, preNormalizedRoot = "") => {
-    if (rows.length === 0) return null;
+    if (rows.length === 0 || (scopedBlacklist && rows[0].profile_id !== activeProfile())) return null;
     const root = preNormalizedRoot || normalizeCompanyRoot(companyName);
     if (!root) return null;
     const exact = exactMap.get(root);
@@ -824,7 +907,7 @@ export function createBlacklistLookup() {
 }
 
 export function getResumes() {
-  const rows = db.prepare("SELECT * FROM resumes ORDER BY track_key ASC").all();
+  const rows = db.prepare(`SELECT * FROM resumes WHERE ${scopedResumes ? profileScope : "1"} ORDER BY track_key ASC`).all();
   return rows.map((r) => ({
     ...r,
     skills: safeJson(r.skills_json, []),
@@ -835,7 +918,7 @@ export function getResumes() {
 }
 
 export function getResumeByTrack(trackKey) {
-  const r = db.prepare("SELECT * FROM resumes WHERE track_key = ?").get(trackKey);
+  const r = db.prepare(`SELECT * FROM resumes WHERE ${scopedResumes ? profileScope : "1"} AND track_key = ?`).get(trackKey);
   if (!r) return null;
   return {
     ...r,
@@ -860,9 +943,9 @@ export function getPrimaryResume(preferredTrack = null) {
 export function saveResume(trackKey, payload) {
   const ts = now();
   db.prepare(`
-    INSERT INTO resumes (track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(track_key) DO UPDATE SET
+    INSERT INTO resumes (${scopedResumes ? "profile_id," : ""}track_key, source, candidate_name, years_label, summary, skills_json, experiences_json, projects_json, education_json, raw_text, synced_at, updated_at)
+    VALUES (${scopedResumes ? `${activeSql}, ` : ""}?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(${scopedResumes ? "profile_id, " : ""}track_key) DO UPDATE SET
       source = excluded.source,
       candidate_name = excluded.candidate_name,
       years_label = excluded.years_label,
@@ -982,25 +1065,25 @@ export function saveCompanyIntel(intel) {
 
 export function listJobs() {
   const rows = db
-    .prepare("SELECT * FROM jobs ORDER BY CASE WHEN filter_status = 'PASS' THEN 0 ELSE 1 END, match_score DESC, updated_at DESC, id DESC")
+    .prepare(`SELECT * FROM jobs WHERE ${jobScope} ORDER BY CASE WHEN filter_status = 'PASS' THEN 0 ELSE 1 END, match_score DESC, updated_at DESC, id DESC`)
     .all();
   return rows.map(hydrateJob);
 }
 
 export function listKnownExternalIds() {
   return db
-    .prepare("SELECT external_id FROM jobs WHERE external_id IS NOT NULL AND external_id != ''")
+    .prepare(`SELECT external_id FROM jobs WHERE ${jobScope} AND external_id IS NOT NULL AND external_id != ''`)
     .all()
     .map((r) => r.external_id);
 }
 
 export function purgeFilteredJobs() {
-  const info = db.prepare("DELETE FROM jobs WHERE filter_status = 'FILTERED' AND status IN ('NEW', 'SKIP', 'FILTERED')").run();
+  const info = db.prepare(`DELETE FROM jobs WHERE ${jobScope} AND filter_status = 'FILTERED' AND status IN ('NEW', 'SKIP', 'FILTERED')`).run();
   return Number(info.changes || 0);
 }
 
 export function getJob(id) {
-  const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(id);
+  const row = db.prepare(`SELECT * FROM jobs WHERE ${jobScope} AND id = ?`).get(id);
   return row ? hydrateJob(row) : null;
 }
 
@@ -1009,9 +1092,15 @@ export function upsertJob(job) {
   const platform = normalizePlatform(job.platform);
   const externalId = job.external_id || `${platform}::${job.company_name}::${job.job_title}::${job.salary_range || ""}`;
   const normalizedCompany = normalizeCompanyRoot(job.company_name);
+  const owner = scopedJobs && activeProfile();
+  if (scopedJobs && [job.account_profile_id, job.source_profile_id, job.assigned_profile_id].some(id => id && id !== owner)) {
+    throw new Error("Job belongs to a different profile");
+  }
   const existing = job.id
-    ? db.prepare("SELECT id FROM jobs WHERE id = ?").get(job.id)
-    : db.prepare("SELECT id FROM jobs WHERE external_id = ?").get(externalId);
+    ? db.prepare(`SELECT id FROM jobs WHERE ${jobScope} AND id = ?`).get(job.id)
+    : db.prepare(`SELECT id FROM jobs WHERE ${jobScope} AND external_id = ?`).get(externalId);
+
+  if (scopedJobs && job.id && !existing) throw new Error("Job unavailable in active profile");
 
   const externalMetaJson = typeof job.external_meta_json === "string"
     ? job.external_meta_json
@@ -1044,7 +1133,7 @@ export function upsertJob(job) {
         last_synced_at = CASE WHEN ? != '' THEN ? ELSE last_synced_at END,
         status = CASE WHEN status = 'NEW' AND ? = 'SKIP' THEN 'SKIP' ELSE status END,
         updated_at = ?
-      WHERE id = ?
+      WHERE id = ? AND ${jobScope}
     `).run(
       normalizedCompany,
       job.scale ?? "",
@@ -1104,7 +1193,7 @@ export function upsertJob(job) {
   const initialStatus = job.status ?? (job.zone === "SKIP" ? "SKIP" : "NEW");
   const info = db.prepare(`
     INSERT INTO jobs (
-      external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
+      ${scopedJobs ? "account_profile_id," : ""} external_id, job_title, company_name, normalized_company, scale, financing, industry, city,
       recruiter_title, recruiter_name, recruiter_active, salary_range, experience_req, education_req,
       jd_text, company_intro, job_url, source_profile_id, parsed_json, risk_score, zone,
       recommended_track, manual_track, assigned_profile_id, evidence_json,
@@ -1113,7 +1202,7 @@ export function upsertJob(job) {
       work_address, area_district, longitude, latitude, customer_brand, commute_json,
       custom_greeting, status, notes, chat_messages_json, boss_unread_count, boss_stage,
       platform, platform_stage, external_meta_json, last_synced_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (${scopedJobs ? `${activeSql}, ` : ""}?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     externalId,
     job.job_title ?? "AI测试工程师",
@@ -1171,6 +1260,9 @@ export function upsertJob(job) {
 }
 
 export function updateJobRouting(id, patch) {
+  if (scopedJobs && patch.assigned_profile_id && patch.assigned_profile_id !== activeProfile()) {
+    throw new Error("Cannot assign job outside active profile");
+  }
   const ts = now();
   db.prepare(`
     UPDATE jobs SET
@@ -1199,7 +1291,7 @@ export function updateJobRouting(id, patch) {
       last_synced_at = COALESCE(?, last_synced_at),
       is_favorite = COALESCE(?, is_favorite),
       updated_at = ?
-    WHERE id = ?
+    WHERE id = ? AND ${jobScope}
   `).run(
     patch.manual_track ?? null,
     patch.assigned_profile_id ?? null,
@@ -1236,7 +1328,7 @@ export function setJobsFavoriteBatch(jobIds = [], isFavorite = true) {
   if (ids.length === 0) return 0;
   const ts = now();
   const val = isFavorite ? 1 : 0;
-  const stmt = db.prepare("UPDATE jobs SET is_favorite = ?, updated_at = ? WHERE id = ?");
+  const stmt = db.prepare(`UPDATE jobs SET is_favorite = ?, updated_at = ? WHERE ${jobScope} AND id = ?`);
   let updated = 0;
   for (const id of ids) {
     updated += stmt.run(val, ts, id).changes;
@@ -1244,117 +1336,183 @@ export function setJobsFavoriteBatch(jobIds = [], isFavorite = true) {
   return updated;
 }
 
-export function getCompanyDeliveryHistory(companyName) {
-  const root = normalizeCompanyRoot(companyName);
+function historyCompanyMatches(queryName, queryCanonical, queryLegacy, rowName, rowNormalized, preRoot = "") {
+  const name = String(rowName ?? "");
+  if (queryName && name === queryName) return true;
+  const rowCanonical = name ? normalizeCompanyCanonical(name) : "";
+  if (queryCanonical && rowCanonical && rowCanonical === queryCanonical) return true;
+  const stored = String(rowNormalized ?? "").trim();
+  if (queryCanonical && stored && stored === queryCanonical) return true;
+  if (queryLegacy && stored && stored === queryLegacy) return true;
+  if (queryLegacy && preRoot && stored === preRoot) return true;
+  return false;
+}
+
+export function getCompanyDeliveryHistory(companyName, options = {}) {
+  const includeNonBlocking = Boolean(options && options.includeNonBlocking);
+  const queryName = String(companyName ?? "");
+  const queryCanonical = normalizeCompanyCanonical(queryName);
+  const queryLegacy = normalizeCompanyRoot(queryName);
   const rows = db.prepare(`
     SELECT
       d.*,
       COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform
     FROM delivery_logs d
-    LEFT JOIN jobs j ON j.id = d.job_id
-    WHERE d.status IN ('DELIVERED', 'PREPARED', 'DRAFT')
+    LEFT JOIN jobs j ON j.id = d.job_id ${scopedJobs ? `AND j.${jobScope}` : ""}
+    WHERE ${scopedJobs ? `d.${logScope}` : "1"}
     ORDER BY d.id DESC
   `).all();
-  const matchedLogs = rows.filter((r) => {
-    const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
-    return r.company_name === companyName || (root && rRoot && (rRoot === root || rRoot.includes(root) || root.includes(rRoot)));
-  });
+  const matchedLogs = [];
+  const seenBlockingJobIds = new Set();
+  for (const r of rows) {
+    if (!historyCompanyMatches(queryName, queryCanonical, queryLegacy, r.company_name, r.normalized_company || "")) {
+      continue;
+    }
+    const historyClass = classifyDeliveryLogForHistory(r);
+    const isBlockingOrDraft =
+      historyClass === "REAL_APPLIED_OR_CONTACTED"
+      || historyClass === "UNKNOWN_NEEDS_VERIFY"
+      || String(r.status || "").trim().toUpperCase() === "DRAFT";
+    if (!includeNonBlocking && !isBlockingOrDraft) continue;
+    matchedLogs.push({ ...r, history_class: historyClass });
+    if (isBlockingOrDraft && r.job_id) seenBlockingJobIds.add(r.job_id);
+  }
 
   // 兜底检查 jobs 表中已标记沟通但可能尚未写入 delivery_logs 的历史记录
   const jobRows = db.prepare(`
     SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id,
+           ${scopedJobs ? "account_profile_id," : ""}
            COALESCE(NULLIF(platform, ''), 'boss') AS platform, status, updated_at AS created_at
     FROM jobs
-    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW', 'DRAFT')
+    WHERE ${jobScope} AND status IN ('DELIVERED', 'CONTACTED', 'REPLIED', 'INTERVIEW', 'DRAFT')
   `).all();
-  const seenJobIds = new Set(matchedLogs.map((r) => r.job_id));
   for (const j of jobRows) {
-    if (seenJobIds.has(j.job_id)) continue;
-    const jRoot = j.normalized_company || normalizeCompanyRoot(j.company_name);
-    if (j.company_name === companyName || (root && jRoot && (jRoot === root || jRoot.includes(root) || root.includes(jRoot)))) {
-      matchedLogs.push({
-        id: 0,
-        job_id: j.job_id,
-        job_title: j.job_title,
-        company_name: j.company_name,
-        normalized_company: jRoot,
-        platform: j.platform || "boss",
-        profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
-        status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
-        action: "JOB_STATUS",
-        created_at: j.created_at,
-      });
+    if (seenBlockingJobIds.has(j.job_id)) continue;
+    if (!historyCompanyMatches(queryName, queryCanonical, queryLegacy, j.company_name, j.normalized_company || "")) {
+      continue;
     }
-  }
-  return matchedLogs;
-}
-
-export function createCompanyHistoryLookup() {
-  const logRows = db.prepare(`
-    SELECT
-      d.id, d.job_id, d.job_title, d.company_name, d.normalized_company, d.profile_id,
-      COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform,
-      d.status, d.action, d.created_at
-    FROM delivery_logs d
-    LEFT JOIN jobs j ON j.id = d.job_id
-    WHERE d.status IN ('DELIVERED', 'PREPARED', 'DRAFT')
-    ORDER BY d.id DESC
-  `).all();
-  const jobRows = db.prepare(`
-    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id,
-           COALESCE(NULLIF(platform, ''), 'boss') AS platform, status, updated_at AS created_at
-    FROM jobs
-    WHERE status IN ('DELIVERED', 'REPLIED', 'INTERVIEW', 'DRAFT')
-  `).all();
-
-  const allEntries = [];
-  const seenJobIds = new Set();
-  for (const r of logRows) {
-    const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
-    allEntries.push({ ...r, platform: r.platform || "boss", _root: rRoot });
-    if (r.job_id) seenJobIds.add(r.job_id);
-  }
-  for (const j of jobRows) {
-    if (seenJobIds.has(j.job_id)) continue;
     const jRoot = j.normalized_company || normalizeCompanyRoot(j.company_name);
-    allEntries.push({
+    const entry = {
       id: 0,
       job_id: j.job_id,
       job_title: j.job_title,
       company_name: j.company_name,
       normalized_company: jRoot,
       platform: j.platform || "boss",
-      profile_id: j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
+      profile_id: j.account_profile_id || j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
       status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
       action: "JOB_STATUS",
       created_at: j.created_at,
-      _root: jRoot,
-    });
+    };
+    entry.history_class = classifyDeliveryLogForHistory(entry);
+    matchedLogs.push(entry);
+  }
+  return matchedLogs;
+}
+
+export function createCompanyHistoryLookup(options = {}) {
+  const includeNonBlocking = Boolean(options && options.includeNonBlocking);
+  const owner = scopedJobs && activeProfile();
+  const logRows = db.prepare(`
+    SELECT
+      d.*,
+      COALESCE(NULLIF(d.platform, ''), j.platform, 'boss') AS platform
+    FROM delivery_logs d
+    LEFT JOIN jobs j ON j.id = d.job_id ${scopedJobs ? `AND j.${jobScope}` : ""}
+    WHERE ${scopedJobs ? `d.${logScope}` : "1"}
+    ORDER BY d.id DESC
+  `).all();
+  const jobRows = db.prepare(`
+    SELECT id AS job_id, job_title, company_name, normalized_company, assigned_profile_id, source_profile_id,
+           ${scopedJobs ? "account_profile_id," : ""}
+           COALESCE(NULLIF(platform, ''), 'boss') AS platform, status, updated_at AS created_at
+    FROM jobs
+    WHERE ${jobScope} AND status IN ('DELIVERED', 'CONTACTED', 'REPLIED', 'INTERVIEW', 'DRAFT')
+  `).all();
+
+  const allEntries = [];
+  const seenJobIds = new Set();
+  for (const r of logRows) {
+    const rRoot = r.normalized_company || normalizeCompanyRoot(r.company_name);
+    const entry = {
+      ...r,
+      platform: r.platform || "boss",
+      _canonical: normalizeCompanyCanonical(r.company_name),
+      _legacy: rRoot,
+    };
+    entry.history_class = classifyDeliveryLogForHistory(entry);
+    const isBlockingOrDraft =
+      entry.history_class === "REAL_APPLIED_OR_CONTACTED"
+      || entry.history_class === "UNKNOWN_NEEDS_VERIFY"
+      || String(entry.status || "").trim().toUpperCase() === "DRAFT";
+    if (!includeNonBlocking && !isBlockingOrDraft) continue;
+    allEntries.push(entry);
+    if (isBlockingOrDraft && r.job_id) seenJobIds.add(r.job_id);
+  }
+  for (const j of jobRows) {
+    if (seenJobIds.has(j.job_id)) continue;
+    const jRoot = j.normalized_company || normalizeCompanyRoot(j.company_name);
+    const entry = {
+      id: 0,
+      job_id: j.job_id,
+      job_title: j.job_title,
+      company_name: j.company_name,
+      normalized_company: jRoot,
+      platform: j.platform || "boss",
+      profile_id: j.account_profile_id || j.assigned_profile_id || j.source_profile_id || DEFAULT_PROFILE_ID,
+      status: j.status === "DRAFT" ? "DRAFT" : "DELIVERED",
+      action: "JOB_STATUS",
+      created_at: j.created_at,
+      _canonical: normalizeCompanyCanonical(j.company_name),
+      _legacy: jRoot,
+    };
+    entry.history_class = classifyDeliveryLogForHistory(entry);
+    allEntries.push(entry);
   }
 
-  const byRoot = new Map();
+  const byCanonical = new Map();
+  const byLegacy = new Map();
+  const byName = new Map();
   for (const e of allEntries) {
-    if (!e._root) continue;
-    if (!byRoot.has(e._root)) byRoot.set(e._root, []);
-    byRoot.get(e._root).push(e);
+    if (e._canonical) {
+      if (!byCanonical.has(e._canonical)) byCanonical.set(e._canonical, []);
+      byCanonical.get(e._canonical).push(e);
+    }
+    if (e._legacy) {
+      if (!byLegacy.has(e._legacy)) byLegacy.set(e._legacy, []);
+      byLegacy.get(e._legacy).push(e);
+    }
+    if (e.company_name) {
+      if (!byName.has(e.company_name)) byName.set(e.company_name, []);
+      byName.get(e.company_name).push(e);
+    }
   }
   const cache = new Map();
 
   return (companyName, preNormalizedRoot = "") => {
-    if (allEntries.length === 0) return [];
-    const root = preNormalizedRoot || normalizeCompanyRoot(companyName);
-    const cacheKey = `${root}::${companyName}`;
+    if (allEntries.length === 0 || (scopedJobs && owner !== activeProfile())) return [];
+    const queryName = String(companyName ?? "");
+    const queryCanonical = normalizeCompanyCanonical(queryName);
+    const queryLegacy = normalizeCompanyRoot(queryName);
+    const preRoot = String(preNormalizedRoot ?? "").trim();
+    const cacheKey = `${queryCanonical}::${queryLegacy}::${queryName}::${preRoot}`;
     if (cache.has(cacheKey)) return cache.get(cacheKey);
-    const out = [];
-    const exact = root ? byRoot.get(root) : null;
-    if (exact) out.push(...exact);
-    for (const e of allEntries) {
-      if (exact && e._root === root) continue;
-      if (e.company_name === companyName || (root && e._root && (e._root.includes(root) || root.includes(e._root)))) {
-        out.push(e);
-      }
+    const matched = new Set();
+    if (queryCanonical && byCanonical.has(queryCanonical)) {
+      for (const e of byCanonical.get(queryCanonical)) matched.add(e);
     }
-    const clean = out.map(({ _root, ...rest }) => rest);
+    if (queryLegacy && byLegacy.has(queryLegacy)) {
+      for (const e of byLegacy.get(queryLegacy)) matched.add(e);
+    }
+    if (preRoot) {
+      if (byLegacy.has(preRoot)) for (const e of byLegacy.get(preRoot)) matched.add(e);
+      if (byCanonical.has(preRoot)) for (const e of byCanonical.get(preRoot)) matched.add(e);
+    }
+    if (queryName && byName.has(queryName)) {
+      for (const e of byName.get(queryName)) matched.add(e);
+    }
+    const out = allEntries.filter((e) => matched.has(e));
+    const clean = out.map(({ _canonical, _legacy, ...rest }) => rest);
     cache.set(cacheKey, clean);
     return clean;
   };
@@ -1372,7 +1530,8 @@ export function listDeliveryLogs(limit = 300) {
       COALESCE(j.salary_range, '') AS salary_range,
       COALESCE(j.tailored_resume_json, '{}') AS tailored_resume_json
     FROM delivery_logs d
-    LEFT JOIN jobs j ON j.id = d.job_id
+    LEFT JOIN jobs j ON j.id = d.job_id ${scopedJobs ? `AND j.${jobScope}` : ""}
+    WHERE ${scopedJobs ? `d.${logScope}` : "1"}
     ORDER BY d.id DESC
     LIMIT ?
   `).all(limit).map((r) => {
@@ -1393,13 +1552,16 @@ export function countTodayDeliveries(profileId) {
   const todayPrefix = todayStr();
   return db.prepare(`
     SELECT COUNT(*) AS cnt FROM delivery_logs
-    WHERE profile_id = ? AND platform = 'boss' AND status = 'DELIVERED'
-      AND action NOT IN ('SEND_IMAGE_ONLY', 'BOSS_HISTORY_SYNC', 'MANUAL_SYNC', 'PLATFORM_IMPORT', 'PLATFORM_SYNC', 'EMAIL_DRAFT_IMPORT')
+    WHERE ${logScope} AND profile_id = ? AND platform = 'boss' AND status = 'DELIVERED'
+      AND action NOT IN ('SEND_IMAGE_ONLY', 'BOSS_HISTORY_SYNC', 'MANUAL_SYNC', 'PLATFORM_IMPORT', 'PLATFORM_SYNC', 'EMAIL_DRAFT_IMPORT', 'UNREAD_FOLLOWUP')
       AND created_at LIKE ?
   `).get(profileId, `${todayPrefix}%`).cnt;
 }
 
 export function addDeliveryLog(entry) {
+  if (scopedJobs && (entry.profile_id !== activeProfile() || !getJob(entry.job_id))) {
+    throw new Error("Delivery outside active profile");
+  }
   const ts = entry.created_at || now();
   const platform = normalizePlatform(entry.platform);
   const proofJson = typeof entry.proof_json === "string"
@@ -1429,7 +1591,7 @@ export function addDeliveryLog(entry) {
     proofJson,
     ts
   );
-  return db.prepare("SELECT * FROM delivery_logs WHERE id = ?").get(info.lastInsertRowid);
+  return db.prepare(`SELECT * FROM delivery_logs WHERE id = ? AND ${logScope}`).get(info.lastInsertRowid);
 }
 
 export function updateDeliveryLogSnapshot(id, patch = {}) {
@@ -1439,7 +1601,7 @@ export function updateDeliveryLogSnapshot(id, patch = {}) {
         status = COALESCE(?, status),
         detail = COALESCE(?, detail),
         proof_json = COALESCE(?, proof_json)
-    WHERE id = ?
+    WHERE id = ? AND ${logScope}
   `).run(
     patch.greeting_text ?? null,
     patch.status ?? null,
@@ -1447,13 +1609,19 @@ export function updateDeliveryLogSnapshot(id, patch = {}) {
     patch.proof !== undefined ? JSON.stringify(patch.proof || {}) : null,
     id
   );
-  return db.prepare("SELECT * FROM delivery_logs WHERE id = ?").get(id);
+  return db.prepare(`SELECT * FROM delivery_logs WHERE id = ? AND ${logScope}`).get(id);
 }
 
 /**
  * 为一条 Boss 聊天会话匹配唯一的本地岗位（避免同公司多岗位扇出产生多条重复沟通卡）。
  */
 export function pickBestMatchedJobForChat(allJobs = [], existingLogs = [], chat = {}, profileId = "") {
+  if (scopedJobs) {
+    const owner = activeProfile();
+    if (profileId && profileId !== owner) return null;
+    allJobs = allJobs.filter(j => j.account_profile_id === owner);
+    existingLogs = existingLogs.filter(log => log.profile_id === owner);
+  }
   if (chat.external_id) {
     const exactExt = allJobs.find((j) => j.external_id && j.external_id === chat.external_id);
     if (exactExt) return exactExt;
@@ -1513,17 +1681,17 @@ export function pickBestMatchedJobForChat(allJobs = [], existingLogs = [], chat 
 
 export function hasJobExternalId(externalId) {
   if (!externalId) return false;
-  return Boolean(db.prepare("SELECT 1 FROM jobs WHERE external_id = ?").get(externalId));
+  return Boolean(db.prepare(`SELECT 1 FROM jobs WHERE ${jobScope} AND external_id = ?`).get(externalId));
 }
 
 export function recordPatrolRun(entry) {
   const ts = now();
   const info = db.prepare(`
-    INSERT INTO patrol_runs (
+    INSERT INTO patrol_runs (${scopedRuns ? "profile_id," : ""}
       run_date, mode, profiles_json, keywords_json,
       planned_quota, scanned_count, new_count, kept_count, filtered_count,
       status, summary, details_json, started_at, finished_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (${scopedRuns ? `${activeSql}, ` : ""}?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     entry.run_date || todayStr(),
     entry.mode || "PATROL",
@@ -1540,10 +1708,11 @@ export function recordPatrolRun(entry) {
     entry.started_at || ts,
     entry.finished_at || ts
   );
-  return db.prepare("SELECT * FROM patrol_runs WHERE id = ?").get(info.lastInsertRowid);
+  return db.prepare(`SELECT * FROM patrol_runs WHERE ${scopedRuns ? profileScope : "1"} AND id = ?`).get(info.lastInsertRowid);
 }
 
 function seedInitialPatrolRunIfEmpty() {
+  if (isV2) return;
   const cnt = db.prepare("SELECT COUNT(*) as c FROM patrol_runs").get()?.c || 0;
   if (cnt > 0) return;
   const settings = getSettings();
@@ -1561,13 +1730,13 @@ function seedInitialPatrolRunIfEmpty() {
     SELECT COUNT(*) as new_cnt,
       SUM(CASE WHEN filter_status = 'PASS' THEN 1 ELSE 0 END) as kept_cnt,
       SUM(CASE WHEN filter_status = 'FILTERED' THEN 1 ELSE 0 END) as filt_cnt
-    FROM jobs WHERE date(created_at, 'localtime') = ?
+    FROM jobs WHERE ${jobScope} AND date(created_at, 'localtime') = ?
   `).get(lastDate) || { new_cnt: 0, kept_cnt: 0, filt_cnt: 0 };
   const kwDetails = db.prepare(`
     SELECT matched_query as keyword,
       COUNT(*) as total,
       SUM(CASE WHEN filter_status = 'PASS' THEN 1 ELSE 0 END) as kept
-    FROM jobs WHERE date(created_at, 'localtime') = ?
+    FROM jobs WHERE ${jobScope} AND date(created_at, 'localtime') = ?
     GROUP BY matched_query ORDER BY total DESC
   `).all(lastDate);
   const timeMatch = summary.match(/(\d{2}:\d{2}:\d{2})/);
@@ -1593,7 +1762,7 @@ function seedInitialPatrolRunIfEmpty() {
 export function listPatrolRuns(limit = 30) {
   seedInitialPatrolRunIfEmpty();
   return db
-    .prepare("SELECT * FROM patrol_runs ORDER BY id DESC LIMIT ?")
+    .prepare(`SELECT * FROM patrol_runs WHERE ${scopedRuns ? profileScope : "1"} ORDER BY id DESC LIMIT ?`)
     .all(limit)
     .map((r) => ({
       ...r,
@@ -1601,6 +1770,12 @@ export function listPatrolRuns(limit = 30) {
       keywords: safeJson(r.keywords_json, []),
       details: safeJson(r.details_json, []),
     }));
+}
+
+function currentJobs(preloadedJobs) {
+  if (!preloadedJobs || !scopedJobs) return preloadedJobs || listJobs();
+  const profile = activeProfile();
+  return preloadedJobs.filter(j => j.account_profile_id === profile);
 }
 
 export function getScrapeTelemetry(preloadedJobs = null) {
@@ -1623,7 +1798,7 @@ export function getScrapeTelemetry(preloadedJobs = null) {
       SUM(CASE WHEN filter_status = 'PASS' THEN 1 ELSE 0 END) as kept_count,
       SUM(CASE WHEN filter_status = 'FILTERED' THEN 1 ELSE 0 END) as filtered_count
     FROM jobs
-    WHERE filter_status IN ('PASS', 'FILTERED')
+    WHERE ${jobScope} AND filter_status IN ('PASS', 'FILTERED')
     GROUP BY date(created_at, 'localtime')
     ORDER BY run_date DESC
   `).all();
@@ -1635,12 +1810,12 @@ export function getScrapeTelemetry(preloadedJobs = null) {
       SUM(CASE WHEN filter_status = 'PASS' THEN 1 ELSE 0 END) as kept,
       SUM(CASE WHEN filter_status = 'FILTERED' THEN 1 ELSE 0 END) as filtered
     FROM jobs
-    WHERE filter_status IN ('PASS', 'FILTERED')
+    WHERE ${jobScope} AND filter_status IN ('PASS', 'FILTERED')
     GROUP BY keyword
     ORDER BY kept DESC, total DESC
   `).all();
 
-  const jobs = (preloadedJobs || listJobs()).filter((j) => j.filter_status !== "CHAT_ONLY");
+  const jobs = currentJobs(preloadedJobs).filter((j) => j.filter_status !== "CHAT_ONLY");
   const eligible = jobs.filter((j) => (j.filter_status || "PASS") === "PASS");
   const todayRan = settings.last_daily_check_date === todayLocal || todayPatrolRuns.length > 0;
   const quotaFilled = Boolean(todayRan && plannedQuota > 0 && todayPatrolScanned >= plannedQuota);
@@ -1668,7 +1843,7 @@ export function getScrapeTelemetry(preloadedJobs = null) {
 }
 
 export function getFunnelStats(preloadedJobs = null) {
-  const jobs = preloadedJobs || listJobs();
+  const jobs = currentJobs(preloadedJobs);
   const summarizeSet = (subset) => {
     const drafts = subset.filter((j) => j.status === "DRAFT").length;
     const preparedOrSent = subset.filter((j) => ["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW", "REJECTED"].includes(j.status)).length;
@@ -1739,4 +1914,8 @@ function safeJson(text, fallback) {
   } catch {
     return fallback;
   }
+}
+
+export function getRawDb() {
+  return db;
 }

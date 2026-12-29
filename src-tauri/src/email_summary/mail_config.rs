@@ -2,12 +2,9 @@
 //!
 //! Security invariants:
 //! - The authorization code is NEVER stored in SQLite/settings/logs/frontend.
-//! - It is encrypted with Windows DPAPI CurrentUser using the exact same entropy
-//!   (`OfferRouterMail.dpapi.v1`) and file location contract as the previously
-//!   shipped `data/private-mail/OfferRouter-Mail.ps1` helper:
-//!   `%LOCALAPPDATA%\OfferRouterMail\smtp_pass.dpapi` (raw DPAPI bytes).
-//! - SMTP host/port are fixed server-side (`smtp.163.com:465`, SMTP_SSL with
-//!   certificate verification); no arbitrary host setting is accepted.
+//! - Each profile has a separate DPAPI CurrentUser file. Only the original
+//!   primary can read the historical smtp_pass.dpapi when its own file is absent.
+//! - SMTP endpoints require verified implicit TLS or STARTTLS.
 //! - Secret decryption happens only on demand by the backend send path.
 
 use std::collections::HashMap;
@@ -31,7 +28,8 @@ pub const SETTING_TO: &str = "email_smtp_to";
 pub const SETTING_INTERVAL: &str = "email_ordinary_interval_min";
 pub const SETTING_DAILY_TIME: &str = "email_daily_time";
 
-pub const EMAIL_PUBLIC_KEYS: [&str; 5] = [
+pub const EMAIL_PUBLIC_KEYS: [&str; 10] = [
+    "email_smtp_host", "email_smtp_provider", "email_smtp_port", "email_smtp_security", "email_notify_mode",
     SETTING_ENABLED,
     SETTING_USER,
     SETTING_TO,
@@ -44,6 +42,7 @@ const CREDENTIAL_FILE: &str = "smtp_pass.dpapi";
 
 #[derive(Debug, Clone)]
 pub struct PublicMailConfig {
+    pub profile_id: String,
     pub enabled: bool,
     pub active: bool,
     pub configured: bool,
@@ -52,19 +51,22 @@ pub struct PublicMailConfig {
     pub user: String,
     pub from: String,
     pub to: String,
-    pub host: &'static str,
+    pub host: String,
+    pub security: String,
     pub port: u16,
     pub ssl: bool,
+    pub provider: String,
+    pub notify_mode: String,
     pub ordinary_interval_min: i64,
     pub daily_time: String,
 }
 
-#[derive(Debug, Clone)]
 pub struct RuntimeMailConfig {
     pub user: String,
     pub from: String,
     pub to: String,
-    pub host: &'static str,
+    pub host: String,
+    pub security: String,
     pub port: u16,
     pub secret: String,
     pub ordinary_interval_min: i64,
@@ -170,13 +172,32 @@ pub fn credential_path_in(local_app_data: &Path) -> PathBuf {
         .join(CREDENTIAL_FILE)
 }
 
+pub fn profile_credential_path(profile: &str) -> Result<PathBuf, String> {
+    if !crate::db::valid_profile_id(profile) {
+        return Err("INVALID_PROFILE".into());
+    }
+    let key = crate::db::profile_file_key(profile);
+    Ok(default_credential_path()?.with_file_name(format!("email_secret_{key}.dpapi")))
+}
+
+fn credential_for_read(profile: &str, primary: bool) -> Result<PathBuf, String> {
+    let path = profile_credential_path(profile)?;
+    match fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !m.is_symlink() => Ok(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if primary { default_credential_path() } else { Ok(path) }
+        }
+        _ => Err("SECRET_READ_FAILED".into()),
+    }
+}
+
 pub fn default_credential_path() -> Result<PathBuf, String> {
     let base = local_app_data_dir().ok_or_else(|| "LOCALAPPDATA_UNAVAILABLE".to_string())?;
     Ok(credential_path_in(&base))
 }
 
 #[cfg(windows)]
-fn dpapi_with_entropy(data: &[u8], protect: bool) -> Option<Vec<u8>> {
+pub(super) fn dpapi_with_entropy(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -233,7 +254,7 @@ fn dpapi_with_entropy(data: &[u8], protect: bool) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn dpapi_with_entropy(_data: &[u8], _protect: bool) -> Option<Vec<u8>> {
+pub(super) fn dpapi_with_entropy(_data: &[u8], _protect: bool) -> Option<Vec<u8>> {
     None
 }
 
@@ -305,12 +326,12 @@ pub fn load_secret_from_path(path: &Path) -> Result<String, String> {
 }
 
 pub fn save_default_secret(secret: &str) -> Result<(), String> {
-    let path = default_credential_path()?;
+    let path = profile_credential_path(crate::db::DEFAULT_PROFILE_ID)?;
     save_secret_to_path(&path, secret)
 }
 
 pub fn load_default_secret() -> Result<String, String> {
-    let path = default_credential_path()?;
+    let path = profile_credential_path(crate::db::DEFAULT_PROFILE_ID)?;
     load_secret_from_path(&path)
 }
 
@@ -320,10 +341,117 @@ fn legacy_env_secret_available() -> bool {
         .unwrap_or(false)
 }
 
-fn public_config_from(settings: &HashMap<String, String>) -> PublicMailConfig {
-    let env_user = env_nonempty(super::ENV_USER);
-    let env_from = env_nonempty(super::ENV_FROM);
-    let env_to = env_nonempty(super::ENV_TO);
+pub fn valid_smtp_host(host: &str) -> bool {
+    let name = host.to_ascii_lowercase();
+    let tld = name.rsplit('.').next().unwrap_or("");
+    name.len() <= 253
+        && name.contains('.')
+        && tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        && !matches!(
+            tld,
+            "localhost"
+                | "local"
+                | "internal"
+                | "lan"
+                | "home"
+                | "corp"
+                | "private"
+                | "test"
+                | "invalid"
+                | "example"
+                | "arpa"
+                | "onion"
+                | "intranet"
+        )
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l != "localhost"
+                && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
+}
+
+fn endpoint(settings: &HashMap<String, String>, primary: bool) -> Result<(String, String, u16, String), String> {
+    let provider = setting_value(settings, "email_smtp_provider");
+    let default_host = match provider {
+        "" | "163" => SMTP_HOST,
+        "qq" => "smtp.qq.com",
+        "gmail" => "smtp.gmail.com",
+        "outlook" => "smtp.office365.com",
+        "custom" => "",
+        _ => return Err("未知 SMTP 服务商".into()),
+    };
+    let configured = settings.get("email_smtp_host").map(String::as_str).unwrap_or("");
+    let legacy = if primary { env_nonempty(super::ENV_HOST) } else { String::new() };
+    let host = if !configured.is_empty() {
+        configured
+    } else if provider.is_empty() && !legacy.is_empty() {
+        &legacy
+    } else {
+        default_host
+    };
+    if !valid_smtp_host(host) {
+        return Err("SMTP 必须使用有效的公网域名".into());
+    }
+    let security = setting_value(settings, "email_smtp_security");
+    let port = match setting_value(settings, "email_smtp_port") {
+        "" if security == "starttls" || (security.is_empty() && provider == "outlook") => 587,
+        "" | "465" => 465,
+        "587" => 587,
+        _ => return Err("仅允许 465 或 587".into()),
+    };
+    let required = if port == 465 { "ssl" } else { "starttls" };
+    if !security.is_empty() && security != required {
+        return Err("端口和 TLS 模式不匹配".into());
+    }
+    let host = host.to_ascii_lowercase();
+    let provider = if provider.is_empty() {
+        match host.as_str() {
+            SMTP_HOST => "163",
+            "smtp.gmail.com" => "gmail",
+            "smtp.qq.com" => "qq",
+            "smtp.office365.com" => "outlook",
+            _ => "custom",
+        }
+    } else {
+        provider
+    };
+    Ok((provider.into(), host, port, required.into()))
+}
+
+pub fn validate_endpoint_patch(
+    db: &Database,
+    patch: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let mut settings = db.get_settings();
+    if patch.contains_key("email_smtp_provider")
+        && settings.get("email_smtp_provider").map(String::as_str) != patch["email_smtp_provider"].as_str()
+    {
+        for k in ["email_smtp_host", "email_smtp_security", "email_smtp_port"] {
+            patch.entry(k).or_insert(serde_json::json!(""));
+        }
+    }
+    for k in EMAIL_PUBLIC_KEYS {
+        if let Some(v) = patch.get(k).and_then(|v| v.as_str()) {
+            settings.insert(k.into(), v.into());
+        }
+    }
+    let primary = settings.get("primary_profile_id") == settings.get("active_profile_id");
+    endpoint(&settings, primary).map(|_| ())
+}
+
+fn public_config_from(
+    settings: &HashMap<String, String>,
+    profile_id: &str,
+) -> PublicMailConfig {
+    let primary = settings.get("primary_profile_id").is_some_and(|id| id == profile_id);
+    let legacy = |name| if primary { env_nonempty(name) } else { String::new() };
+    let env_user = legacy(super::ENV_USER);
+    let env_from = legacy(super::ENV_FROM);
+    let env_to = legacy(super::ENV_TO);
 
     let setting_user = setting_value(settings, SETTING_USER);
     let user = if !setting_user.is_empty() {
@@ -331,7 +459,7 @@ fn public_config_from(settings: &HashMap<String, String>) -> PublicMailConfig {
     } else if !env_user.is_empty() {
         env_user
     } else {
-        env_from
+        env_from.clone()
     };
 
     let setting_to = setting_value(settings, SETTING_TO);
@@ -341,20 +469,26 @@ fn public_config_from(settings: &HashMap<String, String>) -> PublicMailConfig {
         env_to
     };
 
-    let from = user.clone();
-    let credential_saved = default_credential_path()
-        .map(|p| p.is_file())
-        .unwrap_or(false);
-    let env_secret = legacy_env_secret_available();
+    let from = if setting_user.is_empty() && !env_from.is_empty() {
+        env_from
+    } else {
+        user.clone()
+    };
+    let resolved = endpoint(settings, primary);
+    let endpoint_valid = resolved.is_ok();
+    let (provider, host, port, security) = resolved.unwrap_or_default();
+    let credential_saved = credential_for_read(profile_id, primary).map(|p| p.is_file()).unwrap_or(false);
+    let env_secret = primary && legacy_env_secret_available();
     let secret_available = credential_saved || env_secret;
     let addresses_ok = valid_email(&user) && valid_email(&from) && recipients_valid(&to);
-    let configured = addresses_ok && secret_available;
+    let configured = endpoint_valid && addresses_ok && secret_available;
     let enabled = match settings.get(SETTING_ENABLED).map(|s| s.trim()) {
         Some("true") => true,
         Some("false") => false,
         _ => configured,
     };
     PublicMailConfig {
+        profile_id: profile_id.to_string(),
         enabled,
         active: enabled && configured,
         configured,
@@ -363,16 +497,25 @@ fn public_config_from(settings: &HashMap<String, String>) -> PublicMailConfig {
         user,
         from,
         to,
-        host: SMTP_HOST,
-        port: SMTP_PORT,
-        ssl: true,
+        provider,
+        host,
+        port,
+        ssl: security == "ssl",
+        security,
+        notify_mode: if setting_value(settings, "email_notify_mode") == "realtime" {
+            "realtime"
+        } else {
+            "tiered"
+        }
+        .into(),
         ordinary_interval_min: interval_from_settings(settings),
         daily_time: daily_time_from_settings(settings),
     }
 }
 
 pub fn public_config(db: &Database) -> PublicMailConfig {
-    public_config_from(&db.get_settings())
+    let settings = db.get_settings();
+    public_config_from(&settings, &settings["active_profile_id"])
 }
 
 pub fn is_active(db: &Database) -> bool {
@@ -381,7 +524,10 @@ pub fn is_active(db: &Database) -> bool {
 
 pub fn resolve_runtime_config(db: &Database) -> Result<RuntimeMailConfig, String> {
     let settings = db.get_settings();
-    let public = public_config_from(&settings);
+    let profile_id = &settings["active_profile_id"];
+    let primary = settings.get("primary_profile_id") == Some(profile_id);
+    let public = public_config_from(&settings, profile_id);
+    endpoint(&settings, primary)?;
     if !valid_email(&public.user) {
         return Err("发件邮箱格式无效".to_string());
     }
@@ -391,9 +537,9 @@ pub fn resolve_runtime_config(db: &Database) -> Result<RuntimeMailConfig, String
     if !recipients_valid(&public.to) {
         return Err("收件邮箱格式无效".to_string());
     }
-    let secret = match load_default_secret() {
+    let secret = match load_secret_from_path(&credential_for_read(profile_id, primary)?) {
         Ok(secret) => secret,
-        Err(code) if code == "SECRET_NOT_SAVED" => {
+        Err(code) if primary && code == "SECRET_NOT_SAVED" => {
             let env_secret = env_nonempty(super::ENV_PASS);
             if env_secret.is_empty() {
                 return Err("授权码未保存".to_string());
@@ -406,8 +552,9 @@ pub fn resolve_runtime_config(db: &Database) -> Result<RuntimeMailConfig, String
         user: public.user,
         from: public.from,
         to: public.to,
-        host: SMTP_HOST,
-        port: SMTP_PORT,
+        host: public.host,
+        port: public.port,
+        security: public.security,
         secret,
         ordinary_interval_min: public.ordinary_interval_min,
         daily_time: public.daily_time,
@@ -419,18 +566,53 @@ pub fn resolve_runtime_config(db: &Database) -> Result<RuntimeMailConfig, String
 pub fn normalize_settings_patch(
     patch: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), String> {
-    for key in patch.keys() {
+    for (key, v) in patch.iter() {
         let lower = key.to_ascii_lowercase();
-        if key == "email_smtp_host" || key == "email_smtp_port" || lower == "smtp_host" || lower == "smtp_port" {
-            return Err("SMTP 主机固定为 smtp.163.com:465（SSL），不支持自定义主机或端口".to_string());
-        }
-        if lower.contains("smtp_pass")
-            || lower.contains("smtp_secret")
-            || lower.contains("authorization_code")
-            || lower == "email_secret"
+        let compact = lower.replace(['-', '_'], "");
+        if compact.contains("smtppass")
+            || compact.contains("smtpsecret")
+            || compact.contains("authorizationcode")
+            || lower.starts_with("smtp_")
+            || (lower.starts_with("email_") && !EMAIL_PUBLIC_KEYS.contains(&key.as_str()))
         {
-            return Err("授权码请使用设置页的本机加密保存入口，不会写入明文设置".to_string());
+            return Err("不允许的邮件设置，授权码须由桌面端加密保存".into());
         }
+        if !EMAIL_PUBLIC_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        let s = v.as_str().unwrap_or("");
+        if s.chars().any(char::is_control)
+            || !match key.as_str() {
+                "email_smtp_provider" => {
+                    matches!(s, "163" | "qq" | "gmail" | "outlook" | "custom") && v.is_string()
+                }
+                "email_smtp_host" => v.is_string() && (s.is_empty() || valid_smtp_host(s)),
+                "email_smtp_port" => matches!(s, "465" | "587") || matches!(v.as_u64(), Some(465 | 587)),
+                "email_smtp_security" => matches!(s, "ssl" | "starttls"),
+                "email_notify_mode" => matches!(s, "tiered" | "realtime"),
+                SETTING_USER | SETTING_TO => v.is_string(),
+                _ => true,
+            }
+        {
+            return Err("邮件设置格式无效".into());
+        }
+    }
+    if let Some(port) = patch.get("email_smtp_port") {
+        let text = port
+            .as_str()
+            .map(String::from)
+            .unwrap_or_else(|| port.to_string());
+        let mode = if text == "465" { "ssl" } else { "starttls" };
+        if patch.get("email_smtp_security").is_some_and(|v| v != mode) {
+            return Err("端口与 TLS 模式不匹配".into());
+        }
+        patch.insert("email_smtp_port".into(), serde_json::json!(text));
+        patch.insert("email_smtp_security".into(), serde_json::json!(mode));
+    } else if let Some(s) = patch.get("email_smtp_security") {
+        patch.insert(
+            "email_smtp_port".into(),
+            serde_json::json!(if s == "ssl" { "465" } else { "587" }),
+        );
     }
 
     if let Some(v) = patch.get(SETTING_ENABLED).cloned() {
@@ -443,7 +625,10 @@ pub fn normalize_settings_patch(
         let Some(on) = enabled else {
             return Err("邮件通知开关值无效".to_string());
         };
-        patch.insert(SETTING_ENABLED.to_string(), serde_json::json!(if on { "true" } else { "false" }));
+        patch.insert(
+            SETTING_ENABLED.to_string(),
+            serde_json::json!(if on { "true" } else { "false" }),
+        );
     }
 
     if let Some(v) = patch.get(SETTING_USER).cloned() {
@@ -491,6 +676,7 @@ pub fn normalize_settings_patch(
 
 pub fn format_public_status(public: &PublicMailConfig) -> serde_json::Value {
     serde_json::json!({
+        "profile_id": public.profile_id,
         "enabled": public.enabled,
         "active": public.active,
         "configured": public.configured,
@@ -502,6 +688,9 @@ pub fn format_public_status(public: &PublicMailConfig) -> serde_json::Value {
         "host": public.host,
         "port": public.port,
         "ssl": public.ssl,
+        "security": public.security,
+        "provider": public.provider,
+        "notify_mode": public.notify_mode,
         "ordinary_interval_min": public.ordinary_interval_min,
         "daily_time": public.daily_time,
     })

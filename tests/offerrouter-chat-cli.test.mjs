@@ -12,9 +12,9 @@ test("chat_batch CLI and MCP shared tools, preview and explicit allowlist", {ski
   const dir = mkdtempSync(join(tmpdir(), "chat-cli-"));
   t.after(() => rmSync(dir,{recursive:true}));
   const db = new DatabaseSync(join(dir,"router.db"));
-  db.exec("CREATE TABLE jobs(id,platform,company_name,job_title,job_url,normalized_company,status); CREATE TABLE delivery_logs(job_id,company_name,normalized_company,status); INSERT INTO jobs VALUES(1,'boss','虚构公司','测试','https://www.zhipin.com/job_detail/demo.html?sample=hidden','虚构','NEW');");
-  db.exec("INSERT INTO jobs VALUES(2,'liepin','示例二','开发','https://www.liepin.com/job/123.shtml','第二','NEW'),(3,'zhaopin','示例三','设计','https://www.zhaopin.com/jobdetail/abc.htm','第三','NEW'),(4,'job51','示例四','研发','https://jobs.51job.com/all/123.html','第四','NEW'),(5,'nowcoder','示例五','运维','https://www.nowcoder.com/jobs/detail/135','第五','NEW')");
-  for(let id=6;id<=17;id++)db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?,?,?)").run(id,"boss","虚构"+id,"测试","https://www.zhipin.com/job_detail/"+id+".html","虚构"+id,"NEW");
+  db.exec("CREATE TABLE jobs(id,platform,company_name,job_title,job_url,normalized_company,status,account_profile_id); CREATE TABLE delivery_logs(job_id,company_name,normalized_company,status,profile_id,action); INSERT INTO jobs VALUES(1,'boss','虚构公司','测试','https://www.zhipin.com/job_detail/demo.html?sample=hidden','虚构','NEW','Profile 1');");
+  db.exec("INSERT INTO jobs VALUES(2,'liepin','示例二','开发','https://www.liepin.com/job/123.shtml','第二','NEW','Profile 1'),(3,'zhaopin','示例三','设计','https://www.zhaopin.com/jobdetail/abc.htm','第三','NEW','Profile 1'),(4,'job51','示例四','研发','https://jobs.51job.com/all/123.html','第四','NEW','Profile 1'),(5,'nowcoder','示例五','运维','https://www.nowcoder.com/jobs/detail/135','第五','NEW','Profile 1')");
+  for(let id=6;id<=17;id++)db.prepare("INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?)").run(id,"boss","虚构"+id,"测试","https://www.zhipin.com/job_detail/"+id+".html","虚构"+id,"NEW","Profile 1");
   db.close();
   mkdirSync(join(dir,"resume-assets"));
   writeFileSync(join(dir,"resume-assets/resume-image.png"),Buffer.from("89504e470d0a1a0a","hex"));

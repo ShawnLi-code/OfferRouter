@@ -12,6 +12,7 @@ import {
   buildPrompt,
   greetingUnits,
   normalizeInput,
+  resolveCliPath,
   runOfferCopy,
 } from "../scripts/offer-copy.mjs";
 
@@ -62,8 +63,14 @@ function fakeInvoke(modelOutput, calls = []) {
   };
 }
 
-test("CLI 参数固定为本机路径、模型、独立 cwd 和 90 秒超时", () => {
-  assert.equal(CLI_PATH, "C:/Users/Shawn/.mirasim/bin/mirasim.exe");
+test("CLI 路径可配置且带清晰兜底，模型、独立 cwd 和 90 秒超时保持不变", () => {
+  assert.equal(CLI_PATH, resolveCliPath());
+  assert.ok(!CLI_PATH.includes("C:/Users/Shawn"), "legacy hardcoded path must not remain");
+  assert.equal(resolveCliPath({ env: { OFFERROUTER_COPY_CLI: "D:/tools/mirasim.exe" }, platform: "win32", home: "C:/Users/demo" }), "D:/tools/mirasim.exe");
+  assert.equal(resolveCliPath({ env: { MIRASIM_CLI_PATH: "E:/bin/mirasim" }, platform: "linux", home: "/home/demo" }), "E:/bin/mirasim");
+  const fallback = resolveCliPath({ env: {}, platform: "win32", home: "C:/Users/demo" });
+  assert.equal(fallback.endsWith("mirasim.exe"), true);
+  assert.match(fallback, /\.mirasim[\\/]bin[\\/]mirasim\.exe$/);
   assert.equal(CLI_MODEL, "profile:magpie~opendesign/deepseek-v4.1-flash-1214");
   assert.equal(CLI_TIMEOUT_MS, 90000);
   assert.deepEqual(buildCliArgs("C:/tmp/empty-dir", "hello"), [

@@ -4,15 +4,21 @@ const targetMeta = {
   externalId: String(__ARGS__.externalId || ""),
   companyName: String(__ARGS__.companyName || ""),
   jobTitle: String(__ARGS__.jobTitle || ""),
+  recruiterName: String(__ARGS__.recruiterName || ""),
 };
 
 const task = await taskSpace("boss-read-chat-" + Date.now(), { profileId });
 let handedOff = false;
 try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
-  await page.goto("https://www.zhipin.com/web/geek/chat", { waitUntil: "domcontentloaded", timeout: 25000 });
-  await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
-  await page.waitForTimeout(randDelay(2000, 2800));
+  await page.goto("https://www.zhipin.com/web/geek/chat", { waitUntil: "domcontentloaded", timeout: 20000 });
+  if (__ARGS__.fast !== false) {
+    await page.waitForSelector(".user-list .friend-content, .chat-user .friend-content, li.friend-content", { timeout: 7000 }).catch(() => {});
+    await page.waitForTimeout(700);
+  } else {
+    await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
+    await page.waitForTimeout(randDelay(2000, 2800));
+  }
 
   const verify = await page.evaluate(() => {
     const body = (document.body?.innerText || "").slice(0, 600);
@@ -35,9 +41,10 @@ try {
 
   const result = await readBossThread(page, {
     external_id: targetMeta.externalId, job_title: targetMeta.jobTitle,
-  }, Date.now()+12000);
+    company_name: targetMeta.companyName, recruiter_name: targetMeta.recruiterName,
+  }, Date.now() + (__ARGS__.fast !== false ? 8000 : 12000), { fast: __ARGS__.fast !== false, budgetMs: __ARGS__.fast !== false ? 4000 : 15000 });
   console.log("RESULT_JSON:" + JSON.stringify({
-    status: result.contextComplete ? "OK" : "CHECK_HISTORY", ...result,
+    status: (result.contextComplete || result.visibleVerified) ? "OK" : "CHECK_HISTORY", ...result,
   }));
 } finally {
   if (!handedOff) {

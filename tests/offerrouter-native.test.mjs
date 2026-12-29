@@ -29,7 +29,7 @@ for (const [scenario,expected,clicks] of [["ok","SENT",1],["popup","CHECK_DIALOG
 }
 
 const delivery = Function(script("native_batch")+";return nativeDelivery")();
-async function simulate(platform,scenario,only=true){
+async function simulate(platform,scenario,only=true,desktop=false){
   const origins={liepin:"www.liepin.com/job",zhaopin:"www.zhaopin.com/jobdetail",job51:"jobs.51job.com/all",nowcoder:"www.nowcoder.com/jobs/detail"};
   const targetUrl="https://"+origins[platform]+"/123.html";
   const guard={accountId:"u",resumeId:only?null:"r",greetingOnly:only,until:Date.now()/1000+60};
@@ -50,10 +50,10 @@ async function simulate(platform,scenario,only=true){
         if(scenario==="reply")list.children.push(message(false));
       }}];
     }};
-  const doc={body:{innerText:""},querySelector:()=>null,querySelectorAll(s){
-    if(s.startsWith("header"))return [{...el,dataset:{userId:scenario==="switch"&&editor.value?"other":"u"}}];
+  const doc={body:{innerText:"示例 测试"},querySelector:()=>null,querySelectorAll(s){
+    if(s.startsWith("header"))return scenario==="noUser"?[]:[{...el,dataset:{userId:scenario==="switch"&&editor.value?"other":"u"}}];
     if(s.startsWith("[role"))return scenario==="dialog"?[el]:[];
-    if(s.startsWith("[data"))return [{...el,dataset:{resumeId:"r"}}];
+    if(s.startsWith("[data"))return scenario==="noResume"?[]:[{...el,dataset:{resumeId:"r"}}];
     if(s.startsWith(".im-main"))return actions.includes("open")?[panel]:[];
     const buttons=[{...el,innerText:platform==="zhaopin"?"先聊聊":"聊一聊",click(){actions.push("open")}}];
     if(scenario!=="chatOnly") buttons.push({...el,innerText:actions.includes("apply")?"已投递":"立即投递",click(){actions.push("apply")}});
@@ -61,9 +61,20 @@ async function simulate(platform,scenario,only=true){
   }};
   const page={waitForTimeout:async()=>{},fill:async(s,t)=>{editor.value=t;if(scenario==="incoming")list.children.push(message(false))},
     evaluate:(fn,arg)=>Function("document","location","getComputedStyle","arg","return ("+fn+")(arg)")(doc,new URL(targetUrl),()=>({}),arg)};
-  const r=await delivery(page,{targetUrl,chatGuard:guard,batchTarget:job});
+  const r=await delivery(page,{targetUrl,strictBatch:true,batchTarget:job,
+    ...(desktop ? {bindDesktop:true} : {chatGuard:guard})});
   return [r.status,r.applied,r.textSent,actions];
 }
+test("桌面多选绑定当前账号和简历，投递核实后才发送首招呼",async()=>{
+  for(const platform of ["liepin","job51","nowcoder"]){
+    assert.deepEqual(await simulate(platform,"ok",false,true),["SENT",true,true,["apply","open","text"]]);
+  }
+  for(const [scenario,status] of [["noUser","CHECK_ACCOUNT"],["noResume","CHECK_RESUME"]]){
+    assert.deepEqual(await simulate("liepin",scenario,false,true),[status,false,false,[]]);
+  }
+  assert.deepEqual(await simulate("job51","switch",false,true),["CHECK_ACCOUNT",true,false,["apply","open"]]);
+  assert.deepEqual(await simulate("nowcoder","incoming",false,true),["CHECK_INCOMING",true,false,["apply","open"]]);
+});
 for(const platform of ["liepin","zhaopin","job51","nowcoder"]){
   test(platform+" automatic greeting stops after application",async()=>assert.deepEqual(await simulate(platform,"marked",false),["AUTO_GREETING",true,false,["apply","open"]]));
   test(platform+" explicit greeting only",async()=>assert.deepEqual(await simulate(platform,"chatOnly"),["SENT",false,true,["open","text"]]));

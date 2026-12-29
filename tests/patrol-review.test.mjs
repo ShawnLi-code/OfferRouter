@@ -187,7 +187,7 @@ test("巡检批次：按真实时间窗口与单词快采关键词归档岗位�
   assert.equal(day.runId, null);
 });
 
-test("首招呼匹配：优先真实 delivery_logs 发送记录，草稿/待同步不伪造原文", () => {
+test("首招呼匹配：优先真实 delivery_logs 发送记录，草稿不伪造原文", () => {
   const data = sampleData();
   const jobs = data.jobs;
   const job101 = jobs.find((j) => j.id === 101);
@@ -228,7 +228,7 @@ test("首招呼只取最早确认发出的文字，排除后续回复、手动�
   assert.equal(resolveJobGreeting(job, rows).text, "");
 });
 
-test("首招呼匹配：无真实 delivery_logs 记录时显示待同步，不用会话片段冒充首招呼", () => {
+test("首招呼匹配：无真实发送记录时保留空原文，不用会话片段冒充首招呼", () => {
   const job = {
     id: 201,
     company_name: "示例公司",
@@ -267,7 +267,14 @@ test("筛选：按日期过滤批次，按状态与搜索过滤岗位", () => {
   assert.deepEqual(filterBatchJobs(run12, { status: "all", search: "低于期望" }).map((j) => j.id), [102]);
 });
 
-test("渲染：紧凑汇总、可滚动明细、展开首招呼原文/时间、待同步与逐岗跳转", () => {
+function renderedJob(html, id) {
+  const start = html.indexOf(`data-pr-job="${id}"`);
+  const end = html.indexOf("</article>", start);
+  assert.ok(start >= 0 && end > start, `缺少岗位 ${id} 的完整明细`);
+  return html.slice(start, end);
+}
+
+test("渲染：紧凑汇总、可滚动明细、展开首招呼原文/时间、草稿未发送与逐岗跳转", () => {
   const model = buildPatrolReviewModel(sampleData());
   const batch = model.batches.find((b) => b.id === "run-12");
   const html = renderPatrolReviewHtml(
@@ -282,21 +289,22 @@ test("渲染：紧凑汇总、可滚动明细、展开首招呼原文/时间、�
   assert.match(html, /data-pr-open-batch="run-12"/);
   assert.match(html, /真实发送记录里的首招呼原文/);
   assert.match(html, /2026-12-23T08:03:10.000Z|2026\/12\/23|08:03/);
-  assert.match(html, /首招呼待同步/);
+  assert.match(renderedJob(html, 101), /class="pr-status [^"]*">已发送<\/span>/);
+  assert.match(renderedJob(html, 102), /class="pr-status [^"]*">已跳过<\/span>/);
+  assert.match(renderedJob(html, 103), /class="pr-status [^"]*">未发送<\/span>/);
   assert.match(html, /薪资上限低于期望 15K/);
   assert.match(html, /data-pr-open-job="101"/);
   assert.match(html, /data-pr-batch-id="run-12"/);
   assert.doesNotMatch(html, /草稿不能当成已发送/);
   assert.doesNotMatch(html, /同步会话里的旧招呼/);
 
-  const pendingHtml = renderPatrolReviewHtml(
+  const draftHtml = renderPatrolReviewHtml(
     { batches: model.batches },
-    { activeBatch: batch, status: "all", search: "", expandedJobId: 103 },
+    { activeBatch: batch, status: "not_sent", search: "", expandedJobId: 103 },
     { t: (_key, zh) => zh }
   );
-  assert.match(pendingHtml, /暂未匹配到真实发送记录/);
-  assert.match(pendingHtml, /待同步/);
-  assert.doesNotMatch(pendingHtml, /草稿不能当成已发送/);
+  assert.match(renderedJob(draftHtml, 103), /未发送原因[\s\S]*首招呼草稿未发送/);
+  assert.doesNotMatch(draftHtml, /待同步|delivery_logs|草稿不能当成已发送|data-pr-job="10[12]"/);
 });
 
 test("渲染：空批次与特殊字符转义安全", () => {
@@ -387,7 +395,7 @@ function stopJob(id) {
 
 const INVALID_JSON_SUMMARY = "上限 20 · 采集返回 15 · 过滤 2 · 保留 13 · 新增 13 · 更新已有 0 · 实际招呼 0 · 零发送原因：停止: send 输出解析失败，未确认发送: 脚本末行不是有效 JSON: expected value at line 1 column 1 · 实际浏览 20 · 提前停止原因：未提前停止";
 
-test("巡检记录：同批实际招呼 0 且停止于脚本末行无效 JSON 时不把无记录岗位误示为待同步", () => {
+test("巡检记录：零发送且脚本输出解析失败时，无记录岗位归入未发送，界面隐藏技术报错", () => {
   const jobs = Array.from({ length: 13 }, (_, i) => stopJob(300 + i));
   const model = buildPatrolReviewModel(stopBatchData({ summary: INVALID_JSON_SUMMARY, jobs }));
   const batch = model.batches.find((b) => b.id === "run-31");
@@ -403,25 +411,23 @@ test("巡检记录：同批实际招呼 0 且停止于脚本末行无效 JSON �
 
   const html = renderPatrolReviewHtml(
     { batches: model.batches },
-    { activeBatch: batch, status: "unconfirmed", search: "", expandedJobId: 300 },
+    { activeBatch: batch, status: "not_sent", search: "", expandedJobId: 300 },
     { t: (_key, zh) => zh }
   );
-  assert.match(html, /未确认发送/);
-  assert.match(html, /未找到发送记录/);
-  assert.match(html, /停止原因：/);
-  assert.match(html, /脚本末行不是有效 JSON/);
-  assert.match(html, /实际招呼为 0/);
-  assert.match(html, /data-pr-filter="unconfirmed"[\s\S]*?<span class="pr-filter-count">13<\/span>/);
-  assert.doesNotMatch(html, /首招呼待同步/);
-  assert.doesNotMatch(html, /暂未匹配到真实发送记录，当前显示待同步/);
+  assert.equal(batch.notSentCount, 13);
+  assert.equal(batch.receiptPendingCount, 0);
+  assert.match(renderedJob(html, 300), /<strong>未发送原因<\/strong>\s*<p>[^<]+<\/p>/);
+  assert.match(html, /data-pr-filter="not_sent"[^>]*aria-pressed="true">\s*未发送\s*<span class="pr-filter-count">13<\/span>/);
+  assert.doesNotMatch(html, /待同步|delivery_logs|脚本末行|expected value at line/);
   assert.doesNotMatch(html, /<button[^>]*>[^<]*(?:补发|重试|重新发送)/);
 
   const pendingView = renderPatrolReviewHtml(
     { batches: model.batches },
-    { activeBatch: batch, status: "pending", search: "", expandedJobId: 300 },
+    { activeBatch: batch, status: "receipt_pending", search: "", expandedJobId: 300 },
     { t: (_key, zh) => zh }
   );
   assert.match(pendingView, /显示 0 \/ 13 岗/);
+  assert.doesNotMatch(pendingView, /data-pr-job=/);
 });
 
 test("巡检记录：同批停止场景保留真实成功与待核回执的原有语义", () => {
@@ -451,12 +457,15 @@ test("巡检记录：同批停止场景保留真实成功与待核回执的原�
     { activeBatch: batch, status: "all", search: "", expandedJobId: 402 },
     { t: (_key, zh) => zh }
   );
-  assert.match(html, /真实发送的首招呼/);
-  assert.match(html, /首招呼待同步/);
-  assert.match(html, /首招呼未确认发送/);
+  assert.match(renderedJob(html, 401), /真实发送的首招呼/);
+  for (const id of [402, 403]) {
+    assert.match(renderedJob(html, id), /class="pr-status [^"]*">回执待核实<\/span>/);
+  }
+  assert.match(renderedJob(html, 404), /class="pr-status [^"]*">未发送<\/span>/);
+  assert.doesNotMatch(html, /待同步|delivery_logs|待核对的草稿/);
 });
 
-test("巡检记录：图片已送达但文字未确认时展示部分送达待核，不伪造原文也不自动补发", () => {
+test("巡检记录：图片已送达但文字未确认时归入回执待核实，不伪造原文也不自动补发", () => {
   const jobs = [stopJob(601), stopJob(602)];
   const logs = [
     { id: 21, job_id: 601, action: "FIRST_GREETING", greeting_text: "", status: "UNKNOWN", text_sent: false, image_sent: true, image_status: "SENT", detail: "send 未确认", created_at: "2026-12-24T08:02:00.000Z" },
@@ -473,13 +482,13 @@ test("巡检记录：图片已送达但文字未确认时展示部分送达待�
   assert.equal(filterBatchJobs(batch, { status: "partial" }).length, 2);
   const html = renderPatrolReviewHtml(
     { batches: model.batches },
-    { activeBatch: batch, status: "partial", search: "", expandedJobId: 601 },
+    { activeBatch: batch, status: "receipt_pending", search: "", expandedJobId: 601 },
     { t: (_key, zh) => zh },
   );
-  assert.match(html, /部分送达待核/);
-  assert.match(html, /图片简历已送达，文字首招呼未确认/);
-  assert.match(html, /人工核对/);
-  assert.match(html, /data-pr-filter="partial"/);
+  assert.match(renderedJob(html, 601), /图片简历已送达，文字首招呼未确认/);
+  assert.match(renderedJob(html, 601), /为防重复未自动补发，请打开原页核实/);
+  assert.match(html, /data-pr-filter="receipt_pending"[^>]*aria-pressed="true">\s*回执待核实\s*<span class="pr-filter-count">2<\/span>/);
+  assert.doesNotMatch(html, /pr-first-text|data-pr-filter="partial"|待同步|delivery_logs/);
   assert.doesNotMatch(html, /<button[^>]*>[^<]*(?:补发|重试|重新发送)/);
 });
 
@@ -548,15 +557,17 @@ test("巡检记录：明确跳过日志不覆盖未知/待核回执，也不误�
       { activeBatch: batch, status: "all", search: "", expandedJobId: 3700 },
       { t: (_key, zh) => zh }
     );
-    const jobHtml = html.slice(html.indexOf('data-pr-job="3700"'));
+    const jobHtml = renderedJob(html, 3700);
     assert.doesNotMatch(jobHtml, /pr-skip-box|跳过原因|跳过详情/);
-    assert.match(jobHtml, /首招呼待同步/);
-    assert.match(jobHtml, /暂未匹配到真实发送记录/);
+    assert.match(jobHtml, /class="pr-status [^"]*">回执待核实<\/span>/);
+    assert.match(jobHtml, /为防重复未自动补发，请打开原页核实/);
+    assert.match(renderedJob(html, 3701), /class="pr-status [^"]*">未发送<\/span>/);
+    assert.doesNotMatch(html, /待同步|delivery_logs|未确认回执不能当跳过/);
     assert.doesNotMatch(html, /data-pr-filter="skipped"[\s\S]*?<span class="pr-filter-count">[1-9]/);
   }
 });
 
-test("巡检记录：其他批次或摘要未明确零发送/末行无效 JSON 时保持待同步语义", () => {
+test("巡检记录：摘要不足以判定解析失败时，无发送记录的岗位仍归入未发送", () => {
   for (const summary of [
     "上限 20 · 实际招呼 0 · 零发送原因：本轮没有新插入岗位，跳过首招呼",
     "上限 20 · 实际招呼 1 · 零发送原因：无（已发送）",
@@ -566,6 +577,7 @@ test("巡检记录：其他批次或摘要未明确零发送/末行无效 JSON �
     const model = buildPatrolReviewModel(stopBatchData({ summary, jobs: [stopJob(501)] }));
     const batch = model.batches.find((b) => b.id === "run-31");
     assert.equal(batch.jobs[0].greeting.state, "pending");
+    assert.equal(batch.jobs[0].bucket, "not_sent");
     assert.equal(batch.greetingPending, 1);
     assert.equal(batch.greetingUnconfirmed, 0);
   }

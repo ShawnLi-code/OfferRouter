@@ -107,7 +107,7 @@ function loadAutoGreetUi({ apiImpl, stateData } = {}) {
     const classes = new Set();
     const listeners = {};
     return {
-      hidden: true, disabled: true, checked: false, textContent: "", innerHTML: "", scrollTop: 0, scrollHeight: 42, title: "",
+      hidden: true, disabled: true, checked: false, value: "", textContent: "", innerHTML: "", scrollTop: 0, scrollHeight: 42, title: "",
       classList: {
         add: (name) => classes.add(name),
         remove: (name) => classes.delete(name),
@@ -139,6 +139,8 @@ function loadAutoGreetUi({ apiImpl, stateData } = {}) {
     scrapeAutoGreet: makeEl(),
     scrapeGreetWrap: makeEl(),
     scrapeGreetNote: makeEl(),
+    patrolAutoGreetMax: makeEl(),
+    scrapeAutoGreetMax: makeEl(),
     patrolImageFirst: makeEl(),
     scrapeImageFirst: makeEl(),
     patrolImageFirstWrap: makeEl(),
@@ -169,9 +171,11 @@ function loadAutoGreetUi({ apiImpl, stateData } = {}) {
       stopAutoGreetPolling, runRequestWithAutoGreet, requestAutoGreetStop,
       keepAutoGreetButtonsEnabled, autoGreetTerminalFailure, formatRunResultLine,
       autoGreetPartialPending, syncAutoGreetUi, resetAutoGreetConsent,
+      autoGreetMaxFor, confirmAutoGreetOnce,
       refreshAutoGreetResultRow,
       setLastResponse: (r) => { _autoGreetLastRunResponse = r; refreshAutoGreetResultRow(); },
       getState: () => ({ timer: _autoGreetPollTimer, finalized: _autoGreetTerminalFinalized, dismissed: _autoGreetResultDismissed }),
+      getLastStatus: () => _autoGreetLastStatus,
     };`, ctx);
   return { els, calls, ...ctx.__exports, ctx };
 }
@@ -459,6 +463,7 @@ test("4d. 终态错误识别不会把正常跳过/结束日志误报成异常", 
   assert.equal(ui.autoGreetTerminalFailure(["本轮没有新插入岗位，跳过首招呼"]), "");
   assert.equal(ui.autoGreetTerminalFailure(["已停止，不再处理后续岗位"]), "");
   assert.equal(ui.autoGreetTerminalFailure(["跳过岗位 9：重复或非目标 (DUPLICATE)", "本轮首招呼流程结束"]), "");
+  assert.equal(ui.autoGreetTerminalFailure(["跳过岗位 12：生成招呼语失败（timeout），未发送", "岗位 id=13 首招呼 SENT"]), "");
   assert.equal(ui.autoGreetTerminalFailure(["开始处理", "停止: send 未确认发送(UNKNOWN)，已锁停"]), "send 未确认发送(UNKNOWN)，已锁停");
   assert.match(ui.autoGreetTerminalFailure(["检测到风控信号，写入 gate risk 并锁停"]), /风控信号/);
   assert.match(ui.autoGreetTerminalFailure(["搜索中断或入库结果不完整，已停发"]), /已停发/);
@@ -517,10 +522,10 @@ test("5. 新界面文案具备中英文词条且样式存在", () => {
     "autoGreet.confirmMessageImageFirst",
     "autoGreet.resultPartialPending",
     "deliv.badge.partialPending",
-    "patrolReview.partialBadge",
     "patrolReview.partialBoxTitle",
-    "patrolReview.metricPartial",
-    "patrolReview.filterPartial",
+    "patrolReview.bucket.receiptPending",
+    "patrolReview.metricReceiptPending",
+    "patrolReview.receiptPendingNote",
   ];
   for (const key of keys) {
     assert.ok(i18nCore.includes(`"${key}"`), `missing i18n key ${key}`);
@@ -664,4 +669,103 @@ test("9. 部分送达待核展示在运行结果中，不影响普通结果", ()
   assert.match(fromLog, /部分送达待核/);
   const normal = ui.formatRunResultLine({}, { sentCount: 1, zeroSendReason: null, logs: ["首招呼 SENT"] });
   assert.doesNotMatch(normal, /部分送达待核/);
+});
+
+test("10. 未观测到 running:true 前的 running:false 不终结面板/定时器/停止按钮，终态合并真实计数与日志", async () => {
+  const statuses = [
+    { running: false, stopped: false, sentCount: 0, zeroSendReason: "上一轮旧结果", logs: ["上一轮日志"] },
+    { running: true, stopped: false, sentCount: 0, zeroSendReason: null, logs: ["本轮开始"] },
+    { running: false, stopped: false, sentCount: 3, zeroSendReason: null, logs: ["岗位 1 SENT", "岗位 2 SENT", "岗位 3 SENT"] },
+  ];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ui = loadAutoGreetUi({
+    apiImpl: async () => statuses.shift() || { running: false, stopped: false, sentCount: 3, logs: ["岗位 1 SENT", "岗位 2 SENT", "岗位 3 SENT"] },
+  });
+  const pending = ui.runRequestWithAutoGreet(async () => {
+    await gate;
+    return { runSummary: { mode: "SINGLE", limit: 20, returned: 3, filtered: 0, kept: 3, inserted: 3, updated: 0 } };
+  }, true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // Stale previous-round running:false was ignored: still running, timer alive, stop button visible.
+  assert.equal(ui.getState().finalized, false);
+  assert.equal(ui.getState().timer, 9001);
+  assert.equal(ui.els.btnAutoGreetStop.hidden, false);
+  assert.equal(ui.els.btnAutoGreetStop.disabled, false);
+  assert.equal(ui.els.autoGreetPanel.hidden, false);
+  assert.doesNotMatch(ui.els.autoGreetLogs.innerHTML, /上一轮日志/);
+
+  await ui.pollAutoGreetStatus(); // observes running:true for this round
+  assert.match(ui.els.autoGreetLogs.innerHTML, /本轮开始/);
+  assert.equal(ui.getState().finalized, false);
+
+  release();
+  const res = await pending;
+  assert.equal(res.runSummary.limit, 20);
+  assert.equal(ui.getState().finalized, true);
+  assert.equal(ui.getState().timer, null);
+  assert.equal(ui.els.btnAutoGreetStop.hidden, true);
+  assert.equal(ui.els.autoGreetResult.hidden, false);
+  assert.match(ui.els.autoGreetResultText.textContent, /实际招呼 3/);
+  assert.match(ui.els.autoGreetResultText.textContent, /上限 20/);
+});
+
+test("11. 终态缺字段时保留/合并真实 sentCount、zeroSendReason 与 logs", () => {
+  const ui = loadAutoGreetUi();
+  ui.renderAutoGreetStatus({ running: true, stopped: false, sentCount: 2, logs: ["岗位 1 SENT", "岗位 2 SENT"] });
+  ui.renderAutoGreetStatus({ running: false, stopped: false });
+  assert.equal(ui.els.autoGreetPanel.classList.contains("is-result"), true);
+  assert.match(ui.els.autoGreetResultText.textContent, /实际招呼 2/);
+  assert.deepEqual(ui.getLastStatus().logs, ["岗位 1 SENT", "岗位 2 SENT"]);
+
+  const zero = loadAutoGreetUi();
+  zero.renderAutoGreetStatus({ running: true, stopped: false, sentCount: 0, logs: ["开始处理"] });
+  zero.renderAutoGreetStatus({
+    running: false,
+    stopped: false,
+    sentCount: 0,
+    zeroSendReason: "显式零发送原因",
+    logs: ["跳过岗位 1：重复或非目标 (DUPLICATE)", "本轮首招呼流程结束"],
+  });
+  assert.match(zero.els.autoGreetResultText.textContent, /零发送原因：显式零发送原因/);
+  assert.doesNotMatch(zero.els.autoGreetResultText.textContent, /异常停止/);
+});
+
+test("13. 可选 autoGreetMax 仅在勾选本轮首招呼时生效并透传巡检/快采请求", async () => {
+  assert.match(appJs, /\.\.\.\(consent\.autoGreet && consent\.autoGreetMax \? \{ autoGreetMax: consent\.autoGreetMax \} : \{\}\)/);
+  assert.equal((appJs.match(/consent\.autoGreet && consent\.autoGreetMax \? \{ autoGreetMax: consent\.autoGreetMax \}/g) || []).length, 2);
+  assert.match(indexHtml, /id="patrol-auto-greet-max"[^>]*min="1"[^>]*max="50"/);
+  assert.match(indexHtml, /id="scrape-auto-greet-max"[^>]*min="1"[^>]*max="50"/);
+
+  const ui = loadAutoGreetUi();
+  ui.els.patrolAutoGreetMax.value = "20";
+  assert.equal(ui.autoGreetMaxFor(ui.els.patrolAutoGreet), null, "unchecked consent must ignore max");
+  ui.els.patrolAutoGreet.checked = true;
+  assert.equal(ui.autoGreetMaxFor(ui.els.patrolAutoGreet), 20);
+  ui.els.patrolAutoGreetMax.value = "99";
+  assert.equal(ui.autoGreetMaxFor(ui.els.patrolAutoGreet), 50);
+  ui.els.patrolAutoGreetMax.value = "";
+  assert.equal(ui.autoGreetMaxFor(ui.els.patrolAutoGreet), null);
+
+  ui.els.patrolAutoGreet.checked = true;
+  ui.els.patrolAutoGreetMax.value = "20";
+  const consent = await ui.confirmAutoGreetOnce(ui.els.patrolAutoGreet);
+  assert.equal(consent.proceed, true);
+  assert.equal(consent.autoGreet, true);
+  assert.equal(consent.autoGreetMax, 20);
+  assert.equal(ui.els.patrolAutoGreet.checked, false);
+  assert.equal(ui.els.patrolAutoGreetMax.value, "");
+});
+
+test("12. 状态接口 404 时明确提示旧 Node 服务不支持自动首招呼", async () => {
+  const ui = loadAutoGreetUi({
+    apiImpl: async () => { throw new Error("请求失败 (404)"); },
+  });
+  const res = await ui.runRequestWithAutoGreet(async () => ({ ok: true, runSummary: { limit: 10 } }), true);
+  assert.equal(res.ok, true);
+  assert.ok(ui.calls.toasts.length >= 1);
+  assert.match(ui.calls.toasts[0].msg, /旧 Node 服务不支持自动首招呼/);
+  assert.match(ui.els.liveLogLatest.textContent, /旧 Node 服务不支持自动首招呼/);
+  assert.equal(ui.calls.toasts.filter((t) => /旧 Node 服务不支持自动首招呼/.test(t.msg)).length, 1);
+  assert.equal(ui.els.btnAutoGreetStop.hidden, true);
 });

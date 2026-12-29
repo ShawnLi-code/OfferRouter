@@ -8,7 +8,7 @@ try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
   if (!companyName) {
     console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", officialUrls: [], emails: [], searchUrl: "" }));
-    process.exit(0);
+    return;
   }
   if (typeof __orEnableResourceBlock === "function") {
     await __orEnableResourceBlock(page);
@@ -22,7 +22,7 @@ try {
   const blocked = await page.evaluate(() => /wappass\.baidu\.com|安全验证/.test(location.href + (document.title || "")));
   if (blocked) {
     console.log("RESULT_JSON:" + JSON.stringify({ status: "OK", blocked: true, officialUrls: [], emails: [], searchUrl }));
-    process.exit(0);
+    return;
   }
 
   const data = await page.evaluate(() => {

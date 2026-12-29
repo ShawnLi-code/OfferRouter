@@ -768,25 +768,32 @@ pub async fn generate_contextual_replies(
         }
     };
 
+    let mut body = json!({
+        "model": model,
+        "temperature": 0.45,
+        "max_tokens": crate::llm::draft_max_tokens(settings, &endpoint),
+        "messages": [
+            { "role": "system", "content": "你是求职者的连续对话助手。只输出一个紧凑合法 JSON 对象，不要思考过程，不要 ```json 代码块。" },
+            { "role": "user", "content": prompt }
+        ]
+    });
+    if crate::llm::should_use_low_reasoning(settings, &endpoint) {
+        body["reasoning_effort"] = json!("low");
+    }
     let res = client
         .post(&endpoint)
         .header("Authorization", format!("Bearer {api_key}"))
-        .json(&json!({
-            "model": model,
-            "temperature": 0.45,
-            "max_tokens": 4096,
-            "messages": [
-                { "role": "system", "content": "你是求职者的连续对话助手。只输出一个紧凑合法 JSON 对象，不要思考过程，不要 ```json 代码块。" },
-                { "role": "user", "content": prompt }
-            ]
-        }))
+        .json(&body)
         .send()
         .await;
 
-    let Ok(resp) = res else {
-        let mut out = base;
-        out["llm_error"] = json!(res.unwrap_err().to_string());
-        return out;
+    let resp = match res {
+        Ok(resp) => resp,
+        Err(err) => {
+            let mut out = base;
+            out["llm_error"] = json!(crate::llm::format_reqwest_error("LLM 请求失败", &err));
+            return out;
+        }
     };
 
     if !resp.status().is_success() {
@@ -804,7 +811,7 @@ pub async fn generate_contextual_replies(
         Ok(v) => v,
         Err(e) => {
             let mut out = base;
-            out["llm_error"] = json!(e.to_string());
+            out["llm_error"] = json!(crate::llm::format_reqwest_error("解析 LLM 响应 JSON 失败", &e));
             return out;
         }
     };
@@ -847,5 +854,165 @@ pub async fn generate_contextual_replies(
             out["llm_error"] = json!(e);
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod magpie_compat_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_request(stream: &TcpStream) -> Value {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut len = 0usize;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(n) = line.to_lowercase().strip_prefix("content-length:") {
+                len = n.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn write_json_reply(stream: &mut TcpStream, content: &str) {
+        let body = json!({
+            "model": "workbuddy-ai/hy4.1-flash",
+            "choices": [{ "message": { "content": content } }]
+        })
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn fixtures() -> (Value, Value, Vec<Value>) {
+        let job = json!({"job_title": "虚构测试岗位", "company_name": "虚构公司"});
+        let resume = json!({
+            "years_label": "2年",
+            "skills": ["Python"],
+            "summary": "做过订单接口测试",
+            "experiences": []
+        });
+        let messages = vec![json!({"sender": "HR", "text": "请介绍一下测试经验"})];
+        (job, resume, messages)
+    }
+
+    fn valid_reply_json() -> String {
+        json!({
+            "intent_label": "回应测试经验",
+            "strategy_tip": "只陈述本次简历事实",
+            "templates": [
+                {"label": "事实回复", "tag": "推荐", "text": "您好，我做过订单接口测试，熟悉 Python。"}
+            ]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn preview_free_request_sends_32768_tokens_and_low_reasoning() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let payload = read_request(&stream);
+            assert_eq!(payload["model"], "group/free");
+            assert_eq!(payload["max_tokens"], 32768);
+            assert_eq!(payload["reasoning_effort"], "low");
+            write_json_reply(&mut stream, &valid_reply_json());
+        });
+        let settings = HashMap::from([
+            ("llm_base_url".into(), base),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "group/free".into()),
+            ("_preview_free".into(), String::new()),
+        ]);
+        let (job, resume, messages) = fixtures();
+        let out = generate_contextual_replies(&job, &resume, &messages, &settings, "").await;
+        assert_eq!(out["used_llm"], true, "{out}");
+        assert_eq!(out["llm_error"], "", "{out}");
+        assert_eq!(out["templates"].as_array().unwrap().len(), 1);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn third_party_endpoint_omits_reasoning_effort() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let payload = read_request(&stream);
+            assert_eq!(payload["model"], "third-party-model");
+            assert_eq!(payload["max_tokens"], 8192);
+            assert!(payload.get("reasoning_effort").is_none(), "{payload}");
+            write_json_reply(&mut stream, &valid_reply_json());
+        });
+        let settings = HashMap::from([
+            ("llm_base_url".into(), base),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "third-party-model".into()),
+        ]);
+        let (job, resume, messages) = fixtures();
+        let out = generate_contextual_replies(&job, &resume, &messages, &settings, "").await;
+        assert_eq!(out["used_llm"], true, "{out}");
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_refailure_reports_detailed_root_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let settings = HashMap::from([
+            ("llm_base_url".into(), base),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "third-party-model".into()),
+        ]);
+        let (job, resume, messages) = fixtures();
+        let out = generate_contextual_replies(&job, &resume, &messages, &settings, "").await;
+        assert_eq!(out["used_llm"], false, "{out}");
+        let err = out["llm_error"].as_str().unwrap_or("");
+        assert!(err.contains("LLM 请求失败"), "{err}");
+        assert!(err.contains("网络连接/代理握手失败"), "{err}");
+        assert!(err.contains(" -> "), "应保留 source() 链: {err}");
+        assert!(err.contains("os error"), "应保留底层系统原因: {err}");
+        assert!(
+            !err.starts_with("LLM 请求失败: error sending request for url"),
+            "不能仅返回裸 reqwest 错误: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn abrupt_disconnect_reports_detailed_root_cause() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            drop(stream);
+        });
+        let settings = HashMap::from([
+            ("llm_base_url".into(), base),
+            ("llm_api_key".into(), "fiction".into()),
+            ("llm_model".into(), "group/free".into()),
+            ("_preview_free".into(), String::new()),
+        ]);
+        let (job, resume, messages) = fixtures();
+        let out = generate_contextual_replies(&job, &resume, &messages, &settings, "").await;
+        assert_eq!(out["used_llm"], false, "{out}");
+        let err = out["llm_error"].as_str().unwrap_or("");
+        assert!(err.contains("LLM 请求失败"), "{err}");
+        assert!(err.contains("网络请求异常"), "{err}");
+        assert!(err.contains(" -> "), "应保留 source() 链: {err}");
+        worker.join().unwrap();
     }
 }

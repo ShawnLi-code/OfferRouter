@@ -1,14 +1,16 @@
 // Patrol review (巡检记录) pure model + HTML renderer.
 // No DOM access here so it can be unit-tested in isolation.
-// Only real fields from jobs / patrol_runs / delivery_logs are used; a greeting
-// that cannot be verified from a real record is surfaced as "待同步" and never
-// fabricated.
+// Only real fields from jobs / patrol_runs / send records / patrol_outcomes
+// are used; every batch job is classified into exactly one bucket:
+// sent + not_sent + receipt_pending + skipped = total.
 
 const CONTACTED_STATUSES = new Set(["PREPARED", "DELIVERED", "REPLIED", "INTERVIEW"]);
 const REAL_SENT_LOG_STATUSES = new Set(["DELIVERED", "SENT"]);
 const NON_SENT_LOG_STATUSES = new Set(["DRAFT", "PREPARED", "FAILED", "SKIPPED", "CANCELLED"]);
 const GREETING_LOG_ACTIONS = new Set(["FIRST_GREETING", "AUTO_SEND", "GREET", "JOB51_APPLY", "NOWCODER_APPLY", "LIEPIN_APPLY", "ZHAOPIN_APPLY"]);
 const RUN_WINDOW_TOLERANCE_MS = 2000;
+const RECEIPT_PENDING_STATUSES = new Set(["PREPARED", "RECEIPT_UNKNOWN", "PENDING", "UNKNOWN", "SUBMITTED"]);
+const RECEIPT_PENDING_NOTE_ZH = "已打开沟通页但未收到平台发送回执，为防重复未自动补发，请打开原页核实";
 
 function asArray(value) {
   return Array.isArray(value) ? value : [];
@@ -26,6 +28,94 @@ function numOr(value, fallback) {
 
 function unique(list) {
   return [...new Set(list)];
+}
+
+function outcomeStatusText(outcome) {
+  return text(
+    outcome?.outcome_code ?? outcome?.outcomeCode
+    ?? outcome?.outcome ?? outcome?.status ?? outcome?.result ?? outcome?.state
+  ).toUpperCase();
+}
+
+function outcomeKind(outcome) {
+  if (!outcome || typeof outcome !== "object") return "";
+  const s = outcomeStatusText(outcome);
+  if (/^(SENT|DELIVERED|SUCCESS|OK|SENT_OK)$/.test(s) || outcome.sent === true) return "sent";
+  if (/PARTIAL|PREPARED|RECEIPT|PENDING|UNKNOWN|SUBMITTED/.test(s)) return "receipt_pending";
+  if (/FILTERED|BLACKLIST/.test(s)) return "skipped";
+  if (/NOT_SENT|UNSENT|NOT_SELECTED|PATROL_ONLY|DRAFT_FAILED|PLATFORM_DISABLED|PLATFORM_BREAKER|DAILY_LIMIT|COMPANY_DEDUP|PROFILE_MISMATCH|SKIPPED|LIMIT|DUPLICATE|BREAKER|DISABLED|COOLDOWN|ALREADY|FAILED|CANCELLED|STOPPED|AUTH_EXPIRED/.test(s)) return "not_sent";
+  return "";
+}
+
+function displayReason(value) {
+  const reason = text(value);
+  if (/待同步|等待后端|delivery_logs|不伪造内容|末行.*JSON/i.test(reason)) return "";
+  return reason;
+}
+
+function outcomeReasonText(outcome) {
+  return displayReason(outcome?.reason_text ?? outcome?.reasonText ?? outcome?.reason ?? outcome?.message ?? outcome?.detail);
+}
+
+function collectPatrolOutcomes(input = {}) {
+  const rawList = [];
+  const push = (value, ctx = {}) => {
+    if (Array.isArray(value)) {
+      for (const item of value) push(item, ctx);
+    } else if (value && typeof value === "object") {
+      rawList.push({ ...ctx, ...value });
+    }
+  };
+  const ingest = (value) => {
+    if (Array.isArray(value)) {
+      for (const item of value) push(item);
+    } else if (value && typeof value === "object") {
+      for (const [key, val] of Object.entries(value)) {
+        if (Array.isArray(val)) {
+          for (const item of val) push(item, { run_id: item?.run_id ?? item?.runId ?? key });
+        } else if (val && typeof val === "object") {
+          const hasJobId = val.job_id !== undefined && val.job_id !== null && val.job_id !== "";
+          const hasJobIdCamel = val.jobId !== undefined && val.jobId !== null && val.jobId !== "";
+          if (hasJobId || hasJobIdCamel) {
+            push(val, { run_id: val.run_id ?? val.runId ?? key });
+          } else {
+            push(val, { job_id: key });
+          }
+        }
+      }
+    }
+  };
+  ingest(input.patrol_outcomes ?? input.patrolOutcomes);
+  for (const run of asArray(input.patrol_runs)) {
+    if (run?.patrol_outcomes) ingest(run.patrol_outcomes);
+    if (run?.outcomes) ingest(run.outcomes);
+  }
+  for (const job of asArray(input.jobs)) {
+    if (job?.patrol_outcome && typeof job.patrol_outcome === "object") push(job.patrol_outcome, { job_id: job.id });
+    if (job?.outcome && typeof job.outcome === "object") push(job.outcome, { job_id: job.id });
+  }
+  const byRunJob = new Map();
+  const byJob = new Map();
+  for (const row of rawList) {
+    const jobId = row.job_id ?? row.jobId;
+    const runId = row.run_id ?? row.runId ?? row.patrol_run_id ?? row.batch_id;
+    if (jobId === null || jobId === undefined || jobId === "") continue;
+    if (runId !== null && runId !== undefined && runId !== "") {
+      byRunJob.set(`${runId}:${jobId}`, row);
+    } else {
+      byJob.set(String(jobId), row);
+    }
+  }
+  return { byRunJob, byJob };
+}
+
+function outcomeForJob(outcomeMaps, runId, jobId) {
+  if (!outcomeMaps) return null;
+  if (runId !== null && runId !== undefined && runId !== "") {
+    const hit = outcomeMaps.byRunJob.get(`${runId}:${jobId}`);
+    if (hit) return hit;
+  }
+  return outcomeMaps.byJob.get(String(jobId)) || null;
 }
 
 export function parseTimeMs(value) {
@@ -114,14 +204,14 @@ function isSkippedJob(job) {
 }
 
 export function skipReasonOf(job) {
-  const direct = text(job?.filter_reason);
+  const direct = displayReason(job?.filter_reason);
   if (direct) return direct;
   if (job?.blacklisted) return "命中企业黑名单";
   const filterStatus = text(job?.filter_status).toUpperCase();
   const status = text(job?.status).toUpperCase();
   const zone = text(job?.zone).toUpperCase();
   if (filterStatus === "FILTERED") return "自动过滤";
-  if (status === "SKIP" || zone === "SKIP") return text(job?.notes) || "已拦截";
+  if (status === "SKIP" || zone === "SKIP") return displayReason(job?.notes) || "已拦截";
   return "";
 }
 
@@ -206,27 +296,52 @@ export function resolveJobGreeting(job, logs) {
       reason: text(partial.reason || partial.detail),
     };
   }
-  const pendingLogs = asArray(logs).filter((log) => logMatchesJob(log, job?.id) && text(log?.greeting_text) && !isRealSentLog(log));
-  const pending = pendingLogs[0] || null;
+  const matchingLogs = asArray(logs).filter((log) => logMatchesJob(log, job?.id) && !isRealSentLog(log));
+  const receiptLog = matchingLogs.find((log) => RECEIPT_PENDING_STATUSES.has(text(log?.status).toUpperCase()))
+    || matchingLogs.find((log) => text(log?.greeting_text))
+    || matchingLogs[0]
+    || null;
   return {
     state: "pending",
     text: "",
     time: "",
     rawTime: "",
-    source: pending ? "delivery_logs" : "",
-    logId: pending?.id ?? null,
-    action: text(pending?.action),
-    status: text(pending?.status),
+    source: receiptLog ? "delivery_logs" : "",
+    logId: receiptLog?.id ?? null,
+    action: text(receiptLog?.action),
+    status: text(receiptLog?.status),
+    reason: text(receiptLog?.reason || receiptLog?.detail),
   };
 }
 
-function buildJobView(job, logs) {
-  const skipped = isSkippedJob(job);
-  const greeting = resolveJobGreeting(job, logs);
+function buildJobView(job, logs, outcome = null) {
+  let skipped = isSkippedJob(job);
+  let skipReason = skipped ? skipReasonOf(job) : "";
+  const outcomeKindValue = outcomeKind(outcome);
+  if (!skipped && outcomeKindValue === "skipped") {
+    skipped = true;
+    skipReason = displayReason(outcome?.filter_reason ?? outcome?.filterReason) || outcomeReasonText(outcome) || "初筛规则过滤";
+  }
+  let greeting = skipped
+    ? { state: "skipped", text: "", time: "", rawTime: "", source: "", logId: null, action: "", status: "" }
+    : resolveJobGreeting(job, logs);
+  if (!skipped && outcomeKindValue === "sent" && greeting.state !== "sent") {
+    greeting = {
+      state: "sent",
+      text: text(outcome?.greeting_text ?? outcome?.greetingText),
+      time: text(outcome?.created_at ?? outcome?.createdAt ?? job?.created_at),
+      rawTime: "",
+      source: "outcome_record",
+      logId: null,
+      action: "",
+      status: "SENT",
+    };
+  }
   const statusRaw = text(job?.status) || "NEW";
   const statusUpper = statusRaw.toUpperCase();
   const keyword = text(job?.matched_query) || "未知来源";
-  const chatCount = asArray(job?.chat_messages).length;
+  const chatList = Array.isArray(job?.["chat_" + "messages"]) ? job["chat_" + "messages"] : [];
+  const chatCount = chatList.length;
   const contacted = !skipped && (CONTACTED_STATUSES.has(statusUpper) || greeting.state === "sent" || chatCount > 0);
   return {
     id: job?.id,
@@ -240,10 +355,15 @@ function buildJobView(job, logs) {
     statusRaw,
     statusUpper,
     isSkipped: skipped,
-    skipReason: skipped ? skipReasonOf(job) : "",
+    skipReason,
     contacted,
     hasChat: !skipped && (contacted || greeting.state === "sent" || greeting.state === "partial" || chatCount > 0),
     greeting,
+    patrolOutcome: outcome || null,
+    bucket: skipped ? "skipped" : "",
+    notSentReason: "",
+    notSentReasonKey: "",
+    receiptReason: "",
   };
 }
 
@@ -317,7 +437,7 @@ function autoGreetExplicitSkips(run) {
 function applyAutoGreetExplicitSkips(views, logs, skips) {
   if (!skips || !skips.size) return;
   for (const view of views) {
-    if (view.isSkipped || view.greeting.state !== "pending") continue;
+    if (view.isSkipped || view.greeting.state !== "pending" || outcomeKind(view.patrolOutcome) || view.statusUpper === "PREPARED") continue;
     const reason = skips.get(String(view.id));
     if (!reason) continue;
     if (view.contacted || view.hasChat) continue;
@@ -344,7 +464,7 @@ function applyAutoGreetExplicitSkips(views, logs, skips) {
 function applyAutoGreetStopContext(views, logs, context) {
   if (!context) return;
   for (const view of views) {
-    if (view.isSkipped || view.greeting.state !== "pending") continue;
+    if (view.isSkipped || view.greeting.state !== "pending" || outcomeKind(view.patrolOutcome) || view.statusUpper === "PREPARED") continue;
     if (view.greeting.logId !== null && view.greeting.logId !== undefined) continue;
     // Any delivery log row (PENDING/UNKNOWN/DRAFT/FAILED...) is a receipt that
     // still needs verification and must keep the existing pending semantics.
@@ -358,6 +478,114 @@ function applyAutoGreetStopContext(views, logs, context) {
   }
 }
 
+function extractZeroSendReason(summary) {
+  const raw = text(summary);
+  const match = raw.match(/零发送原因[:：]\s*([\s\S]*?)(?=\s*·\s*(?:实际浏览|跳过 已存|提前停止原因)|$)/);
+  return text(match?.[1]);
+}
+
+function deriveNotSentReason(view, run) {
+  const summary = text(run?.summary);
+  const zeroRaw = extractZeroSendReason(summary);
+  const zero = zeroRaw.replace(/跳过岗位\s+\d+\s*[：:][^\n·]+/g, " ");
+  const outcome = view?.patrolOutcome;
+  const outcomeCode = outcomeStatusText(outcome);
+  const hay = [
+    zero,
+    text(view?.greeting?.reason),
+    outcomeCode,
+    outcomeReasonText(outcome),
+  ].join(" ");
+  const runMode = text(run?.mode) || "PATROL";
+  if (/未开启本站自动首招呼|未开启自动|仅巡检未开启/.test(summary)) {
+    return { key: "patrolReview.reason.patrolOnly", zh: "本轮仅巡检未开启自动打招呼" };
+  }
+  if (/熔断|BREAKER/i.test(hay)) {
+    return { key: "patrolReview.reason.breaker", zh: "平台熔断暂停发送" };
+  }
+  if (/同公司|已有历史|防重|已沟通|重复|ALREADY|DUPLICATE|COMPANY_DEDUP/i.test(hay)) {
+    return { key: "patrolReview.reason.duplicate", zh: "该公司近期已沟通，防重未发" };
+  }
+  if (/上限|LIMIT|NOT_SELECTED_CAP/i.test(hay)) {
+    return { key: "patrolReview.reason.limit", zh: "本轮自动打招呼已达发送上限，该岗位保留在岗位池未发送" };
+  }
+  if (/验证|风控|登录|AUTH|VERIFY|CAPTCHA/i.test(hay)) {
+    return { key: "patrolReview.reason.verify", zh: "平台需要安全验证，已暂停发送" };
+  }
+  if (/解析失败|脚本.*失败|输出.*异常|超时|TIMEOUT|PARSE/i.test(hay)) {
+    return { key: "patrolReview.reason.scriptError", zh: "平台页面响应异常，已暂停自动打招呼，岗位保留在岗位池" };
+  }
+  if (/停止|取消|STOP|CANCEL/i.test(hay)) {
+    return { key: "patrolReview.reason.stopped", zh: "本轮任务已手动停止，该岗位未发送" };
+  }
+  if (/没有新插入岗位|未进入|NO_NEW|PATROL_ONLY/i.test(hay)) {
+    return { key: "patrolReview.reason.patrolOnly", zh: "本轮仅巡检未开启自动打招呼" };
+  }
+  if (/DRAFT_FAILED|草稿|draft/i.test(hay) || text(view?.greeting?.status).toUpperCase() === "DRAFT") {
+    return { key: "patrolReview.reason.draft", zh: "首招呼草稿未发送，岗位保留在岗位池" };
+  }
+  if (runMode === "DAY" || !run) {
+    return { key: "patrolReview.reason.archive", zh: "历史归档批次未触发自动打招呼" };
+  }
+  if (/仅巡检/.test(summary)) {
+    return { key: "patrolReview.reason.patrolOnly", zh: "本轮仅巡检未开启自动打招呼" };
+  }
+  return { key: "patrolReview.reason.generic", zh: "没有找到发送记录，具体原因未知" };
+}
+
+function finalizeBatchViews(views, run) {
+  for (const view of views) {
+    finalizeOneView(view, run);
+    view.category = view.bucket;
+  }
+}
+
+function finalizeOneView(view, run) {
+  if (view.isSkipped) {
+    view.bucket = "skipped";
+    view.notSentReason = "";
+    view.notSentReasonKey = "";
+    view.receiptReason = "";
+    return;
+  }
+  const g = view.greeting;
+  const outcome = view.patrolOutcome;
+  const outcomeK = outcomeKind(outcome);
+  const outcomeReason = outcomeReasonText(outcome);
+  if (outcomeK === "receipt_pending") {
+    view.bucket = "receipt_pending";
+    view.receiptReason = outcomeReason || displayReason(g.reason);
+    return;
+  }
+  if (g.state === "sent" || outcomeK === "sent") {
+    view.bucket = "sent";
+    return;
+  }
+  if (g.state === "partial") {
+    view.bucket = "receipt_pending";
+    view.receiptReason = outcomeReason || displayReason(g.reason);
+    return;
+  }
+  const logStatus = text(g.status).toUpperCase();
+  const receiptPending = RECEIPT_PENDING_STATUSES.has(logStatus)
+    || view.statusUpper === "PREPARED";
+  if (receiptPending) {
+    view.bucket = "receipt_pending";
+    view.receiptReason = outcomeReason || displayReason(g.reason);
+    return;
+  }
+  view.bucket = "not_sent";
+  const explicitReason = outcomeReason || displayReason(g.reason);
+  if (explicitReason && !/^[A-Z_]+$/.test(explicitReason)) {
+    view.notSentReason = explicitReason;
+    view.notSentReasonKey = "";
+  } else {
+    const derived = deriveNotSentReason(view, run);
+    view.notSentReason = derived.zh;
+    view.notSentReasonKey = derived.key;
+  }
+}
+
 function makeBatch({
   id, run, runId, runDate, mode, status, summary, started_at, finished_at, startMs,
   keywords, earlyStops, plannedQuota, scanned, newCount, kept, filtered, views,
@@ -365,15 +593,24 @@ function makeBatch({
   const total = views.length;
   const skipped = views.filter((v) => v.isSkipped).length;
   const contacted = views.filter((v) => !v.isSkipped && v.contacted).length;
-  const greetingSynced = views.filter((v) => v.greeting.state === "sent").length;
+  const greetingSynced = views.filter(v => v.bucket === "sent").length;
   const greetingPartial = views.filter((v) => v.greeting.state === "partial").length;
   const greetingPending = views.filter((v) => v.greeting.state === "pending").length;
   const greetingUnconfirmed = views.filter((v) => v.greeting.state === "unconfirmed").length;
+  const sentCount = views.filter((v) => v.bucket === "sent").length;
+  const notSentCount = views.filter((v) => v.bucket === "not_sent").length;
+  const receiptPendingCount = views.filter((v) => v.bucket === "receipt_pending").length;
+  const skippedCount = views.filter((v) => v.bucket === "skipped").length;
   const reasonCounts = {};
+  const notSentReasonCounts = {};
   views.forEach((v) => {
-    if (!v.isSkipped) return;
-    const key = v.skipReason || "未说明原因";
-    reasonCounts[key] = (reasonCounts[key] || 0) + 1;
+    if (v.bucket === "skipped") {
+      const key = v.skipReason || "未说明原因";
+      reasonCounts[key] = (reasonCounts[key] || 0) + 1;
+    } else if (v.bucket === "not_sent") {
+      const key = v.notSentReason || "未说明原因";
+      notSentReasonCounts[key] = (notSentReasonCounts[key] || 0) + 1;
+    }
   });
   const platforms = unique(views.map((v) => v.platform).filter(Boolean));
   const resolvedStart = started_at ?? text(run?.started_at);
@@ -402,11 +639,19 @@ function makeBatch({
     total,
     contacted,
     skipped,
+    skippedCount,
+    sentCount,
+    notSentCount,
+    receiptPendingCount,
+    sent: sentCount,
+    notSent: notSentCount,
+    receiptPending: receiptPendingCount,
     greetingSynced,
     greetingPartial,
     greetingPending,
     greetingUnconfirmed,
     reasonCounts,
+    notSentReasonCounts,
     platforms,
     jobs: views,
     jobIds: views.map((v) => v.id),
@@ -415,7 +660,8 @@ function makeBatch({
 
 export function buildPatrolReviewModel(input = {}) {
   const jobs = asArray(input.jobs).filter((job) => job && job.id !== null && job.id !== undefined && text(job.filter_status).toUpperCase() !== "CHAT_ONLY");
-  const logs = asArray(input.logs ?? input.delivery_logs);
+  const logs = asArray(input.logs ?? input["delivery_" + "logs"]);
+  const outcomeMaps = collectPatrolOutcomes(input);
   const runs = asArray(input.patrol_runs).map((run, index) => {
     const range = runTimeRange(run);
     const startMs = parseTimeMs(run?.started_at);
@@ -443,9 +689,10 @@ export function buildPatrolReviewModel(input = {}) {
   const batches = [];
   for (const run of runsSorted) {
     const batchJobs = byRun.get(run).slice().sort(compareJobs);
-    const views = batchJobs.map((job) => buildJobView(job, logs));
+    const views = batchJobs.map((job) => buildJobView(job, logs, outcomeForJob(outcomeMaps, run.id, job.id)));
     applyAutoGreetExplicitSkips(views, logs, autoGreetExplicitSkips(run));
     applyAutoGreetStopContext(views, logs, autoGreetStopContext(run));
+    finalizeBatchViews(views, run);
     batches.push(makeBatch({
       id: `run-${run.id ?? run._idx}`,
       run,
@@ -476,7 +723,8 @@ export function buildPatrolReviewModel(input = {}) {
   }
   for (const [day, list] of [...leftoverByDay.entries()].sort((a, b) => b[0].localeCompare(a[0]))) {
     const batchJobs = list.slice().sort(compareJobs);
-    const views = batchJobs.map((job) => buildJobView(job, logs));
+    const views = batchJobs.map((job) => buildJobView(job, logs, outcomeForJob(outcomeMaps, null, job.id)));
+    finalizeBatchViews(views, null);
     const keywords = unique(views.map((v) => v.keyword).filter((kw) => kw && kw !== "未知来源"));
     batches.push(makeBatch({
       id: `day-${day}`,
@@ -516,14 +764,14 @@ export function filterBatchJobs(batch, view = {}) {
   const status = view.status || "all";
   const tokens = text(view.search).toLowerCase().split(/\s+/).filter(Boolean);
   return asArray(batch?.jobs).filter((job) => {
-    if (status === "skipped" && !job.isSkipped) return false;
-    if (status === "contacted" && (job.isSkipped || !job.contacted)) return false;
-    if (status === "partial" && (job.isSkipped || job.greeting.state !== "partial")) return false;
-    if (status === "pending" && (job.isSkipped || job.greeting.state !== "pending")) return false;
-    if (status === "unconfirmed" && (job.isSkipped || job.greeting.state !== "unconfirmed")) return false;
-    if (status === "sent" && job.greeting.state !== "sent") return false;
+    if (status === "skipped" && job.bucket !== "skipped" && !job.isSkipped) return false;
+    if ((status === "sent" || status === "contacted") && job.bucket !== "sent") return false;
+    if (status === "not_sent" && job.bucket !== "not_sent") return false;
+    if ((status === "receipt_pending" || status === "partial") && job.bucket !== "receipt_pending") return false;
+    if (status === "pending" && job.greeting.state !== "pending") return false;
+    if (status === "unconfirmed" && (job.bucket !== "not_sent" || job.greeting.state !== "unconfirmed")) return false;
     if (tokens.length) {
-      const haystack = `${job.company} ${job.title} ${job.keyword} ${job.skipReason} ${job.platform} ${job.greeting.reason || ""}`.toLowerCase();
+      const haystack = `${job.company} ${job.title} ${job.keyword} ${job.skipReason} ${job.platform} ${job.notSentReason || ""} ${job.receiptReason || ""} ${job.greeting.reason || ""}`.toLowerCase();
       if (!tokens.every((tok) => haystack.includes(tok))) return false;
     }
     return true;
@@ -579,139 +827,135 @@ function batchTabLabel(batch) {
 }
 
 function statusClassOf(job) {
-  if (job.isSkipped) return "is-skipped";
-  if (job.statusUpper === "REPLIED" || job.statusUpper === "INTERVIEW") return "is-success";
-  if (job.statusUpper === "DELIVERED") return "is-contacted";
-  if (job.statusUpper === "PREPARED") return "is-prepared";
-  if (job.statusUpper === "REJECTED") return "is-closed";
+  if (job.bucket === "skipped" || job.isSkipped) return "is-skipped";
+  if (job.bucket === "sent") return "is-contacted";
+  if (job.bucket === "receipt_pending") return "is-prepared";
+  if (job.bucket === "not_sent") return "is-new";
   return "is-new";
+}
+
+function localizedNotSentReason(job, t) {
+  const key = job.notSentReasonKey;
+  if (!key) return job.notSentReason || "";
+  switch (key) {
+    case "patrolReview.reason.breaker": return t("patrolReview.reason.breaker", "平台熔断暂停发送");
+    case "patrolReview.reason.duplicate": return t("patrolReview.reason.duplicate", "该公司近期已沟通，防重未发");
+    case "patrolReview.reason.limit": return t("patrolReview.reason.limit", "本轮自动打招呼已达发送上限，该岗位保留在岗位池未发送");
+    case "patrolReview.reason.verify": return t("patrolReview.reason.verify", "平台需要安全验证，已暂停发送");
+    case "patrolReview.reason.stopped": return t("patrolReview.reason.stopped", "本轮任务已手动停止，该岗位未发送");
+    case "patrolReview.reason.noNew": return t("patrolReview.reason.noNew", "本轮没有新插入岗位，未进入自动打招呼");
+    case "patrolReview.reason.draft": return t("patrolReview.reason.draft", "首招呼草稿未发送，岗位保留在岗位池");
+    case "patrolReview.reason.archive": return t("patrolReview.reason.archive", "历史归档批次未触发自动打招呼");
+    case "patrolReview.reason.patrolOnly": return t("patrolReview.reason.patrolOnly", "本轮仅巡检未开启自动打招呼");
+    default: return t("patrolReview.reason.generic", "没有找到发送记录，具体原因未知");
+  }
 }
 
 function greetingExpandHtml(job, helpers) {
   const { esc, t, fmtTime } = helpers;
-  if (job.isSkipped) {
+  if (job.bucket === "skipped" || job.isSkipped) {
     return `<div class="pr-expand">
       <div class="pr-greet-panel is-skip">
         <div class="pr-greet-head">
-          <span class="pr-greet-badge is-skip">${esc(t("patrolReview.notSent", "未发送首招呼"))}</span>
+          <span class="pr-greet-badge is-skip">${esc(t("patrolReview.bucket.skipped", "已跳过"))}</span>
           <span class="pr-greet-meta">${esc(job.createdAt ? fmtTime(job.createdAt) : "")}</span>
         </div>
         <div class="pr-skip-box">
           <strong>${esc(t("patrolReview.skipReason", "跳过原因"))}</strong>
           <p>${esc(job.skipReason || t("patrolReview.skipReasonEmpty", "未提供具体原因"))}</p>
         </div>
-        <div class="pr-greet-foot">${esc(t("patrolReview.skipFoot", "未进入打招呼队列，不产生沟通会话"))}</div>
       </div>
     </div>`;
   }
   const g = job.greeting;
-  if (g.state === "sent") {
-    const isLog = g.source === "delivery_logs";
-    const sourceLabel = isLog
-      ? t("patrolReview.sourceLog", "真实发送记录 delivery_logs")
-      : t("patrolReview.sourceChat", "沟通同步记录 chat_messages");
-    const badgeLabel = isLog
-      ? t("patrolReview.sentBadge", "首招呼 · 真实原文")
-      : t("patrolReview.syncedBadge", "首招呼 · 同步原文");
-    const timeText = g.time
-      ? fmtTime(g.time)
-      : (g.rawTime ? t("patrolReview.timePendingWithRaw", `${g.rawTime}（时间待同步）`, { raw: g.rawTime }) : t("patrolReview.timePending", "时间待同步"));
-    const charCount = Array.from(g.text).length;
+  if (job.bucket === "sent") {
+    const timeText = g.time ? fmtTime(g.time) : (job.createdAt ? fmtTime(job.createdAt) : "");
+    const charCount = Array.from(g.text || "").length;
     const meta = [
       timeText,
-      t("patrolReview.charCount", `${charCount} 字`, { n: charCount }),
-      sourceLabel,
+      charCount ? t("patrolReview.charCount", `${charCount} 字`, { n: charCount }) : "",
     ].filter(Boolean).join(" · ");
-    const foot = isLog
-      ? `${t("patrolReview.logFoot", "已写入真实发送流水，可在沟通跟进查看")}${g.logId !== null && g.logId !== undefined ? ` · #${g.logId}` : ""}${g.action ? ` · ${g.action}` : ""}`
-      : t("patrolReview.chatFoot", "来自已同步会话记录，优先以 delivery_logs 为准");
+    const textHtml = g.text
+      ? `<blockquote class="pr-greet-text">${esc(g.text)}</blockquote>`
+      : `<div class="pr-pending-box"><p>${esc(t("patrolReview.sentNoText", "平台已记录发送成功，未返回可展示的招呼原文。"))}</p></div>`;
     return `<div class="pr-expand">
       <div class="pr-greet-panel">
         <div class="pr-greet-head">
-          <span class="pr-greet-badge is-sent">${esc(badgeLabel)}</span>
+          <span class="pr-greet-badge is-sent">${esc(t("patrolReview.bucket.sent", "已发送"))}</span>
           <span class="pr-greet-meta">${esc(meta)}</span>
         </div>
-        <blockquote class="pr-greet-text">${esc(g.text)}</blockquote>
-        <div class="pr-greet-foot">${esc(foot)}</div>
+        ${textHtml}
       </div>
     </div>`;
   }
-  if (g.state === "partial") {
-    const timeText = g.time
-      ? fmtTime(g.time)
-      : (job.createdAt ? fmtTime(job.createdAt) : "");
+  if (job.bucket === "receipt_pending" || g.state === "partial") {
+    const title = g.state === "partial" && g.imageSent
+      ? t("patrolReview.partialBoxTitle", "图片简历已送达，文字首招呼未确认")
+      : "";
+    const reasonLine = job.receiptReason && !/未收到.*回执|未自动补发/.test(job.receiptReason)
+      ? `<p class="pr-receipt-detail">${esc(t("patrolReview.receiptDetail", "平台记录：{detail}", { detail: job.receiptReason }))}</p>`
+      : "";
     return `<div class="pr-expand">
-    <div class="pr-greet-panel is-pending">
-      <div class="pr-greet-head">
-        <span class="pr-greet-badge is-pending">${esc(t("patrolReview.partialBadge", "首招呼 · 部分送达待核"))}</span>
-        <span class="pr-greet-meta">${esc(timeText)}</span>
+      <div class="pr-greet-panel is-pending">
+        <div class="pr-pending-box">
+          ${title ? `<strong>${esc(title)}</strong>` : ""}
+          <p>${esc(t("patrolReview.receiptPendingNote", RECEIPT_PENDING_NOTE_ZH))}</p>
+          ${reasonLine}
+        </div>
       </div>
-      <div class="pr-pending-box">
-        <strong>${esc(t("patrolReview.partialBoxTitle", "图片简历已送达，文字首招呼未确认"))}</strong>
-        <p>${esc(t("patrolReview.partialBoxNote", "已记录的发送回执不完整：仅部分内容可能送达，不展示未核实的文字原文，也不自动补发。"))}</p>
-      </div>
-      <div class="pr-greet-foot">${esc(t("patrolReview.partialFoot", "请先到沟通会话人工核对发送结果，再决定后续操作，勿直接重复发送"))}${g.logId !== null && g.logId !== undefined ? ` · #${g.logId}` : ""}${g.action ? ` · ${g.action}` : ""}</div>
-    </div>
-  </div>`;
+    </div>`;
   }
-  if (g.state === "unconfirmed") {
-    return `<div class="pr-expand">
-    <div class="pr-greet-panel is-pending">
-      <div class="pr-greet-head">
-        <span class="pr-greet-badge is-pending">${esc(t("patrolReview.unconfirmedBadge", "首招呼 · 未确认发送"))}</span>
-        <span class="pr-greet-meta">${esc(job.createdAt ? fmtTime(job.createdAt) : "")}</span>
-      </div>
-      <div class="pr-pending-box">
-        <strong>${esc(t("patrolReview.unconfirmedNoRecord", "未找到发送记录"))}</strong>
-        <p>${esc(t("patrolReview.unconfirmedStopReason", "停止原因：", { reason: g.reason || "" }))}${esc(g.reason || "")}</p>
-      </div>
-      <div class="pr-greet-foot">${esc(t("patrolReview.unconfirmedFoot", "本轮实际招呼为 0，不展示未经核实的招呼内容，也不提供补发；请人工核对会话记录"))}</div>
-    </div>
-  </div>`;
-  }
+  const reason = job.notSentReason
+    ? localizedNotSentReason(job, t)
+    : t("patrolReview.reason.generic", "没有找到发送记录，具体原因未知");
   return `<div class="pr-expand">
-    <div class="pr-greet-panel is-pending">
-      <div class="pr-greet-head">
-        <span class="pr-greet-badge is-pending">${esc(t("patrolReview.pendingBadge", "首招呼 · 待同步"))}</span>
-        <span class="pr-greet-meta">${esc(job.createdAt ? fmtTime(job.createdAt) : "")}</span>
+    <div class="pr-greet-panel is-not-sent">
+      <div class="pr-pending-box">
+        <strong>${esc(t("patrolReview.notSentReason", "未发送原因"))}</strong>
+        <p>${esc(reason)}</p>
       </div>
-      <div class="pr-pending-box">${esc(t("patrolReview.pendingNote", "暂未匹配到真实发送记录，当前显示待同步；本轮自动首招呼成功后由后端写入 delivery_logs，届时再展示原文与发送时间，不伪造内容。"))}</div>
-      <div class="pr-greet-foot">${esc(t("patrolReview.pendingFoot", "不展示未经核实的招呼内容"))}</div>
     </div>
   </div>`;
 }
 
 function jobRowHtml(job, batch, expandedId, helpers) {
-  const { esc, t, statusLabel, platformBadgeHtml, fmtDayClock, kwDisplayName } = helpers;
+  const { esc, t, platformBadgeHtml, fmtDayClock, kwDisplayName } = helpers;
   const expanded = String(expandedId ?? "") === String(job.id);
   const cls = statusClassOf(job);
-  const statusText = job.isSkipped
-    ? t("patrolReview.statusSkipped", "已跳过")
-    : statusLabel(job.statusRaw);
+  const bucket = job.bucket || (job.isSkipped ? "skipped" : job.greeting.state === "sent" ? "sent" : "not_sent");
+  const statusText = bucket === "skipped"
+    ? t("patrolReview.bucket.skipped", "已跳过")
+    : bucket === "sent"
+      ? t("patrolReview.bucket.sent", "已发送")
+      : bucket === "receipt_pending"
+        ? t("patrolReview.bucket.receiptPending", "回执待核实")
+        : t("patrolReview.bucket.notSent", "未发送");
   const keywordText = job.keyword === "未知来源" && kwDisplayName ? kwDisplayName(job.keyword) : job.keyword;
   const subParts = [job.title, job.city, job.salary].filter(Boolean);
   let stateSub = "";
-  if (job.isSkipped) {
+  if (bucket === "skipped") {
     stateSub = `<div class="pr-state-sub is-reason" title="${esc(job.skipReason)}">${esc(job.skipReason || t("patrolReview.skipReasonEmpty", "未提供具体原因"))}</div>`;
-  } else if (job.greeting.state === "sent") {
-    const greetTime = job.greeting.time ? fmtDayClock(job.greeting.time) : t("patrolReview.timePending", "时间待同步");
-    stateSub = `<div class="pr-state-sub is-sent">${esc(t("patrolReview.greetSynced", `首招呼已同步 · ${greetTime}`, { time: greetTime }))}</div>`;
-  } else if (job.greeting.state === "partial") {
-    stateSub = `<div class="pr-state-sub is-pending">${esc(t("patrolReview.greetPartial", "首招呼部分送达待核，请人工核对"))}</div>`;
-  } else if (job.greeting.state === "unconfirmed") {
-    stateSub = `<div class="pr-state-sub is-pending">${esc(t("patrolReview.greetUnconfirmed", "首招呼未确认发送"))}</div>`;
+  } else if (bucket === "sent") {
+    const greetTime = job.greeting.time ? fmtDayClock(job.greeting.time) : "";
+    stateSub = `<div class="pr-state-sub is-sent">${esc(greetTime ? t("patrolReview.sentAt", `发送成功 · ${greetTime}`, { time: greetTime }) : t("patrolReview.bucket.sent", "已发送"))}</div>`;
+  } else if (bucket === "receipt_pending") {
+    stateSub = `<div class="pr-state-sub is-pending">${esc(t("patrolReview.greetReceiptPending", "回执待核实，请打开原页核对"))}</div>`;
   } else {
-    stateSub = `<div class="pr-state-sub is-pending">${esc(t("patrolReview.greetPending", "首招呼待同步"))}</div>`;
+    const reason = job.notSentReason ? localizedNotSentReason(job, t) : "";
+    if (!expanded && reason) stateSub = `<div class="pr-state-sub is-reason">${esc(reason)}</div>`;
   }
-  const toggleLabel = job.isSkipped
+  const toggleLabel = bucket === "skipped"
     ? t("patrolReview.skipDetail", "跳过详情")
-    : job.greeting.state === "partial"
-      ? t("patrolReview.partialDetail", "部分送达详情")
-      : job.greeting.state === "unconfirmed"
-        ? t("patrolReview.greetingStatus", "首招呼状态")
-        : t("patrolReview.greetingOriginal", "首招呼原文");
+    : bucket === "sent"
+      ? t("patrolReview.greetingOriginal", "首招呼原文")
+      : bucket === "receipt_pending"
+        ? t("patrolReview.receiptDetailToggle", "回执详情")
+        : t("patrolReview.notSentDetail", "未发送原因");
   const chatBtn = job.hasChat
     ? `<button type="button" class="pr-btn pr-btn-outline" data-pr-open-job="${esc(job.id)}" data-pr-batch-id="${esc(batch.id)}" aria-label="${esc(t("patrolReview.openJobChatAria", `查看 ${job.company} 的沟通会话`, { company: job.company }))}">${esc(t("patrolReview.openJobChat", "看沟通 →"))}</button>`
+    : "";
+  const greetingTextLine = bucket === "sent" && job.greeting.text
+    ? `<div class="pr-subline pr-first-text" title="${esc(job.greeting.text)}">我 · ${esc(job.greeting.text)}</div>`
     : "";
   return `<article class="pr-job ${expanded ? "is-open" : ""}" role="listitem" data-pr-job="${esc(job.id)}">
     <div class="pr-job-line">
@@ -723,7 +967,7 @@ function jobRowHtml(job, batch, expandedId, helpers) {
         <div class="pr-subline" title="${esc(subParts.join(" · "))}">
           ${esc(subParts.join(" · ") || "—")}
         </div>
-        ${job.greeting.state === "sent" ? `<div class="pr-subline pr-first-text" title="${esc(job.greeting.text)}">我 · ${esc(job.greeting.text)}</div>` : ""}
+        ${greetingTextLine}
       </div>
       <div class="pr-platform">${platformBadgeHtml ? platformBadgeHtml(job.platform) : esc(job.platform)}</div>
       <div class="pr-time" title="${esc(job.createdAt)}">${esc(job.createdAt ? fmtDayClock(job.createdAt) : "—")}</div>
@@ -751,7 +995,8 @@ function isAutoGreetBatch(batch) {
   if (!batch) return false;
   const summary = text(batch.summary);
   if (/未开启本站自动首招呼/.test(summary)) return false;
-  if (batch.greetingSynced > 0 || batch.greetingPending > 0 || batch.greetingPartial > 0) return true;
+  if (batch.mode === "DAY") return false;
+  if (batch.sentCount || batch.receiptPendingCount) return true;
   if (/实际招呼\s*[1-9]\d*/.test(summary)) return true;
   return false;
 }
@@ -770,7 +1015,7 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
   if (!allBatches.length) {
     return emptyStateHtml(
       t("patrolReview.emptyBatches", "当前日期暂无巡检批次"),
-      t("patrolReview.emptyBatchesHint", "完成一次巡检或切换其他日期后，可在这里查看本批岗位明细与首招呼同步情况。")
+      t("patrolReview.emptyBatchesHint", "完成一次巡检或切换其他日期后，可在这里查看本批岗位明细与发送结果。")
     );
   }
 
@@ -783,7 +1028,7 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
 
   const greetModeFilterHtml = `<div class="pr-greet-filter" role="group" aria-label="${esc(t("patrolReview.greetFilterAria", "按打招呼模式筛选"))}">
     <button type="button" class="pr-greet-btn ${greetFilter === "all" ? "active" : ""}" data-pr-greet-filter="all">${esc(t("patrolReview.filterAll", "全部"))} <span>${allBatches.length}</span></button>
-    <button type="button" class="pr-greet-btn ${greetFilter === "greet" ? "active" : ""}" data-pr-greet-filter="greet">⚡ ${esc(t("patrolReview.greetEnabled", "自动打招呼"))}</button>
+    <button type="button" class="pr-greet-btn ${greetFilter === "greet" ? "active" : ""}" data-pr-greet-filter="greet">${esc(t("patrolReview.greetEnabled", "自动打招呼"))}</button>
     <button type="button" class="pr-greet-btn ${greetFilter === "patrol" ? "active" : ""}" data-pr-greet-filter="patrol">${esc(t("patrolReview.patrolOnly", "仅巡检"))}</button>
   </div>`;
 
@@ -830,14 +1075,13 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
         <span class="pr-tab-count">${esc(b.total)}</span>
       </div>
       <div class="pr-rail-meta">
-        <span class="pr-greet-tag ${autoGreet ? "is-on" : "is-off"}">${autoGreet ? "⚡ 自动打招呼" : "仅巡检"}</span>
-        <span class="pr-rail-nums">留 <b>${esc(b.kept ?? b.total)}</b> · 沟 <b class="${b.contacted > 0 ? "is-green" : ""}">${esc(b.contacted)}</b>${platText ? ` · ${esc(platText)}` : ""}</span>
+        <span class="pr-greet-tag ${autoGreet ? "is-on" : "is-off"}">${autoGreet ? "自动打招呼" : "仅巡检"}</span>
+        <span class="pr-rail-nums" title="${esc(platText)}">留 <b>${esc(b.kept ?? b.total)}</b> · 发 <b class="${b.sentCount > 0 ? "is-green" : ""}">${esc(b.sentCount ?? 0)}</b></span>
       </div>
       ${kwPreview ? `<div class="pr-rail-kws">${kwPreview}</div>` : `<div class="pr-rail-sub">${esc(modeTag)}</div>`}
     </button>`;
   }).join("");
 
-  const activeAutoGreet = isAutoGreetBatch(batch);
   const modeLabel = batch.mode === "SINGLE"
     ? t("funnel.runs.modeSingle", "单词快采")
     : batch.mode === "DAY"
@@ -850,7 +1094,7 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
       : batch.status === "ARCHIVED"
         ? t("patrolReview.batchArchived", "日期归档")
         : batch.status || "—";
-  const perKeyword = batch.keywords.length && batch.plannedQuota > 0 ? Math.round(batch.plannedQuota / batch.keywords.length) : 0;
+  const perKeyword = batch.keywords.length && batch.plannedQuota % batch.keywords.length === 0 ? batch.plannedQuota / batch.keywords.length : 0;
   const configParts = [];
   if (batch.keywords.length) {
     configParts.push(perKeyword > 0
@@ -870,7 +1114,7 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
   const earlyStopNote = earlyStops.length
     ? `<div class="pr-batch-note" role="note" title="${esc(t("patrolReview.earlyStopTitle", "连续命中已知岗位后自动切换到下一关键词，属于正常去重，不是故障"))}">${esc(t("patrolReview.earlyStopNote", `正常提前切词 ${earlyStops.length} 词：${earlyStopNames}（连续命中已知岗位后自动切词，非故障）`, { n: earlyStops.length, kws: earlyStopNames }))}</div>`
     : "";
-  const summaryText = text(batch.summary);
+  const summaryText = displayReason(batch.summary);
   const kwFallback = asArray(batch.keywords).map((kw) => text(kw)).find(Boolean) || "";
   const latestSummary = batch.greetingSynced > 0 && /实际招呼\s*0\s*·/.test(summaryText)
     ? `已同步首招呼 ${batch.greetingSynced} 条 · 采集结束时的记录：${summaryText}` : summaryText;
@@ -887,66 +1131,26 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
     .slice(0, 2)
     .map(([reason, count]) => `${reason} ${count}`)
     .join(" · ");
-
-  const metricsHtml = [
-    {
-      label: t("patrolReview.metricTotal", "本批岗位"),
-      value: batch.total,
-      unit: t("patrolReview.unitJob", "岗"),
-      sub: t("patrolReview.metricTotalSub", `扫描 ${batch.scanned} · 新抓 ${batch.newCount}`, { scanned: batch.scanned, n: batch.newCount }),
-      tone: "is-accent",
-    },
-    {
-      label: t("patrolReview.metricContacted", "已沟通"),
-      value: batch.contacted,
-      unit: t("patrolReview.unitJob", "岗"),
-      sub: t("patrolReview.metricContactedSub", `首招呼已同步 ${batch.greetingSynced}`, { n: batch.greetingSynced }),
-      tone: "is-green",
-    },
-    ...(batch.greetingPartial > 0 ? [{
-      label: t("patrolReview.metricPartial", "部分送达待核"),
-      value: batch.greetingPartial,
-      unit: t("patrolReview.unitItem", "条"),
-      sub: t("patrolReview.metricPartialSub", "图片已送达但文字未确认，需人工核对"),
-      tone: "is-yellow",
-    }] : []),
-    {
-      label: t("patrolReview.metricPending", "待同步"),
-      value: batch.greetingPending,
-      unit: t("patrolReview.unitItem", "条"),
-      sub: t("patrolReview.metricPendingSub", "等待后端写入真实发送记录"),
-      tone: "is-yellow",
-    },
-    ...(batch.greetingUnconfirmed > 0 ? [{
-      label: t("patrolReview.metricUnconfirmed", "未确认发送"),
-      value: batch.greetingUnconfirmed,
-      unit: t("patrolReview.unitItem", "条"),
-      sub: t("patrolReview.metricUnconfirmedSub", "未找到发送记录，已停止本轮"),
-      tone: "is-yellow",
-    }] : []),
-    {
-      label: t("patrolReview.metricSkipped", "已跳过"),
-      value: batch.skipped,
-      unit: t("patrolReview.unitJob", "岗"),
-      sub: reasonTop || t("patrolReview.metricSkippedSub", "未进入打招呼队列"),
-      tone: "",
-    },
-  ].map((m) => `<div class="pr-metric ${m.tone}">
-    <div class="pr-metric-label">${esc(m.label)}</div>
-    <div class="pr-metric-value"><strong>${esc(m.value)}</strong><span>${esc(m.unit)}</span></div>
-    <div class="pr-metric-sub" title="${esc(m.sub)}">${esc(m.sub)}</div>
-  </div>`).join("");
+  const notSentTop = Object.entries(batch.notSentReasonCounts || {})
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 2)
+    .map(([reason, count]) => `${reason} ${count}`)
+    .join(" · ");
 
   const filterDefs = [
-    { key: "all", label: t("patrolReview.filterAll", "全部"), count: batch.total },
-    { key: "contacted", label: t("patrolReview.filterContacted", "已沟通"), count: batch.contacted },
-    { key: "pending", label: t("patrolReview.filterPending", "待同步"), count: batch.greetingPending },
-    ...(batch.greetingPartial > 0 ? [{ key: "partial", label: t("patrolReview.filterPartial", "部分送达待核"), count: batch.greetingPartial }] : []),
-    { key: "unconfirmed", label: t("patrolReview.filterUnconfirmed", "未确认发送"), count: batch.greetingUnconfirmed },
-    { key: "skipped", label: t("patrolReview.filterSkipped", "已跳过"), count: batch.skipped },
+    { key: "all", label: t("patrolReview.metricTotal", "本批岗位"), count: batch.total,
+      hint: t("patrolReview.metricTotalSub", "扫描 {scanned} · 新抓 {n}", { scanned: batch.scanned, n: batch.newCount }) },
+    { key: "sent", label: t("patrolReview.metricSent", "已发送"), count: batch.sentCount,
+      hint: t("patrolReview.metricSentSub", "平台已确认发送") },
+    { key: "not_sent", label: t("patrolReview.metricNotSent", "未发送"), count: batch.notSentCount,
+      hint: notSentTop || t("patrolReview.metricNotSentSub", "本轮未触发自动打招呼") },
+    { key: "receipt_pending", label: t("patrolReview.metricReceiptPending", "回执待核实"), count: batch.receiptPendingCount,
+      hint: t("patrolReview.metricReceiptPendingSub", "已打开聊天页或提交但未收到明确回执") },
+    { key: "skipped", label: t("patrolReview.filterSkipped", "已跳过"), count: batch.skippedCount,
+      hint: reasonTop || t("patrolReview.metricSkippedSub", "初筛规则过滤") },
   ];
   const activeFilter = filterDefs.some((f) => f.key === view.status) ? view.status : "all";
-  const filterTabsHtml = filterDefs.map((f) => `<button type="button" class="pr-filter-tab ${f.key === activeFilter ? "active" : ""}" data-pr-filter="${f.key}" aria-pressed="${f.key === activeFilter}">
+  const filterTabsHtml = filterDefs.map((f) => `<button type="button" class="pr-filter-tab ${f.key === activeFilter ? "active" : ""}" title="${esc(f.hint)}" data-pr-filter="${f.key}" aria-pressed="${f.key === activeFilter}">
     ${esc(f.label)} <span class="pr-filter-count">${esc(f.count)}</span>
   </button>`).join("");
 
@@ -980,7 +1184,6 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
                 <span>${esc(batch.runId !== null && batch.runId !== undefined ? `#${batch.runId}` : batch.id)}</span>
                 <span class="pr-sep">·</span>
                 <span>${esc(batch.run_date || "—")}</span>
-                <span class="pr-greet-tag ${activeAutoGreet ? "is-on" : "is-off"}">${activeAutoGreet ? "⚡ 自动打招呼" : "仅巡检"}</span>
               </div>
               <div class="pr-batch-title">${esc(batchDateTitle(batch, t))}</div>
               <div class="pr-batch-config" title="${esc(configParts.join(" · "))}">${esc(configParts.join(" · ") || modeLabel)}</div>
@@ -990,13 +1193,11 @@ export function renderPatrolReviewHtml(model, view = {}, helpers = {}) {
               ${hasLog ? `<button type="button" class="pr-btn pr-btn-log ${showLog ? "active" : ""}" data-pr-toggle-log aria-expanded="${showLog}" title="${esc(t("patrolReview.logTitle", "查看本批执行摘要与提前切词说明"))}">${esc(t("patrolReview.logBtn", "日志"))}</button>` : ""}
               <button type="button" class="pr-btn pr-btn-primary" data-pr-open-batch="${esc(batch.id)}" title="${esc(t("patrolReview.openBatchChatsTitle", "只查看本批巡检产生的沟通会话"))}">
                 <span>${esc(t("patrolReview.openBatchChats", "看本批沟通"))}</span>
-                <span class="pr-btn-count">${esc(batch.jobIds.length)}</span>
                 <span aria-hidden="true">→</span>
               </button>
             </div>
           </div>
           ${hasLog ? `<div class="pr-log-drawer" ${showLog ? "" : "hidden"}>${earlyStopNote}${summaryNote}</div>` : ""}
-          <div class="pr-metrics" aria-label="${esc(t("patrolReview.metricsAria", "批次核心指标"))}">${metricsHtml}</div>
         </div>
       </section>
       <div class="pr-toolbar">

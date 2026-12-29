@@ -1,0 +1,452 @@
+/* T-116 · 昨日未读跟进增量样式
+ * 默认黑金主题，复用 public/styles.css 的 CSS 变量；[data-theme="light"] 自动适配暖铂浅色。
+ * 仅新增 .cr-yu-* 命名空间，不改动既有沟通跟进样式。
+ */
+
+/* 左侧列表「对方未读」金色标签（不影响 .cr-unread-badge 原义） */
+.cr-yu-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  border-radius: 5px;
+  background: var(--accent-teal-bg, rgba(212, 180, 131, 0.12));
+  color: var(--accent-teal-strong, #e6cca3);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+}
+
+/* 状态筛选区「昨日未读」标签强调 */
+.cr-stage-tab.is-yesterday-unread {
+  color: var(--accent-teal-strong, #e6cca3);
+}
+.cr-stage-tab.is-yesterday-unread .cr-stage-count {
+  color: var(--accent-teal-strong, #e6cca3);
+  font-weight: 700;
+  opacity: 0.95;
+}
+.cr-stage-tab.is-yesterday-unread.active {
+  color: var(--accent-teal-strong, #e6cca3);
+  border-color: var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  background: var(--accent-teal-bg-soft, rgba(212, 180, 131, 0.065));
+}
+
+/* 顶部提示条 */
+.cr-yu-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--border-line, rgba(244, 241, 234, 0.085));
+  background: var(--accent-teal-bg-soft, rgba(212, 180, 131, 0.065));
+  color: var(--accent-teal-strong, #e6cca3);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cr-yu-banner.is-followed {
+  color: var(--text-muted, #98938a);
+  background: var(--bg-subtle, #1f232c);
+}
+.cr-yu-banner.is-locked {
+  color: var(--yellow-fg, #f59e0b);
+  background: var(--yellow-bg, rgba(245, 158, 11, 0.13));
+  border-bottom-color: var(--yellow-border, rgba(245, 158, 11, 0.28));
+}
+
+/* 输入区顶部「跟进一下」工具栏 */
+.cr-yu-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  min-width: 0;
+}
+.cr-yu-generate-btn {
+  flex: none;
+  white-space: nowrap;
+}
+.cr-yu-toolbar-hint {
+  min-width: 0;
+  color: var(--text-muted, #98938a);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.cr-yu-ai-flag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  border-radius: 5px;
+  background: var(--accent-teal-bg, rgba(212, 180, 131, 0.12));
+  color: var(--accent-teal-strong, #e6cca3);
+  font-size: 9.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  line-height: 1;
+}
+
+/* 状态 / 错误 / 手写保护提示 */
+.cr-yu-status-note {
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-line, rgba(244, 241, 234, 0.085));
+  border-radius: 7px;
+  background: var(--bg-subtle, #1f232c);
+  color: var(--text-muted, #98938a);
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.cr-yu-status-note:last-child {
+  margin-bottom: 0;
+}
+.cr-yu-status-note.is-busy {
+  color: var(--accent-teal-strong, #e6cca3);
+  border-color: var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  background: var(--accent-teal-bg-soft, rgba(212, 180, 131, 0.065));
+}
+.cr-yu-status-note.is-error {
+  color: var(--red-fg, #f87171);
+  border-color: var(--red-border, rgba(248, 113, 113, 0.28));
+  background: var(--red-bg, rgba(248, 113, 113, 0.13));
+}
+.cr-yu-status-note.is-manual {
+  color: var(--yellow-fg, #f59e0b);
+  border-color: var(--yellow-border, rgba(245, 158, 11, 0.28));
+  background: var(--yellow-bg, rgba(245, 158, 11, 0.13));
+}
+.cr-yu-status-note.is-locked {
+  color: var(--yellow-fg, #f59e0b);
+  border-color: var(--yellow-border, rgba(245, 158, 11, 0.28));
+  background: var(--yellow-bg, rgba(245, 158, 11, 0.13));
+}
+.cr-yu-status-note.is-muted {
+  color: var(--text-muted, #98938a);
+}
+
+/* 底部操作按钮组 */
+.cr-yu-composer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.cr-yu-next-btn,
+.cr-yu-send-btn {
+  white-space: nowrap;
+}
+.cr-yu-send-btn:disabled,
+.cr-yu-next-btn:disabled,
+.cr-yu-generate-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 确认弹窗 */
+dialog#cr-followup-confirm.cr-yu-confirm-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(86vh, 760px);
+  padding: 0;
+  border: 1px solid var(--border-strong, rgba(212, 180, 131, 0.24));
+  border-radius: 12px;
+  background: var(--bg-card, #181b22);
+  color: var(--text-main, #f4f1ea);
+  box-shadow: var(--dialog-shadow, 0 22px 54px rgba(0, 0, 0, 0.58));
+  overflow: hidden;
+}
+dialog#cr-followup-confirm.cr-yu-confirm-dialog::backdrop {
+  background: var(--backdrop-bg, rgba(7, 8, 11, 0.64));
+}
+.cr-yu-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(86vh, 760px);
+  padding: 18px 20px 16px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  box-sizing: border-box;
+}
+.cr-yu-confirm-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.cr-yu-confirm-title {
+  margin: 0;
+  color: var(--text-main, #f4f1ea);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.cr-yu-confirm-sub {
+  margin: 0;
+  color: var(--text-muted, #98938a);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.cr-yu-confirm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+.cr-yu-confirm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-line, rgba(244, 241, 234, 0.085));
+  border-radius: 8px;
+  background: var(--bg-subtle, #1f232c);
+}
+.cr-yu-confirm-field.is-recipient {
+  border-color: var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  background: var(--accent-teal-bg-soft, rgba(212, 180, 131, 0.065));
+}
+.cr-yu-confirm-label {
+  color: var(--text-muted, #98938a);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+.cr-yu-confirm-value {
+  color: var(--text-main, #f4f1ea);
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cr-yu-confirm-origin,
+.cr-yu-confirm-final {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.cr-yu-confirm-section-title {
+  margin: 0;
+  color: var(--text-main, #f4f1ea);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.4;
+}
+.cr-yu-confirm-origin-meta {
+  color: var(--text-muted, #98938a);
+  font-size: 10.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cr-yu-confirm-quote {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid var(--accent-teal, #d4b483);
+  border-radius: 0 8px 8px 0;
+  background: var(--bg-rail, #0d0e12);
+  color: var(--text-main, #f4f1ea);
+  font-size: 11.5px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+.cr-yu-confirm-body {
+  padding: 10px 12px;
+  border: 1px solid var(--accent-teal-border, rgba(212, 180, 131, 0.28));
+  border-radius: 8px;
+  background: var(--bg-rail, #0d0e12);
+  color: var(--text-main, #f4f1ea);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.cr-yu-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-line, rgba(244, 241, 234, 0.085));
+}
+.cr-yu-confirm-actions .btn {
+  min-height: 32px;
+  white-space: nowrap;
+}
+.cr-yu-confirm-actions .btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 浅色主题（暖铂）显式兜底：变量之外的高对比细节 */
+:root[data-theme="light"] .cr-yu-tag,
+[data-theme="light"] .cr-yu-tag {
+  color: var(--accent-teal-strong, #85663c);
+  border-color: var(--accent-teal-border, rgba(154, 123, 79, 0.26));
+  background: var(--accent-teal-bg, rgba(154, 123, 79, 0.10));
+}
+:root[data-theme="light"] .cr-yu-banner,
+[data-theme="light"] .cr-yu-banner {
+  color: var(--accent-teal-strong, #85663c);
+  background: var(--accent-teal-bg-soft, rgba(154, 123, 79, 0.055));
+}
+:root[data-theme="light"] .cr-yu-banner.is-followed,
+[data-theme="light"] .cr-yu-banner.is-followed {
+  color: var(--text-muted, #625f57);
+  background: var(--bg-subtle, #f0efea);
+}
+:root[data-theme="light"] .cr-yu-banner.is-locked,
+[data-theme="light"] .cr-yu-banner.is-locked {
+  color: var(--yellow-fg, #854d0e);
+  background: var(--yellow-bg, rgba(180, 112, 10, 0.10));
+}
+:root[data-theme="light"] dialog#cr-followup-confirm.cr-yu-confirm-dialog,
+[data-theme="light"] dialog#cr-followup-confirm.cr-yu-confirm-dialog {
+  background: var(--bg-card, #ffffff);
+  color: var(--text-main, #18181b);
+  border-color: var(--border-strong, rgba(154, 123, 79, 0.24));
+  box-shadow: 0 18px 46px rgba(24, 24, 27, 0.22);
+}
+:root[data-theme="light"] dialog#cr-followup-confirm.cr-yu-confirm-dialog::backdrop,
+[data-theme="light"] dialog#cr-followup-confirm.cr-yu-confirm-dialog::backdrop {
+  background: rgba(24, 24, 27, 0.32);
+}
+:root[data-theme="light"] .cr-yu-confirm-field,
+[data-theme="light"] .cr-yu-confirm-field {
+  background: var(--bg-subtle, #f0efea);
+}
+:root[data-theme="light"] .cr-yu-confirm-quote,
+:root[data-theme="light"] .cr-yu-confirm-body,
+[data-theme="light"] .cr-yu-confirm-quote,
+[data-theme="light"] .cr-yu-confirm-body {
+  background: var(--bg-rail, #eeede8);
+  color: var(--text-main, #18181b);
+}
+
+/* 窄屏 / 小窗响应式（AC-11） */
+@media (max-width: 960px) {
+  .cr-yu-banner {
+    padding: 6px 12px;
+    font-size: 10.5px;
+  }
+  .cr-yu-toolbar {
+    gap: 6px;
+  }
+  .cr-yu-toolbar-hint {
+    font-size: 11px;
+  }
+  .cr-yu-composer-actions {
+    width: 100%;
+    margin-left: 0;
+    justify-content: flex-end;
+  }
+  dialog#cr-followup-confirm.cr-yu-confirm-dialog {
+    width: calc(100vw - 20px);
+    max-height: calc(100vh - 24px);
+    border-radius: 10px;
+  }
+  .cr-yu-confirm-card {
+    max-height: calc(100vh - 24px);
+    padding: 14px 14px 12px;
+    gap: 11px;
+  }
+  .cr-yu-confirm-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .cr-yu-confirm-title {
+    font-size: 15px;
+  }
+  .cr-yu-confirm-actions {
+    gap: 6px;
+  }
+  .cr-yu-confirm-actions .btn {
+    flex: 1 1 120px;
+    justify-content: center;
+  }
+}
+
+/* 窄屏详情头部与提示条防裁切适配（DEF-02，≤1120px 换行并留足间距） */
+@media (max-width: 1120px) {
+  .cr-thread-head {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 12px;
+    padding: 10px 14px;
+  }
+  .cr-title-wrap {
+    flex: 1 1 260px;
+    min-width: 0;
+  }
+  .cr-thread-actions {
+    flex: 0 1 auto;
+    margin-left: auto;
+    max-width: 100%;
+  }
+  .cr-context {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    column-gap: 10px;
+    height: auto;
+    overflow: visible;
+    padding: 6px 14px;
+  }
+  .cr-ctx-source {
+    flex: 1 1 240px;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    line-height: 1.45;
+  }
+  .cr-ctx-actions {
+    flex: 0 0 auto;
+    margin-left: auto;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 640px) {
+  .cr-yu-confirm-card {
+    padding: 12px 11px 10px;
+  }
+  .cr-yu-confirm-quote,
+  .cr-yu-confirm-body {
+    max-height: 160px;
+    font-size: 12px;
+  }
+  .cr-yu-composer-actions .btn {
+    flex: 1 1 auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cr-yu-generate-btn,
+  .cr-yu-next-btn,
+  .cr-yu-send-btn,
+  .cr-yu-confirm-actions .btn {
+    transition: none;
+  }
+}

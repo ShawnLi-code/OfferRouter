@@ -20,8 +20,16 @@ function cli(name, args = {}, status = 0) {
 }
 try {
   const [catalog] = run(["list"]);
-  assert.equal(catalog.length, 61);
-  assert(catalog.some(t=>t.name==="chat_batch"));
+  assert.equal(catalog.length, 69);
+  for (const name of ["chat_batch", "platform_meta", "onboarding_status", "auto_greet_status", "auto_greet_stop", "monitor_status", "monitor_toggle", "email_status", "email_test"]) {
+    assert(catalog.some(t => t.name === name), `missing tool ${name}`);
+  }
+  const [caps] = run(["capabilities"]);
+  assert(Array.isArray(caps.groups) && caps.groups.length === 7, "expected 7 capability groups");
+  assert.equal(cli("platform_meta").data.platforms.length, 8);
+  assert(cli("onboarding_status").data.readiness);
+  assert.equal(cli("monitor_status").ok, true);
+  assert.equal(cli("email_status").ok, true);
   assert.equal(cli("health").data.db_path, join(dir, "router.db"));
   const jobs = [1, 2].map(i => ({company_name: "虚构公司" + i, job_title: "测试工程师", job_url: "https://example.invalid/" + i, external_id: "test-" + i}));
   assert(cli("import_jobs", {jobs}).ok);

@@ -1,6 +1,8 @@
 const profileId = __ARGS__.profileId || "Profile 1";
 const trackKey = __ARGS__.trackKey || "primary";
 const task = await taskSpace("boss-sync-resume-" + trackKey + "-" + Date.now(), { profileId });
+let handedOff = false;
+try {
 const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
 await page.goto("https://www.zhipin.com/web/geek/resume", { waitUntil: "domcontentloaded", timeout: 25000 });
 await page.waitForLoadState("networkidle", { timeout: 12000 }).catch(() => {});
@@ -73,6 +75,7 @@ const parsed = await page.evaluate(() => {
 
 if (parsed.needVerify) {
   await task.handOff();
+  handedOff = true;
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "VERIFICATION_REQUIRED",
     taskSpaceId: task.spaceId,
@@ -81,11 +84,15 @@ if (parsed.needVerify) {
     message: "Boss直聘需要登录或安全验证，已把控制权交给你，请在 Ego 浏览器中完成验证后重试",
   }));
 } else {
-  await task.finish({ keep: [] });
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "OK",
-    taskSpaceId: task.spaceId,
+    taskSpaceId: null,
     url,
     parsed,
   }));
+}
+} finally {
+  if (!handedOff) {
+    await task.finish({ keep: [] }).catch(() => {});
+  }
 }

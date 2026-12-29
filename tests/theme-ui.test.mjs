@@ -45,7 +45,7 @@ test("1. 黑金曜石/暖铂/曜石三套主题 CSS Token 与彻底清除天青�
   }
 });
 
-test("2. HTML 关键 ID、雨燕水印与 FOUC 防闪脚本完整保留", () => {
+test("2. 保留关键 ID 和 FOUC 防闪脚本，侧栏无水印，设置页头提供唯一保存入口", () => {
   const requiredIds = [
     "app-version-tag",
     "nav-jobs-count",
@@ -74,10 +74,14 @@ test("2. HTML 关键 ID、雨燕水印与 FOUC 防闪脚本完整保留", () => 
     assert.ok(indexHtml.includes(`id="${id}"`), `缺少既有元素 ID: #${id}`);
   }
   assert.match(indexHtml, /<meta name="color-scheme" content="dark light">\s*<script>/);
-  assert.match(indexHtml, /class="sidebar-spacer"[\s\S]*class="sidebar-swift-watermark"[^>]*aria-hidden="true"/);
-  assert.match(stylesCss, /@container\s*\(max-height:\s*108px\)/);
-  assert.match(stylesCss, /@media\s*\(max-height:\s*670px\)/);
-  assert.match(stylesCss, /\.settings-save-bar[\s\S]*backdrop-filter:\s*blur\(14px\)/);
+  assert.match(indexHtml, /class="sidebar-spacer"[^>]*aria-hidden="true"/);
+  assert.doesNotMatch(indexHtml, /sidebar-swift-watermark|sidebar-swift-svg|settings-save-bar/);
+  const header = indexHtml.match(/<section id="view-settings"[^>]*>\s*<div class="view-header">([\s\S]*?)<div class="settings-stack">/)?.[1];
+  assert.ok(header, "设置页应在滚动内容上方保留页头");
+  assert.match(header, /<button\b(?=[^>]*type="submit")(?=[^>]*form="settings-form")[^>]*>\s*<span data-i18n="settings\.saveAll">/);
+  assert.equal(indexHtml.match(/data-i18n="settings\.saveAll"/g)?.length, 1);
+  assert.match(indexHtml, /<form id="settings-form"/);
+  assert.match(stylesCss, /#view-settings > \.settings-stack\s*\{[^}]*overflow-y:\s*auto/);
 });
 
 test("3. FOUC 内联脚本与三态主题切换状态机（black-gold → light → dark → black-gold）", () => {
@@ -191,8 +195,14 @@ test("居住城市、高德 Key 与通勤起点在引导和设置中均可配置
     assert.ok(appJs.includes('getElementById("' + id + '")'));
   }
   assert.match(indexHtml, /type="password"[^>]*id="ob-amap-key"/);
-  assert.equal(indexHtml.split('data-i18n="settings.amapHint"').length, 3);
-  assert.match(indexHtml, /个人实名认证.*Web 服务.*仅同城/);
+  const settings = indexHtml.match(/<form id="settings-form"[^>]*>[\s\S]*?<\/form>/)?.[0];
+  assert.ok(settings);
+  assert.match(settings, /<input[^>]*name="home_city"/);
+  assert.match(settings, /<input[^>]*name="home_address"/);
+  assert.match(settings, /<input[^>]*type="password"[^>]*name="amap_api_key"/);
+  const hints = indexHtml.match(/<span\b[^>]*data-i18n-title="settings\.amapHint"[^>]*>/g) || [];
+  assert.equal(hints.length, 2);
+  for (const hint of hints) assert.match(hint, /title="[^"]*个人实名认证[^"]*Web 服务[^"]*仅同城/);
 });
 
 test("独立与综合评分同时展示，各自显示维度差距且不推测旧评分类型", () => {

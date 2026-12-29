@@ -20,8 +20,8 @@ function makeRoot(t) {
   return root;
 }
 
-function gate(root, payload, now = NOW) {
-  const res = spawnSync(process.execPath, [GATE], {
+function gate(root, payload, now = NOW, args = []) {
+  const res = spawnSync(process.execPath, [GATE, ...args], {
     input: typeof payload === "string" ? payload : JSON.stringify(payload),
     encoding: "utf8",
     timeout: 15_000,
@@ -88,6 +88,52 @@ test("V1 防重复招呼：同一公司/岗位/HR 跨进程与发送成功后仍
   const saved = ledger(root);
   assert.equal(Object.keys(saved.reservations).length, 1);
   assert.equal(Object.keys(saved.dedupe).length, 1);
+});
+
+test("V2 防重按账号隔离，锁定和已发送记录只拦截同账号", (t) => {
+  const root = makeRoot(t);
+  const first = gate(root, base({ profileId: "Profile 1" }));
+  assert.equal(first.status, 0, first.stdout);
+  const second = gate(root, base(), NOW, ["--profile", "Profile 2"]);
+  assert.equal(second.status, 0, second.stdout);
+  const saved = ledger(root);
+  const one = saved.reservations[first.json.ticket];
+  const two = saved.reservations[second.json.ticket];
+  assert.equal(one.profileId, "Profile 1");
+  assert.equal(two.profileId, "Profile 2");
+  assert.notEqual(one.dedupeKey, two.dedupeKey);
+  assert.equal(saved.dedupe[two.dedupeKey], two.ticket);
+  assert.equal(gate(root, base({ profile_id: "Profile 2" })).json.details.existingTicket, two.ticket);
+  assert.equal(gate(root, base({ profileId: "Profile 2", company: "示例虚构科技集团",
+    jobId: "other-job", hrId: "other-hr" })).json.code, "DUPLICATE");
+  const receipt = { action: "receipt", ticket: two.ticket, status: "sent" };
+  assert.equal(gate(root, { ...receipt, profileId: "Profile 1" }).json.code, "NOT_FOUND");
+  assert.equal(gate(root, { ...receipt, profile_id: "Profile 2" }).status, 0);
+  assert.equal(gate(root, base(), NOW, ["--profile=Profile 2"]).json.code, "DUPLICATE");
+  assert.equal(gate(root, base({ profile_id: "Profile 3" })).status, 0);
+  assert.equal(gate(root, { action: "manualStatus", profileId: "Profile 1" }).json.code, "PENDING");
+  assert.equal(gate(root, { action: "manualStatus", profileId: "Profile 2" }).status, 0);
+  const other = base({ company: "虚构青蓝", jobId: "new-job", hrId: "new-hr" });
+  assert.equal(gate(root, { ...other, profileId: "Profile 2" }).json.code, "COOLDOWN");
+  const later = "2026-12-23T10:04:00+08:00";
+  assert.equal(gate(root, { ...other, profileId: "Profile 1" }, later).json.code, "PENDING");
+  assert.equal(gate(root, { ...other, profileId: "Profile 2" }, later).status, 0);
+  assert.equal(gate(root, { action: "risk", profileId: "Profile 1" }).status, 0);
+  assert.equal(gate(root, base({ profileId: "Profile 2" })).json.code, "RISK_STOPPED");
+});
+
+test("V2 旧账本仍拦截默认账号，拒绝冲突或缺失的显式账号", (t) => {
+  const root = makeRoot(t);
+  const first = gate(root, base());
+  assert.equal(first.status, 0);
+  const saved = ledger(root);
+  delete saved.reservations[first.json.ticket].profileId;
+  fs.writeFileSync(path.join(root, "OfferRouter", "data", "offer-gate", "ledger.json"), JSON.stringify(saved));
+  assert.equal(gate(root, base({ profile_id: "Profile 1" })).json.details.existingTicket, first.json.ticket);
+  assert.equal(gate(root, base({ profileId: "Profile 1" }), NOW, ["--profile", "Profile 2"]).json.code, "INVALID_FIELD");
+  assert.equal(gate(root, base(), NOW, ["--profile"]).json.code, "INVALID_FIELD");
+  assert.equal(gate(root, base({ profile_id: "  " })).json.code, "INVALID_FIELD");
+  assert.equal(gate(root, base({ "--profile": "Profile 2" })).status, 0);
 });
 
 test("V1 失败状态：非法回执拒绝、未知回执保持锁定、风险锁不可被 sent 解除", (t) => {
@@ -174,4 +220,37 @@ test("V1 授权边界：安全前置必须全真、仅账本动作白名单、�
   const ok = gate(root, base());
   assert.equal(ok.status, 0, ok.stdout + ok.stderr);
   assert.equal(ok.json.action, "reserve");
+});
+
+
+test("V2 dynamic policy and protected ledger", (t) => {
+  const root = makeRoot(t);
+  const policy = {platform:"liepin", cities:["北京市","上海"], titleIncludeRegex:"后端|产品经理",
+    titleExclude:["售前"], minSalaryK:20, maxSalaryK:35};
+  const input = base({policy, city:"上海市·浦东",title:"产品经理",salary:"18-20K",jd:"梳理需求"});
+  for (const [patch,code] of [
+    [{city:"杭州"},"CITY_NOT_ALLOWED"], [{salary:"38-45K"},"SALARY_NOT_INTERSECT"],
+    [{title:"售前产品经理"},"JOB_EXCLUDED"], [{title:"设计师"},"JOB_NOT_ALLOWED"],
+    [{historyClear:false},"PRECONDITIONS_NOT_MET"], [{policy:{...policy,maxSalaryK:-1}},"INVALID_POLICY"]
+  ]) assert.equal(gate(root,{...input,...patch}).json.code,code);
+  assert.equal(gate(root,{...input, action:"check",city:"北京·朝阳",title:"Java后端"}).json.ok,true);
+  const reservation = gate(root,input).json;
+  assert.equal(reservation.status,"locked");
+  const ticket = reservation.ticket;
+  assert.equal(gate(root,{action:"receipt",ticket,status:"unknown"}).json.unlocked,false);
+  assert.equal(gate(root,{action:"receipt",ticket,status:"not_submitted",submitted:false,outcome:"OFFLINE"}).json.ok,false);
+  assert.equal(gate(root,{action:"manualStatus"}).json.code,"PENDING");
+  assert.equal(gate(root,{...input,policy:{...policy,platform:"job51"}}).json.code,"DUPLICATE");
+});
+
+test("V2 known native handoff releases non-sent dedupe without blocking unrelated applications", (t) => {
+  const root=makeRoot(t);
+  const policy={platform:"nowcoder",allowAnyRole:true,allowAnySalary:true,allowAnyCity:true};
+  const input=base({policy,title:"内容编辑",jd:"负责撰写文案",city:"杭州",salary:"面议"});
+  const ticket=gate(root,input).json.ticket;
+  assert.equal(gate(root,{action:"receipt",status:"not_submitted",outcome:"PREPARED_HANDOFF",submitted:false,ticket}).json.unlocked,true);
+  assert.equal(gate(root,{action:"manualStatus"}).json.ok,true);
+  assert.equal(gate(root,input).json.code,"COOLDOWN");
+  assert.equal(gate(root,{...input,jobId:"j2",hrId:"h2",company:"虚构跃石"}).json.code,"COOLDOWN");
+  assert.equal(gate(root,input,"2026-12-23T10:04:00+08:00").json.ok,true);
 });

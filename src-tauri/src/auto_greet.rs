@@ -2,36 +2,145 @@
 //!
 //! 规则：
 //! - 全进程单实例（RAII，`Run` drop 释放）。
-//! - 只处理本轮新插入的 DB 岗位行；同一 `Profile 1` 串行。
+//! - 只处理本轮新插入的 DB 岗位行；按已绑定账号串行。
 //! - 与手动 deliver 共用跨 await 发送锁，并按岗位/公司/HR 哈希做占用与历史防重。
 //! - probe -> gate manualCheck -> draft -> 重读 DB 核历史/状态 -> manualReserve -> PENDING 记录 -> send -> receipt。
 //! - 仅脚本核实 SENT 后事务写入岗位已沟通与 delivery_logs 真实原文/时间；未确认回执写 UNKNOWN 锁停，不伪造送达。
 //! - 任何异常停止；不发送附件、不回退、不重发。
-//! - gate 脚本为生产目录固定绝对路径，与定时任务共用；不修改脚本、不覆盖时钟相关环境变量。
+//! - gate 脚本通过环境变量/程序目录/仓库相对路径动态解析，不再硬编码旧目录。
 
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 use crate::api::AppState;
+#[path="auto_apply.rs"]
+mod auto_apply;
 
 const NODE_EXE: &str = "node";
-/// 与定时任务共用的生产 gate 脚本（固定绝对路径，不切换目录/时钟）。
-const GATE_SCRIPT: &str =
-    "C:/Users/Shawn/.gemini/antigravity/scratch/boss-ai-router/scripts/offer-gate.mjs";
 pub(crate) const AUTO_GREET_JS: &str = include_str!("../ego_scripts/auto_greet.js");
-const PROFILE_ID: &str = "Profile 1";
+#[cfg(test)]
+const PROFILE_ID: &str = crate::db::DEFAULT_PROFILE_ID;
 const EGO_KIND: &str = "INTERACTIVE";
 
 const PROBE_TIMEOUT_SECS: u64 = 90;
 const SEND_TIMEOUT_SECS: u64 = 90;
 const MAX_COOLDOWN_SECS: u64 = 180;
+const MAX_COOLDOWN_BUDGET_SECS: u64 = 200;
 const MAX_LOGS: usize = 500;
+const MAX_CONSECUTIVE_DRAFT_FAILURES: usize = 2;
+const MAX_CONSECUTIVE_PROBE_FAILURES: usize = 2;
+
+fn script_explicit_env(name: &str) -> Option<&'static str> {
+    match name {
+        "offer-gate.mjs" => Some("OFFERROUTER_GATE_SCRIPT"),
+        "offer-copy.mjs" => Some("OFFERROUTER_OFFER_COPY_SCRIPT"),
+        _ => None,
+    }
+}
+
+fn add_candidate(list: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !candidate.as_os_str().is_empty() && !list.contains(&candidate) {
+        list.push(candidate);
+    }
+}
+
+fn resolve_script_path_from(
+    name: &str,
+    explicit: Option<&str>,
+    script_dir: Option<&str>,
+    repo_root: Option<&str>,
+    current_exe: Option<&Path>,
+    current_dir: Option<&Path>,
+    manifest_dir: &Path,
+) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err("脚本名不合法".to_string());
+    }
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            return Ok(path);
+        }
+        let env_name = script_explicit_env(name).unwrap_or("OFFERROUTER_SCRIPT_DIR");
+        return Err(format!(
+            "{env_name} 指向的脚本不存在：{}",
+            path.display()
+        ));
+    }
+    let mut tried: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = script_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        add_candidate(&mut tried, PathBuf::from(dir).join(name));
+    }
+    if let Some(root) = repo_root.map(str::trim).filter(|s| !s.is_empty()) {
+        let root = PathBuf::from(root);
+        add_candidate(&mut tried, root.join("scripts").join(name));
+        add_candidate(&mut tried, root.join("resources").join("scripts").join(name));
+    }
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            for ancestor in dir.ancestors().take(6) {
+                add_candidate(&mut tried, ancestor.join("scripts").join(name));
+                add_candidate(&mut tried, ancestor.join("resources").join("scripts").join(name));
+                add_candidate(&mut tried, ancestor.join("Resources").join("scripts").join(name));
+                add_candidate(&mut tried, ancestor.join("resources").join(name));
+                add_candidate(&mut tried, ancestor.join("Resources").join(name));
+                add_candidate(&mut tried, ancestor.join(name));
+            }
+        }
+    }
+    if let Some(dir) = current_dir {
+        for ancestor in dir.ancestors().take(6) {
+            add_candidate(&mut tried, ancestor.join("scripts").join(name));
+            add_candidate(&mut tried, ancestor.join("resources").join("scripts").join(name));
+            add_candidate(&mut tried, ancestor.join("Resources").join("scripts").join(name));
+            add_candidate(&mut tried, ancestor.join(name));
+        }
+    }
+    if let Some(root) = manifest_dir.parent() {
+        add_candidate(&mut tried, root.join("scripts").join(name));
+        add_candidate(&mut tried, root.join("resources").join("scripts").join(name));
+    }
+    add_candidate(&mut tried, manifest_dir.join("scripts").join(name));
+    add_candidate(&mut tried, manifest_dir.join("resources").join("scripts").join(name));
+
+    if let Some(found) = tried.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    let env_name = script_explicit_env(name).unwrap_or("OFFERROUTER_SCRIPT_DIR");
+    let checked = tried
+        .iter()
+        .take(12)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(format!(
+        "未找到 {name}。请设置 {env_name} / OFFERROUTER_SCRIPT_DIR / OFFERROUTER_REPO_ROOT，或确保 scripts/{name} 位于程序目录或仓库根目录。已检查：{checked}"
+    ))
+}
+
+fn resolve_script_path(name: &str) -> Result<PathBuf, String> {
+    let explicit = script_explicit_env(name).and_then(|key| std::env::var(key).ok());
+    let script_dir = std::env::var("OFFERROUTER_SCRIPT_DIR").ok();
+    let repo_root = std::env::var("OFFERROUTER_REPO_ROOT").ok();
+    let current_exe = std::env::current_exe().ok();
+    let current_dir = std::env::current_dir().ok();
+    resolve_script_path_from(
+        name,
+        explicit.as_deref(),
+        script_dir.as_deref(),
+        repo_root.as_deref(),
+        current_exe.as_deref(),
+        current_dir.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
 const WORK_FIELDS: [&str; 8] = [
     "url",
     "jobId",
@@ -44,6 +153,7 @@ const WORK_FIELDS: [&str; 8] = [
 ];
 
 struct GlobalState {
+    results: Value,
     running: bool,
     stopped: bool,
     logs: Vec<String>,
@@ -51,11 +161,14 @@ struct GlobalState {
     stop_file: PathBuf,
     sent_count: usize,
     zero_reason: String,
+    max_sends: Option<usize>,
+    outcomes: Vec<Value>,
 }
 
 impl Default for GlobalState {
     fn default() -> Self {
         Self {
+            results:json!({}),
             running: false,
             stopped: false,
             logs: Vec::new(),
@@ -63,6 +176,8 @@ impl Default for GlobalState {
             stop_file: PathBuf::new(),
             sent_count: 0,
             zero_reason: String::new(),
+            max_sends: None,
+            outcomes: Vec::new(),
         }
     }
 }
@@ -236,16 +351,161 @@ struct RunImageBinding {
 
 /// 桌面本轮首招呼运行句柄；drop 释放单实例。
 pub struct Run {
+    profile_id: String,
+    shared:Option<PathBuf>,
     run_id: String,
     search_at: String,
     stop_file: PathBuf,
     ticket: Mutex<Option<String>>,
     one_attempt_spent: std::sync::atomic::AtomicBool,
+    consecutive_draft_failures: AtomicUsize,
+    consecutive_probe_failures: AtomicUsize,
+    max_sends: Option<usize>,
     image_first: bool,
     image: Option<RunImageBinding>,
+    patrol_run_id: Mutex<Option<i64>>,
+}
+
+pub(crate) fn shared_status(state: &AppState, cancel: bool) -> Value {
+    if state.is_desktop_mode() || status()["running"] == true {
+        return if cancel { stop() } else { status() };
+    }
+    let path = state.db.data_dir.join("auto-greet-status.json");
+    let mut result = fs::read(path)
+        .ok()
+        .and_then(|s| serde_json::from_slice::<Value>(&s).ok())
+        .unwrap_or_else(status);
+    if cancel && result["running"] == true {
+        let id = result["runId"].as_str().unwrap_or("");
+        if !id.is_empty() && id.len() < 50 && id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+            let flag = std::env::temp_dir().join(format!("offerrouter-auto-greet-stop-{id}.flag"));
+            write_stop_file(&flag, "stopped");
+            result["stopped"] = json!(flag.exists());
+        }
+    }
+    result
+}
+
+pub(crate) fn trip_platform(state: &AppState, platform: &str, code: &str) {
+    let today = crate::db::today_date_str();
+    let _ = state.db.update_platform_sync_state(
+        platform,
+        &json!({"breaker_date":today,
+        "breaker_reason":format!("{platform} {code}，请在外部浏览器核实后解除熔断"),"status":code}),
+    );
+    let mut event = json!({"platform":platform,"event_type":"BREAKER_TRIPPED","dedup_key":format!("breaker:{platform}:{today}:{code}"),
+        "summary":format!("{platform} {code}，请人工检查登录和验证"),"payload":{"status":code}});
+    if let Ok(Some(id)) = state.db.insert_sync_event_with_id(&event) {
+        event["id"] = json!(id);
+        if state.is_desktop_mode() {
+            crate::email_summary::trigger_after_sync(state.db.clone(), &[event]);
+        }
+    }
 }
 
 impl Run {
+    pub(crate) fn set_patrol_run_id(&self, run_id: i64) {
+        if let Ok(mut slot) = self.patrol_run_id.lock() {
+            *slot = Some(run_id);
+        }
+    }
+
+    fn patrol_run_id(&self) -> Option<i64> {
+        self.patrol_run_id.lock().ok().and_then(|v| *v)
+    }
+
+    pub(crate) fn record_outcome(&self, job_id: i64, code: &str, reason: &str) {
+        if job_id <= 0 {
+            return;
+        }
+        if let Ok(mut g) = global().lock() {
+            if g.run_id == self.run_id {
+                let entry = json!({
+                    "job_id": job_id,
+                    "outcome_code": code,
+                    "reason_text": reason.trim(),
+                    "evidence": { "source": "auto_greet" },
+                });
+                if let Some(existing) = g
+                    .outcomes
+                    .iter_mut()
+                    .find(|v| v.get("job_id").and_then(Value::as_i64) == Some(job_id))
+                {
+                    *existing = entry;
+                } else {
+                    g.outcomes.push(entry);
+                }
+            }
+        }
+    }
+
+    fn has_outcome(&self, job_id: i64) -> bool {
+        global()
+            .lock()
+            .ok()
+            .filter(|g| g.run_id == self.run_id)
+            .is_some_and(|g| {
+                g.outcomes
+                    .iter()
+                    .any(|v| v.get("job_id").and_then(Value::as_i64) == Some(job_id))
+            })
+    }
+
+    pub(crate) fn outcomes(&self) -> Vec<Value> {
+        global()
+            .lock()
+            .ok()
+            .filter(|g| g.run_id == self.run_id)
+            .map(|g| g.outcomes.clone())
+            .unwrap_or_default()
+    }
+
+    fn publish(&self) {
+        if let Some(path) = &self.shared {
+            let mut snapshot = status();
+            snapshot.as_object_mut().unwrap().remove("logs");
+            snapshot["runId"] = json!(self.run_id);
+            let tmp = path.with_extension("tmp");
+            if fs::write(&tmp, snapshot.to_string()).is_ok() {
+                let _ = fs::rename(tmp, path);
+            }
+        }
+    }
+
+    pub(crate) fn record(&self, platform: &str, code: &str, id: i64, space: &str) {
+        if let Ok(mut g) = global().lock() {
+            let stats = &mut g.results[platform];
+            if stats.is_null() {
+                *stats = json!({"counts":{},"receipts":[]});
+            }
+            let recovery = match code {
+                "VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "LIMIT" | "SKIPPED_BREAKER" => {
+                    json!({"action":"open_external",
+                    "url":crate::platform_sync::platform_native_meta().as_array().unwrap().iter().find(|p|p["platform"]==platform).map(|p|&p["login_url"]),
+                    "message":"使用外部浏览器核实登录或验证，确认安全后手动解除该平台熔断"})
+                }
+                "PREPARED_HANDOFF" => {
+                    json!({"action":"handoff","taskSpaceId":space,"message":"接管页面人工核实后，在台账确认结果"})
+                }
+                "UNKNOWN" => json!({"action":"verify_history","message":"禁止重试，先人工核实平台记录"}),
+                _ => Value::Null,
+            };
+            // A later skip must not hide the original reason a channel tripped.
+            if code != "SKIPPED_BREAKER" || !matches!(stats["status"].as_str(),
+                Some("VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "LIMIT")) {
+                stats["status"] = json!(code);
+                stats["recovery"] = recovery.clone();
+            }
+            if id > 0 {
+                stats["counts"][code] = json!(stats["counts"][code].as_u64().unwrap_or(0) + 1);
+                stats["receipts"].as_array_mut().unwrap().push(json!({
+                    "jobId":id,"status":code,"taskSpaceId":space,"recovery":recovery
+                }));
+            }
+        }
+        self.publish();
+    }
+
     fn verify_image_binding(&self, state: &AppState) -> Result<(), String> {
         let binding = self
             .image
@@ -304,6 +564,20 @@ impl Run {
         }
     }
 
+    fn sent_count(&self) -> usize {
+        global()
+            .lock()
+            .ok()
+            .filter(|g| g.run_id == self.run_id)
+            .map(|g| g.sent_count)
+            .unwrap_or(0)
+    }
+
+    fn reached_max_sends(&self) -> bool {
+        self.max_sends
+            .is_some_and(|limit| limit > 0 && self.sent_count() >= limit)
+    }
+
     /// 明确记录零发送终态原因（仅在尚未发送时保留）。
     pub fn set_zero_reason(&self, reason: &str) {
         let trimmed = reason.trim();
@@ -324,6 +598,7 @@ impl Run {
         let ticket = self.ticket.lock().ok().and_then(|t| t.clone());
         let mut payload = json!({
             "action": "risk",
+            "profileId": self.profile_id,
             "reason": "auto-greet RISK",
         });
         if let Some(t) = ticket {
@@ -362,6 +637,53 @@ impl Run {
         }
         write_stop_file(&self.stop_file, reason);
     }
+
+    fn note_probe_healthy(&self) {
+        self.consecutive_probe_failures
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn note_probe_failure(&self, job_id: i64, reason: &str) -> Result<(), String> {
+        let count = self
+            .consecutive_probe_failures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.log(&format!(
+            "跳过岗位 {job_id}：{reason}，未发送"
+        ));
+        if count >= MAX_CONSECUTIVE_PROBE_FAILURES {
+            return Err(format!(
+                "连续 {count} 个岗位首招呼预检失败，已暂停外发"
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_draft_healthy(&self) {
+        self.consecutive_draft_failures
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn note_draft_failure(&self, job_id: i64, raw_error: &str) -> Result<(), String> {
+        let count = self
+            .consecutive_draft_failures
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let detail = if raw_error.contains("无法确认免费组") {
+            "未核实免费模型回执".to_string()
+        } else {
+            safe_draft_error(raw_error)
+        };
+        self.log(&format!(
+            "跳过岗位 {job_id}：生成招呼语失败（{detail}），未发送"
+        ));
+        if count >= MAX_CONSECUTIVE_DRAFT_FAILURES {
+            return Err(format!(
+                "连续 {count} 个岗位生成招呼语失败，已暂停外发"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Run {
@@ -380,6 +702,7 @@ impl Drop for Run {
                 g.run_id.clear();
             }
         }
+        self.publish();
     }
 }
 
@@ -414,7 +737,7 @@ fn read_current_resume_image(state: &AppState) -> Result<(Vec<u8>, &'static str)
         .ok_or_else(|| "当前上传图片简历路径不可用".to_string())?;
     let canonical = fs::canonicalize(PathBuf::from(raw_path))
         .map_err(|_| "读取当前上传图片简历失败".to_string())?;
-    let assets_dir = fs::canonicalize(&state.db.resume_assets_dir)
+    let assets_dir = fs::canonicalize(state.db.resume_dir(false)?)
         .map_err(|_| "图片简历目录不可用".to_string())?;
     if canonical.parent() != Some(assets_dir.as_path()) {
         return Err("图片简历必须来自当前上传文件".into());
@@ -499,7 +822,33 @@ fn prepare_run_image_binding(state: &AppState, run_id: &str) -> Result<RunImageB
     create_private_image_snapshot(run_id, &bytes, ext)
 }
 
-fn begin_inner(state: Option<&AppState>, image_first: bool) -> Result<Run, String> {
+fn parse_env_max_sends(raw: Option<&str>) -> Option<usize> {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|n| (1..=50).contains(n))
+}
+
+fn resolve_max_sends(requested: Option<usize>, env_raw: Option<&str>) -> Option<usize> {
+    let requested = requested.filter(|n| *n > 0).map(|n| n.min(50));
+    let from_env = parse_env_max_sends(env_raw);
+    match (requested, from_env) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn effective_max_sends(requested: Option<usize>) -> Option<usize> {
+    let env_raw = std::env::var("OFFERROUTER_AUTO_GREET_MAX_SENDS").ok();
+    resolve_max_sends(requested, env_raw.as_deref())
+}
+
+fn begin_inner(
+    state: Option<&AppState>,
+    image_first: bool,
+    max_sends: Option<usize>,
+) -> Result<Run, String> {
+    let max_sends = effective_max_sends(max_sends);
     let mut g = global()
         .lock()
         .map_err(|_| "自动首招呼状态锁异常".to_string())?;
@@ -520,34 +869,56 @@ fn begin_inner(state: Option<&AppState>, image_first: bool) -> Result<Run, Strin
         None
     };
 
+    g.results=json!({});
     g.running = true;
     g.stopped = false;
     g.logs.clear();
     g.sent_count = 0;
     g.zero_reason.clear();
+    g.outcomes.clear();
     g.run_id = run_id.clone();
     g.stop_file = stop_file.clone();
+    g.max_sends = max_sends;
     drop(g);
 
-    Ok(Run {
+    let run=Run {
+        profile_id: state.map(|s| s.db.active_profile_id()).unwrap_or_else(|| crate::db::DEFAULT_PROFILE_ID.into()),
+        shared:state.map(|s|s.db.data_dir.join("auto-greet-status.json")),
         run_id,
         search_at,
         stop_file,
         ticket: Mutex::new(None),
         one_attempt_spent: std::sync::atomic::AtomicBool::new(false),
+        consecutive_draft_failures: AtomicUsize::new(0),
+        consecutive_probe_failures: AtomicUsize::new(0),
+        max_sends,
         image_first,
         image,
-    })
+        patrol_run_id: Mutex::new(None),
+    };
+    run.publish();
+    Ok(run)
 }
 
 /// 开始一轮桌面首招呼；单实例，默认仅文字（不启用先图片再文字）。
+#[allow(dead_code)]
 pub fn begin() -> Result<Run, String> {
-    begin_inner(None, false)
+    begin_inner(None, false, None)
 }
 
 /// 开始一轮桌面首招呼，仅在明确手动本轮授权时启用先图片再文字并绑定当前上传图片。
+#[allow(dead_code)]
 pub fn begin_with_image_first(state: &AppState, image_first: bool) -> Result<Run, String> {
-    begin_inner(if image_first { Some(state) } else { None }, image_first)
+    begin_with_options(state, image_first, None)
+}
+
+/// 开始一轮桌面首招呼，支持本轮成功发送上限（并与环境变量取较小值）。
+pub fn begin_with_options(
+    state: &AppState,
+    image_first: bool,
+    max_sends: Option<usize>,
+) -> Result<Run, String> {
+    begin_inner(Some(state), image_first, max_sends)
 }
 
 /// 当前状态：{running, logs: 字符串数组, stopped}。
@@ -586,14 +957,16 @@ pub fn status() -> Value {
                 Value::Null
             };
             json!({
+                "platformResults":g.results,
                 "running": g.running,
                 "logs": g.logs.clone(),
                 "stopped": stop_requested,
                 "sentCount": g.sent_count,
                 "zeroSendReason": zero_reason,
+                "maxSends": g.max_sends,
             })
         }
-        Err(_) => json!({ "running": false, "logs": [], "stopped": true, "sentCount": 0, "zeroSendReason": Value::Null }),
+        Err(_) => json!({ "running": false, "logs": [], "stopped": true, "sentCount": 0, "zeroSendReason": Value::Null, "maxSends": Value::Null }),
     }
 }
 
@@ -736,8 +1109,17 @@ fn verify_db_fresh(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if !matches!(status, "" | "NEW") {
-        return Err(format!("岗位状态为 {status}，非新岗位"));
+    if !matches!(status, "" | "NEW" | "DRAFT") {
+        if status == "PREPARED" {
+            if state.db.has_job_closed_log(job_id) {
+                return Err("岗位历史记录显示已下线/停止招聘".to_string());
+            }
+            if !state.db.can_recheck_prepared_job(job_id) {
+                return Err("岗位状态为 PREPARED，历史记录未证明未发送，禁止直接重发".to_string());
+            }
+        } else {
+            return Err(format!("岗位状态为 {status}，非新岗位"));
+        }
     }
 
     let chats = row.get("chat_messages").cloned().unwrap_or(json!([]));
@@ -785,21 +1167,13 @@ fn verify_db_fresh(
     } else {
         company.trim().to_string()
     };
-    if let Some(conflict) = state
-        .db
-        .find_greeting_conflict(job_id, &cname, hr_key, true)
-    {
-        let scope = conflict.get("scope").and_then(|v| v.as_str()).unwrap_or("job");
-        let st = conflict.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        let prefix = match scope {
-            "job" => "该岗位已有投递/沟通记录",
-            "company" => "同公司已有历史投递/沟通记录",
-            _ => "同 HR 已有历史投递/沟通记录",
-        };
-        if matches!(st, "PENDING" | "UNKNOWN") {
-            return Err(format!("{prefix}（上次结果未确认，禁止直接重发）"));
-        }
-        return Err(prefix.to_string());
+    if let Some(conflict) = state.db.check_history_conflict(job_id, &cname, hr_key) {
+        return Err(match conflict.kind {
+            crate::history_guard::HistoryConflictKind::UnknownNeedsVerify => {
+                format!("发送结果未知，须核实，禁止重发：{}", conflict.message)
+            }
+            crate::history_guard::HistoryConflictKind::RealAppliedOrContacted => conflict.message,
+        });
     }
     Ok(())
 }
@@ -815,6 +1189,57 @@ fn safe_status_code(raw: &str) -> String {
         "UNKNOWN".to_string()
     } else {
         code
+    }
+}
+
+fn is_gate_skip_code(code: &str) -> bool {
+    matches!(
+        code,
+        "DUPLICATE"
+            | "JOB_EXCLUDED"
+            | "JOB_NOT_ALLOWED"
+            | "SALARY_INVALID"
+            | "SALARY_OUT_OF_RANGE"
+            | "SALARY_NOT_INTERSECT"
+            | "CITY_NOT_ALLOWED"
+    )
+}
+
+/// 日志中展示的草稿错误：单行、脱敏 key/token/Bearer/sk-*，并限制在 120 字内。
+fn safe_draft_error(raw: &str) -> String {
+    static BEARER_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KEY_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static SK_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let normalized = raw
+        .chars()
+        .map(|c| if c.is_whitespace() || c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bearer = BEARER_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+").expect("valid bearer regex")
+    });
+    let text = bearer.replace_all(&normalized, "Bearer ***");
+    let key = KEY_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|key|token|secret|password|passwd|credential)[A-Za-z0-9_\-]*)\s*[:=]\s*([^\s,;]+)",
+        )
+        .expect("valid key regex")
+    });
+    let text = key.replace_all(&text, "$1=***");
+    let sk = SK_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)\bsk-[A-Za-z0-9_\-]+").expect("valid sk regex")
+    });
+    let text = sk.replace_all(&text, "sk-***");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() > 120 {
+        let mut out: String = chars.into_iter().take(119).collect();
+        out.push('…');
+        out
+    } else {
+        text
     }
 }
 
@@ -840,7 +1265,7 @@ fn build_script_args(
         "hrId": hr_id,
         "text": text,
         "stopFile": stop_file.to_string_lossy(),
-        "profileId": PROFILE_ID,
+        "profileId": work_string(work, "accountId"),
         "space": space,
     })
 }
@@ -962,6 +1387,7 @@ fn evaluate_send_receipt(
 /// 仅在 probe 成功且 DB 复核通过后构造；五个安全 flag 才会是 true。
 fn build_gate_payload(work: &Value, hr_id: &str, search_at: &str, inserted_at: &str) -> Value {
     json!({
+        "profileId": work_string(work, "accountId"),
         "searchAt": search_at,
         "insertedAt": inserted_at,
         "jobId": work_string(work, "jobId"),
@@ -971,6 +1397,8 @@ fn build_gate_payload(work: &Value, hr_id: &str, search_at: &str, inserted_at: &
         "city": work_string(work, "city"),
         "jd": work_string(work, "jd"),
         "salary": work_string(work, "salary"),
+        "platform": work["platform"],
+        "policy": work["policy"],
         "historyClear": true,
         "targetVerified": true,
         "accountVerified": true,
@@ -993,8 +1421,12 @@ fn cooldown_wait_secs(resp: &Value) -> u64 {
 fn run_gate_sync(payload: &Value) -> Result<Value, String> {
     use std::io::Write;
     let data = serde_json::to_vec(payload).map_err(|e| format!("序列化 gate 请求失败: {e}"))?;
+    if !payload["profileId"].as_str().is_some_and(crate::db::valid_profile_id) {
+        return Err("gate 缺少有效账号".into());
+    }
+    let gate_script = resolve_script_path("offer-gate.mjs")?;
     let mut cmd = std::process::Command::new(NODE_EXE);
-    cmd.arg(GATE_SCRIPT)
+    cmd.arg(&gate_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1023,11 +1455,19 @@ fn run_gate_sync(payload: &Value) -> Result<Value, String> {
     Ok(response)
 }
 
+pub async fn gate_status(profile_id: &str) -> Result<Value, String> {
+    run_gate_async(&json!({"action":"manualStatus","profileId":profile_id})).await
+}
+
 async fn run_gate_async(payload: &Value) -> Result<Value, String> {
     let data = serde_json::to_vec(payload).map_err(|e| format!("序列化 gate 请求失败: {e}"))?;
+    if !payload["profileId"].as_str().is_some_and(crate::db::valid_profile_id) {
+        return Err("gate 缺少有效账号".into());
+    }
+    let gate_script = resolve_script_path("offer-gate.mjs")?;
     let mut cmd = tokio::process::Command::new(NODE_EXE);
     cmd.kill_on_drop(true);
-    cmd.arg(GATE_SCRIPT)
+    cmd.arg(&gate_script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1073,7 +1513,18 @@ async fn sleep_cancellable(run: &Run, secs: u64) -> bool {
     }
 }
 
-/// gate manualCheck；遇 COOLDOWN 最多等待 180 秒且可取消。返回 None 表示被取消。
+fn cooldown_sleep_secs(raw_wait: u64, waited: u64) -> Result<u64, String> {
+    if waited >= MAX_COOLDOWN_BUDGET_SECS {
+        return Err(format!(
+            "gate COOLDOWN 等待已达 {MAX_COOLDOWN_BUDGET_SECS} 秒上限"
+        ));
+    }
+    let budget_left = MAX_COOLDOWN_BUDGET_SECS - waited;
+    let wait = raw_wait.clamp(1, MAX_COOLDOWN_SECS).min(budget_left);
+    Ok((wait + 1).min(budget_left).max(1))
+}
+
+/// gate manualCheck；遇 COOLDOWN 单次最多等待 180 秒并加 1 秒边界缓冲，总预算 200 秒且可取消。返回 None 表示被取消。
 async fn gate_manual_check(run: &Run, base: &Value) -> Result<Option<Value>, String> {
     let mut waited: u64 = 0;
     loop {
@@ -1087,15 +1538,7 @@ async fn gate_manual_check(run: &Run, base: &Value) -> Result<Option<Value>, Str
             return Ok(Some(resp));
         }
         let code = resp.get("code").and_then(|v| v.as_str()).unwrap_or("");
-        if matches!(
-            code,
-            "DUPLICATE"
-                | "JOB_EXCLUDED"
-                | "JOB_NOT_ALLOWED"
-                | "SALARY_INVALID"
-                | "SALARY_OUT_OF_RANGE"
-                | "CITY_NOT_ALLOWED"
-        ) {
+        if is_gate_skip_code(code) {
             run.log(&format!(
                 "跳过 {} · {}：重复或非目标 ({code})",
                 base["company"], base["title"]
@@ -1103,16 +1546,13 @@ async fn gate_manual_check(run: &Run, base: &Value) -> Result<Option<Value>, Str
             return Ok(None);
         }
         if code == "COOLDOWN" {
-            if waited >= MAX_COOLDOWN_SECS {
-                return Err("gate COOLDOWN 等待已达 180 秒上限".to_string());
-            }
-            let wait = cooldown_wait_secs(&resp).min(MAX_COOLDOWN_SECS - waited);
+            let wait = cooldown_sleep_secs(cooldown_wait_secs(&resp), waited)?;
             run.log(&format!("gate 冷却中，等待 {wait} 秒（可取消）"));
             if !sleep_cancellable(run, wait).await {
                 run.log("冷却等待已取消");
                 return Ok(None);
             }
-            waited += wait;
+            waited = waited.saturating_add(wait);
             continue;
         }
         let msg = resp.get("message").and_then(|v| v.as_str()).unwrap_or("");
@@ -1122,9 +1562,10 @@ async fn gate_manual_check(run: &Run, base: &Value) -> Result<Option<Value>, Str
     }
 }
 
-async fn send_receipt(ticket: &str, status: &str) -> Result<Value, String> {
+async fn send_receipt(run: &Run, ticket: &str, status: &str) -> Result<Value, String> {
     let payload = json!({
         "action": "receipt",
+        "profileId": run.profile_id,
         "ticket": ticket,
         "status": status,
     });
@@ -1141,7 +1582,7 @@ async fn send_receipt(ticket: &str, status: &str) -> Result<Value, String> {
 }
 
 async fn report_unknown_receipt(run: &Run, ticket: &str) {
-    match send_receipt(ticket, "unknown").await {
+    match send_receipt(run, ticket, "unknown").await {
         Ok(_) => run.log("receipt unknown 已上报，票据保持锁定"),
         Err(e) => run.log(&format!("receipt unknown 上报失败: {e}")),
     }
@@ -1183,13 +1624,13 @@ async fn run_ego_greet(
     timeout_secs: u64,
 ) -> Result<(String, bool, bool), String> {
     let label = if mode == "probe" {
-        "桌面本轮首招呼探测 (Profile 1)"
+        "桌面本轮首招呼探测"
     } else {
-        "桌面本轮首招呼发送 (Profile 1)"
+        "桌面本轮首招呼发送"
     };
     crate::ego::run_ego_script_in_slot(
         &state.slots,
-        PROFILE_ID,
+        &work_string(&args,"profileId"),
         label,
         EGO_KIND,
         custom_bin,
@@ -1211,13 +1652,16 @@ async fn process_one(
 ) -> Result<bool, String> {
     // 仅处理本轮新插入且通过 DB 复核的岗位行。
     let job_id = extract_job_id(job).ok_or_else(|| "岗位缺少 DB id".to_string())?;
-    if run.image_first {
+    let initial_row = match state.db.get_job_by_id(job_id) {
+        Some(row) => row,
+        None => {
+            run.log(&format!("跳过岗位 {job_id}：DB 中已不存在该岗位"));
+            return Ok(false);
+        }
+    };
+    if run.image_first && initial_row["platform"] == "boss" {
         run.verify_image_binding(state)?;
     }
-    let initial_row = state
-        .db
-        .get_job_by_id(job_id)
-        .ok_or_else(|| format!("DB 中不存在岗位 {job_id}"))?;
     let initial_company = initial_row
         .get("company_name")
         .and_then(|v| v.as_str())
@@ -1231,10 +1675,13 @@ async fn process_one(
         }
     };
     let _delivery_guard = acquire_delivery_lock().await;
-    let db_row = state
-        .db
-        .get_job_by_id(job_id)
-        .ok_or_else(|| format!("DB 中不存在岗位 {job_id}"))?;
+    let db_row = match state.db.get_job_by_id(job_id) {
+        Some(row) => row,
+        None => {
+            run.log(&format!("跳过岗位 {job_id}：DB 中已不存在该岗位"));
+            return Ok(false);
+        }
+    };
     let created_at = db_row
         .get("created_at")
         .and_then(|v| v.as_str())
@@ -1260,25 +1707,30 @@ async fn process_one(
     // 1) 资格校验（同步）。
     let qualified = match crate::auto_candidate::qualify(state, job) {
         Ok(work) => work,
-        Err(reason) if reason.starts_with("BOSS 账号状态") || reason.contains("熔断") => {
-            run.risk();
-            return Err(reason);
-        }
         Err(reason) => {
             run.log(&format!("跳过岗位 {job_id}：{reason}"));
             return Ok(false);
         }
     };
-    validate_work(&qualified)?;
+    if let Err(reason) = validate_work(&qualified) {
+        run.log(&format!("跳过岗位 {job_id}：{reason}"));
+        return Ok(false);
+    }
+    if qualified["accountId"] != run.profile_id {
+        return Err("岗位账号与任务不一致".into());
+    }
     let title = work_string(&qualified, "title");
     let company = work_string(&qualified, "company");
     run.log(&format!(
         "开始处理岗位「{title}」@「{company}」(id={job_id})"
     ));
 
-    // 2) probe：同 Profile 1 串行，独立任务空间。
+    if qualified["platform"]!="boss" {
+        return auto_apply::process(run,state,custom_bin,&db_row,&qualified,&mut claim).await;
+    }
+    // 2) probe：当前绑定账号串行，独立任务空间。
     let space = format!("auto-greet-{}-{}", run.run_id, index + 1);
-    let guard = run_gate_async(&json!({"action":"manualStatus"})).await?;
+    let guard = gate_status(&run.profile_id).await?;
     if guard["ok"] != true || guard["action"] != "manualStatus" {
         return Err(format!("共用台账暂停，需核对后再继续：{}", guard["code"]));
     }
@@ -1289,7 +1741,7 @@ async fn process_one(
     }
     let mut probe_args = build_script_args(&qualified, "probe", "", "", &run.stop_file, &space);
     probe_args["owner"] = json!(owner);
-    let (combined, timed_out, cancelled) = run_ego_greet(
+    let probe_run = run_ego_greet(
         run,
         state,
         custom_bin,
@@ -1297,30 +1749,63 @@ async fn process_one(
         probe_args,
         PROBE_TIMEOUT_SECS,
     )
-    .await
-    .map_err(|e| format!("probe 脚本异常: {e}"))?;
+    .await;
+    let (combined, timed_out, cancelled) = match probe_run {
+        Ok(v) => v,
+        Err(e) => {
+            run.note_probe_failure(job_id, &format!("probe 脚本异常: {}", safe_draft_error(&e)))?;
+            return Ok(false);
+        }
+    };
     if cancelled {
-        return Err("probe 已取消".to_string());
+        if run.is_stopped() {
+            return Ok(false);
+        }
+        run.note_probe_failure(job_id, "probe 已取消")?;
+        return Ok(false);
     }
     if timed_out {
-        return Err("probe 超时".to_string());
+        run.note_probe_failure(job_id, "probe 超时")?;
+        return Ok(false);
     }
-    let probe = parse_result_marker_json(&combined).map_err(|e| format!("首招呼只读预检失败，未执行发送：{e}"))?;
+    let probe = match parse_result_marker_json(&combined) {
+        Ok(v) => v,
+        Err(e) => {
+            run.note_probe_failure(
+                job_id,
+                &format!("首招呼只读预检结果解析失败（{}）", safe_draft_error(&e)),
+            )?;
+            return Ok(false);
+        }
+    };
     let probe_status = probe
         .get("status")
         .and_then(|v| v.as_str())
         .unwrap_or("UNKNOWN");
     match probe_status {
-        "READY" => {}
+        "READY" => {
+            run.note_probe_healthy();
+        }
         "SKIP" => {
+            run.note_probe_healthy();
             run.log(&format!("跳过岗位 {job_id}：{}", probe_skip_reason(&probe, "SKIP")));
             return Ok(false);
         }
-        "RISK" => {
-            run.risk();
-            return Err("probe 返回 RISK，已风控锁停".to_string());
+        "RISK"|"VERIFICATION_REQUIRED"|"AUTH_EXPIRED" => {
+            let code=match probe["reason"].as_str().unwrap_or(probe_status) {
+                "LIMIT"=>"LIMIT","AUTH_EXPIRED"=>"AUTH_EXPIRED",_=>"VERIFICATION_REQUIRED"
+            };
+            trip_platform(state,"boss",code);
+            run.record("boss",code,job_id,"");
+            run.record_outcome(
+                job_id,
+                "PLATFORM_BREAKER",
+                &format!("BOSS 预检返回 {code}，已触发平台熔断，未发送"),
+            );
+            return Ok(false);
         }
         "UNKNOWN" if missing_hr_on_readonly_probe(&probe, &qualified) => {
+            run.note_probe_healthy();
             run.log(&format!(
                 "跳过岗位 {job_id}：详情页缺少可核验的 HR 标识（{}），未发送",
                 probe_skip_reason(&probe, "MISSING_HR_ID")
@@ -1328,23 +1813,58 @@ async fn process_one(
             return Ok(false);
         }
         "UNKNOWN" => {
-            let reason = match probe["reason"].as_str() {
-                Some("HR_ID_CONFLICT") => "详情页 HR 标识冲突",
-                Some("MISSING_HR_ID") => "详情页无法核验 HR 标识",
-                Some("CHECK_CITY") => "工作城市不匹配或无法核验",
-                Some("CHECK_ACCOUNT") => "无法核验登录账号",
-                _ => "无法确认岗位或沟通对象",
+            let raw_reason = probe["reason"].as_str().unwrap_or("");
+            let reason = match raw_reason {
+                "HR_ID_CONFLICT" => "详情页 HR 标识冲突",
+                "MISSING_HR_ID" => "详情页无法核验 HR 标识",
+                "CHECK_CITY" => "工作城市不匹配或无法核验",
+                "CHECK_ACCOUNT" => "无法核验登录账号",
+                "CHECK_TARGET" | "CHECK_JOB" | "CHECK_HISTORY" | "CHECK_DIALOG"
+                | "CHECK_ACTION" | "NO_CHAT_BUTTON" => "无法确认岗位或沟通对象",
+                _ => "首招呼预检异常",
             };
-            return Err(format!("岗位 {job_id} 首招呼预检停止，{reason}，未发送"));
+            if raw_reason == "CHECK_ACCOUNT" {
+                return Err(format!("岗位 {job_id} 首招呼预检停止，{reason}，未发送"));
+            }
+            if matches!(
+                raw_reason,
+                "HR_ID_CONFLICT"
+                    | "MISSING_HR_ID"
+                    | "CHECK_CITY"
+                    | "CHECK_TARGET"
+                    | "CHECK_JOB"
+                    | "CHECK_HISTORY"
+                    | "CHECK_DIALOG"
+                    | "CHECK_ACTION"
+                    | "NO_CHAT_BUTTON"
+            ) {
+                run.note_probe_healthy();
+                run.log(&format!("跳过岗位 {job_id}：{reason}，未发送"));
+                return Ok(false);
+            }
+            run.note_probe_failure(
+                job_id,
+                &format!("{reason}（{}）", probe_skip_reason(&probe, "PROBE_UNKNOWN")),
+            )?;
+            return Ok(false);
         }
-        other => return Err(format!("probe 返回未知状态 {other}，停止")),
+        other => {
+            run.note_probe_failure(job_id, &format!("probe 返回未知状态 {other}"))?;
+            return Ok(false);
+        }
     }
-    let hr_id = probe
+    let hr_id = match probe
         .get("hrId")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "probe READY 缺少 hrId".to_string())?;
+    {
+        Some(id) => id,
+        None => {
+            run.note_probe_failure(job_id, "probe READY 缺少 hrId")?;
+            return Ok(false);
+        }
+    };
     let hr_key = hr_key_hash(&hr_id);
     if let Err(reason) = claim.bind_hr_key(&hr_key) {
         run.log(&format!("跳过岗位 {job_id}：{reason}"));
@@ -1356,7 +1876,10 @@ async fn process_one(
     }
 
     // 3) 复核 DB 历史/状态后，仅经核实才置 true。
-    verify_db_fresh(state, job_id, &company, &run.search_at, &hr_key)?;
+    if let Err(reason) = verify_db_fresh(state, job_id, &company, &run.search_at, &hr_key) {
+        run.log(&format!("跳过岗位 {job_id}：{reason}"));
+        return Ok(false);
+    }
     if run.is_stopped() {
         return Ok(false);
     }
@@ -1366,14 +1889,19 @@ async fn process_one(
         .ok_or("无法核实登录账号")?;
     let mut gate_base = build_gate_payload(&qualified, &hr_id, &run.search_at, created_at);
     // Use the public platform job identifier, never the local SQLite row number.
-    let url =
-        url::Url::parse(qualified["url"].as_str().unwrap_or("")).map_err(|_| "岗位链接无效")?;
-    let key = url
+    let Ok(url) = url::Url::parse(qualified["url"].as_str().unwrap_or("")) else {
+        run.log(&format!("跳过岗位 {job_id}：岗位链接无效"));
+        return Ok(false);
+    };
+    let Some(key) = url
         .path()
         .strip_prefix("/job_detail/")
         .and_then(|p| p.strip_suffix(".html"))
         .filter(|s| !s.is_empty() && !s.contains('/'))
-        .ok_or("岗位标识缺失")?;
+    else {
+        run.log(&format!("跳过岗位 {job_id}：岗位标识缺失"));
+        return Ok(false);
+    };
     gate_base["jobId"] = json!(key);
 
     // 4) gate manualCheck（COOLDOWN 可取消等待，最多 180 秒）。
@@ -1385,23 +1913,46 @@ async fn process_one(
         return Ok(false);
     }
 
-    // 5) 生成首招呼文本（禁止附件/回退）。
-    let text = crate::auto_candidate::draft(state, job)
-        .await
-        .map_err(|e| if e.contains("无法确认免费组") {
-            format!("岗位 {job_id} 未核实免费模型回执，未发送")
-        } else { format!("岗位 {job_id} 生成招呼语失败，已停止") })?;
-    if text.trim().is_empty() {
-        return Err("draft 返回空文本".to_string());
-    }
+    // 5) 生成首招呼文本（禁止附件/回退）；单岗草稿失败先跳过，连续失败才暂停外发。
+    let text = match crate::auto_candidate::draft(state, job).await {
+        Ok(text) if !text.trim().is_empty() => {
+            run.note_draft_healthy();
+            text
+        }
+        Ok(_) => {
+            run.note_draft_failure(job_id, "draft 返回空文本")?;
+            run.record_outcome(job_id, "DRAFT_FAILED", "生成招呼语失败：draft 返回空文本，未发送");
+            return Ok(false);
+        }
+        Err(e) => {
+            run.note_draft_failure(job_id, &e)?;
+            run.record_outcome(
+                job_id,
+                "DRAFT_FAILED",
+                &format!("生成招呼语失败（{}），未发送", safe_draft_error(&e)),
+            );
+            return Ok(false);
+        }
+    };
 
     // 6) 重读 DB 核历史及状态；同对象 manualReserve。
-    verify_db_fresh(state, job_id, &company, &run.search_at, &hr_key)?;
+    if let Err(reason) = verify_db_fresh(state, job_id, &company, &run.search_at, &hr_key) {
+        run.log(&format!("跳过岗位 {job_id}：{reason}"));
+        return Ok(false);
+    }
     if run.is_stopped() {
         return Ok(false);
     }
-    if crate::auto_candidate::qualify(state, job)? != qualified {
-        return Err("账号或岗位信息已变化，已停发".into());
+    match crate::auto_candidate::qualify(state, job) {
+        Ok(now) if now == qualified => {}
+        Ok(_) => {
+            run.log(&format!("跳过岗位 {job_id}：账号或岗位信息已变化，未发送"));
+            return Ok(false);
+        }
+        Err(reason) => {
+            run.log(&format!("跳过岗位 {job_id}：{reason}"));
+            return Ok(false);
+        }
     }
     if run.image_first {
         run.verify_image_binding(state)?;
@@ -1420,6 +1971,13 @@ async fn process_one(
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        if is_gate_skip_code(code) {
+            run.log(
+                format!("跳过岗位 {job_id}：gate manualReserve 重复或非目标 ({code}) {msg}")
+                    .trim(),
+            );
+            return Ok(false);
+        }
         return Err(format!("gate manualReserve 未通过: {code} {msg}")
             .trim()
             .to_string());
@@ -1445,7 +2003,7 @@ async fn process_one(
         "company_name": company,
         "job_title": title,
         "track_key": "A",
-        "profile_id": PROFILE_ID,
+        "profile_id": qualified["accountId"],
         "platform": "boss",
         "action": "FIRST_GREETING",
         "status": "PENDING",
@@ -1540,6 +2098,23 @@ async fn process_one(
     let send_status = verdict.status.clone();
     let image_sent = verdict.image_sent;
     let image_status = verdict.image_status;
+    if send_status != "SENT" {
+        if send_status == "RISK" {
+            run.record_outcome(
+                job_id,
+                "PLATFORM_BREAKER",
+                "发送阶段触发风控验证，已熔断，未确认送达",
+            );
+        } else if !verdict.note.is_empty() {
+            run.record_outcome(job_id, "RECEIPT_UNKNOWN", verdict.note);
+        } else {
+            run.record_outcome(
+                job_id,
+                "RECEIPT_UNKNOWN",
+                "已尝试发送但未收到平台回执，为防重复未自动补发，请打开原页核实",
+            );
+        }
+    }
 
     match send_status.as_str() {
         "SENT" => {
@@ -1551,7 +2126,7 @@ async fn process_one(
             match state.db.commit_first_greeting_sent_with_image(
                 job_id,
                 pending_log_id,
-                PROFILE_ID,
+                qualified["accountId"].as_str().unwrap_or(""),
                 &text,
                 &hr_key,
                 detail,
@@ -1560,7 +2135,8 @@ async fn process_one(
             ) {
                 Ok(_) => {
                     run.note_sent();
-                    match send_receipt(&ticket, "sent").await {
+                    run.record_outcome(job_id, "SENT", "已确认发送首招呼");
+                    match send_receipt(run, &ticket, "sent").await {
                         Ok(_) => {
                             if let Ok(mut t) = run.ticket.lock() {
                                 *t = None;
@@ -1597,6 +2173,7 @@ async fn process_one(
             }
         }
         "RISK" => {
+            trip_platform(state,"boss","VERIFICATION_REQUIRED");
             run.risk();
             mark_unknown_attempt(
                 run,
@@ -1634,8 +2211,110 @@ async fn process_one(
     }
 }
 
+fn classify_skip_outcome(reason: &str) -> &'static str {
+    let r = reason.to_lowercase();
+    if r.contains("账号") && (r.contains("不一致") || r.contains("不匹配") || r.contains("绑定") || r.contains("profile")) {
+        "PROFILE_MISMATCH"
+    } else if r.contains("历史") || r.contains("重复") || r.contains("同公司") || r.contains("已有投递") || r.contains("已有沟通") || r.contains("防重") || r.contains("duplicate") || r.contains("already") {
+        "COMPANY_DEDUP"
+    } else if r.contains("熔断") || r.contains("verification") || r.contains("auth_expired") || r.contains("风控") || r.contains("risk") || r.contains("limit") && r.contains("风控") {
+        "PLATFORM_BREAKER"
+    } else if r.contains("停用") || r.contains("未启用") || r.contains("disabled") {
+        "PLATFORM_DISABLED"
+    } else if r.contains("上限") || r.contains("limit") {
+        "DAILY_LIMIT_REACHED"
+    } else if r.contains("招呼语") || r.contains("draft") || r.contains("拟稿") || r.contains("生成招呼") {
+        "DRAFT_FAILED"
+    } else if r.contains("过滤") || r.contains("不符合") || r.contains("非目标") || r.contains("filtered") || r.contains("eligib") {
+        "FILTERED_OUT"
+    } else if r.contains("未选中") || r.contains("排入") || r.contains("上限或") {
+        "NOT_SELECTED_CAP"
+    } else {
+        "PATROL_ONLY"
+    }
+}
+
+fn derive_job_outcome(state: &crate::api::AppState, row: &Value, profile: &str) -> (&'static str, String) {
+    let id = row.get("id").and_then(Value::as_i64).unwrap_or(0);
+    let logs = state.db.list_delivery_logs_for_profile(profile, 300);
+    if let Some(log) = logs.iter().find(|l| l.get("job_id").and_then(Value::as_i64) == Some(id)) {
+        let status = log.get("status").and_then(Value::as_str).unwrap_or("");
+        match status {
+            "SENT" | "DELIVERED" => {
+                let text_sent = log.get("text_sent").and_then(Value::as_bool).unwrap_or(true);
+                let image_status = log.get("image_status").and_then(Value::as_str).unwrap_or("NONE");
+                if !text_sent || image_status == "UNKNOWN" {
+                    return (
+                        "PARTIAL",
+                        "仅部分内容确认送达，未收到完整平台回执，为防重复未自动补发，请打开原页核实"
+                            .to_string(),
+                    );
+                }
+                return ("SENT", "已确认发送首招呼".to_string());
+            }
+            "UNKNOWN" => {
+                return (
+                    "RECEIPT_UNKNOWN",
+                    "已尝试发送但未收到平台回执，为防重复未自动补发，请打开原页核实"
+                        .to_string(),
+                );
+            }
+            "PREPARED" | "PENDING" => {
+                return (
+                    "PREPARED_HANDOFF",
+                    "已打开聊天页但未收到平台发送回执，为防重复未自动补发，请打开原页核实"
+                        .to_string(),
+                );
+            }
+            "FAILED" => {
+                return ("DRAFT_FAILED", "发送失败，未确认送达，请人工核实".to_string());
+            }
+            _ => {}
+        }
+    }
+    let filter_status = row.get("filter_status").and_then(Value::as_str).unwrap_or("PASS");
+    if filter_status != "PASS" {
+        let reason = row.get("filter_reason").and_then(Value::as_str).unwrap_or("");
+        return (
+            "FILTERED_OUT",
+            if reason.trim().is_empty() {
+                "岗位未通过筛选，未发送".to_string()
+            } else {
+                format!("岗位未通过筛选（{}），未发送", reason.trim())
+            },
+        );
+    }
+    let job_status = row.get("status").and_then(Value::as_str).unwrap_or("NEW");
+    if job_status == "PREPARED" {
+        return (
+            "PREPARED_HANDOFF",
+            "已打开聊天页但未收到平台发送回执，为防重复未自动补发，请打开原页核实"
+                .to_string(),
+        );
+    }
+    (
+        "NOT_SELECTED_CAP",
+        "本轮自动打招呼已达发送上限或未排入发送队列，未发起打招呼".to_string(),
+    )
+}
+
+fn mark_remaining_not_selected(run: &Run, jobs: &[Value], start: usize) {
+    for job in jobs.iter().skip(start) {
+        if let Some(id) = extract_job_id(job) {
+            if !run.has_outcome(id) {
+                run.record_outcome(
+                    id,
+                    "NOT_SELECTED_CAP",
+                    "本轮自动打招呼已达发送上限或未排入发送队列，未发起打招呼",
+                );
+            }
+        }
+    }
+}
+
 /// 完成本轮桌面首招呼：仅处理手动本轮新插入的岗位 DB 行。
 pub async fn finish(run: &mut Run, state: &crate::api::AppState, jobs: Vec<Value>) {
+    let active_profile = state.db.active_profile_id();
     if jobs.is_empty() {
         run.log("本轮没有新插入岗位，跳过首招呼");
         run.set_zero_reason("本轮没有新插入岗位，跳过首招呼");
@@ -1649,27 +2328,205 @@ pub async fn finish(run: &mut Run, state: &crate::api::AppState, jobs: Vec<Value
         .cloned()
         .unwrap_or_default();
 
+    let allowed = state
+        .db
+        .get_setting("auto_greet_platforms")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
     let one_attempt = one_attempt_limit_active();
+    let mut boss_unavailable = false;
     for (index, job) in jobs.iter().enumerate() {
+        if run.reached_max_sends() {
+            if let Some(limit) = run.max_sends {
+                run.log(&format!(
+                    "已连续成功发送 {limit} 条，达到本轮自动首招呼上限，自动停止"
+                ));
+            }
+            mark_remaining_not_selected(run, &jobs, index);
+            break;
+        }
         if run.is_stopped() {
             run.log("已停止，不再处理后续岗位");
             run.set_zero_reason("已停止，不再处理后续岗位");
-            return;
+            mark_remaining_not_selected(run, &jobs, index);
+            break;
         }
-        match process_one(run, state, &custom_bin, job, index, &inserted_at).await {
-            Ok(_) => {
+        let Some(row) = extract_job_id(job).and_then(|id| state.db.get_job_by_id(id)) else {
+            continue;
+        };
+        let platform = row["platform"].as_str().unwrap_or("");
+        let id = row["id"].as_i64().unwrap_or(0);
+        let job_profile = row
+            .get("account_profile_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !job_profile.is_empty() && job_profile != active_profile {
+            run.record(platform, "PROFILE_MISMATCH", id, "");
+            run.record_outcome(
+                id,
+                "PROFILE_MISMATCH",
+                &format!("岗位归属账号 {job_profile} 与当前账号 {active_profile} 不一致，未发送"),
+            );
+            continue;
+        }
+        if platform == "boss" && boss_unavailable {
+            run.record(platform, "SKIPPED_BREAKER", id, "");
+            run.record_outcome(
+                id,
+                "PLATFORM_BREAKER",
+                "BOSS 连续预检/拟稿失败，本轮暂停该渠道，未发送",
+            );
+            continue;
+        }
+        if !allowed.iter().any(|p| p == platform)
+            || !state
+                .db
+                .get_platform_sync_states()
+                .iter()
+                .any(|s| s["platform"] == platform && s["enabled"] == true)
+        {
+            run.record(platform, "DISABLED", id, "");
+            run.record_outcome(id, "PLATFORM_DISABLED", "平台未启用或不在自动打招呼平台列表，未发送");
+            continue;
+        }
+        if state
+            .db
+            .get_platform_sync_states()
+            .iter()
+            .any(|s| s["platform"] == platform && s["breaker_active"] == true)
+        {
+            run.record(platform, "SKIPPED_BREAKER", id, "");
+            run.record_outcome(id, "PLATFORM_BREAKER", "平台今日防封熔断生效中，未发送");
+            continue;
+        }
+        let profile = active_profile.clone();
+        let count = state
+            .db
+            .count_today_deliveries_by_platform(&profile)
+            .get(platform)
+            .copied()
+            .unwrap_or(0);
+        if count
+            >= state
+                .db
+                .get_platform_daily_limits()
+                .get(platform)
+                .copied()
+                .unwrap_or(0)
+        {
+            run.record(platform, "LIMIT", id, "");
+            run.record_outcome(id, "DAILY_LIMIT_REACHED", "平台今日发送额度已达上限，未发送");
+            continue;
+        }
+        let before = run.sent_count();
+        let result = process_one(run, state, &custom_bin, job, index, &inserted_at).await;
+        if !run.has_outcome(id) {
+            let (code, reason) = derive_job_outcome(state, &row, &profile);
+            let last_log = status()["logs"]
+                .as_array()
+                .and_then(|logs| {
+                    logs.iter().rev().find_map(|v| {
+                        let line = v.as_str().unwrap_or("");
+                        (line.contains(&format!("岗位 {id}")) || line.contains(&format!("岗位 id={id}")))
+                            .then(|| line.to_string())
+                    })
+                })
+                .unwrap_or_default();
+            let (final_code, final_reason) = if last_log.contains("生成招呼语失败") {
+                ("DRAFT_FAILED", last_log)
+            } else if last_log.contains("熔断") || last_log.contains("风控") {
+                ("PLATFORM_BREAKER", last_log)
+            } else if last_log.contains("历史") || last_log.contains("重复") || last_log.contains("同公司") {
+                ("COMPANY_DEDUP", last_log)
+            } else if !last_log.is_empty() && code == "NOT_SELECTED_CAP" {
+                (classify_skip_outcome(&last_log), last_log)
+            } else {
+                (code, reason)
+            };
+            run.record_outcome(id, final_code, &final_reason);
+        }
+        if platform == "boss"
+            && result.is_err()
+            && (run
+                .consecutive_probe_failures
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= MAX_CONSECUTIVE_PROBE_FAILURES
+                || run
+                    .consecutive_draft_failures
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    >= MAX_CONSECUTIVE_DRAFT_FAILURES)
+        {
+            boss_unavailable = true;
+            run.record(platform, "PREPARED_HANDOFF", id, "");
+            run.log("BOSS 只读预检或拟稿连续失败，暂停该渠道，继续其他平台");
+            continue;
+        }
+        let recorded = status()["platformResults"][platform]["receipts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["jobId"] == id));
+        if !recorded {
+            run.record(
+                platform,
+                if run.sent_count() > before {
+                    "SENT"
+                } else if result.is_err() {
+                    "STOPPED"
+                } else {
+                    "SKIPPED"
+                },
+                id,
+                "",
+            );
+        } else {
+            run.publish();
+        }
+        match result {
+            Ok(true) => {
+                if run.reached_max_sends() {
+                    if let Some(limit) = run.max_sends {
+                        run.log(&format!(
+                            "已连续成功发送 {limit} 条，达到本轮自动首招呼上限，自动停止"
+                        ));
+                    }
+                    mark_remaining_not_selected(run, &jobs, index + 1);
+                    break;
+                }
                 if one_attempt && run.one_attempt_spent.load(std::sync::atomic::Ordering::SeqCst) {
                     run.log("单岗验收限制：已有 1 个岗位到达 manualReserve，不再处理后续岗位");
-                    return;
+                    mark_remaining_not_selected(run, &jobs, index + 1);
+                    break;
+                }
+            }
+            Ok(false) => {
+                if one_attempt && run.one_attempt_spent.load(std::sync::atomic::Ordering::SeqCst) {
+                    run.log("单岗验收限制：已有 1 个岗位到达 manualReserve，不再处理后续岗位");
+                    mark_remaining_not_selected(run, &jobs, index + 1);
+                    break;
                 }
             }
             Err(reason) => {
                 run.log(&format!("停止: {reason}"));
                 run.set_zero_reason(&format!("停止: {reason}"));
                 run.request_stop(&reason);
-                return;
+                mark_remaining_not_selected(run, &jobs, index + 1);
+                break;
             }
         }
+    }
+    // Ensure every batch job has an explicit outcome row.
+    for job in &jobs {
+        if let Some(id) = extract_job_id(job) {
+            if !run.has_outcome(id) {
+                let row = state.db.get_job_by_id(id).unwrap_or_else(|| job.clone());
+                let (code, reason) = derive_job_outcome(state, &row, &active_profile);
+                run.record_outcome(id, code, &reason);
+            }
+        }
+    }
+    if let Some(run_id) = run.patrol_run_id() {
+        let _ = state
+            .db
+            .insert_patrol_outcomes(run_id, &active_profile, &run.outcomes());
     }
     run.log("本轮首招呼流程结束");
 }
@@ -1677,6 +2534,10 @@ pub async fn finish(run: &mut Run, state: &crate::api::AppState, jobs: Vec<Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Tests that exercise the process-global auto-greet run state must not
+    // overlap each other when the test harness runs in parallel.
+    static GLOBAL_RUN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn one_attempt_env_and_skip_reason_are_strict() {
@@ -1779,7 +2640,8 @@ mod tests {
             "auto-greet-space-1",
         );
         assert_eq!(args["mode"], "probe");
-        assert_eq!(args["profileId"], "Profile 1");
+        assert_eq!(args["profileId"], work["accountId"]);
+        assert_eq!(build_gate_payload(&work, "hr", "search", "insert")["profileId"], work["accountId"]);
         assert_eq!(args["space"], "auto-greet-space-1");
         assert_eq!(args["stopFile"], "C:/tmp/stop.flag");
         assert!(args.get("attachments").is_none());
@@ -1846,6 +2708,7 @@ mod tests {
 
     #[test]
     fn run_is_single_instance_and_stop_writes_file() {
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let run = begin().unwrap();
         assert!(begin().is_err());
         run.log("hello");
@@ -1904,6 +2767,55 @@ mod tests {
             std::sync::Arc::new(crate::api::NoopEventSink),
         ));
         (dir, state)
+    }
+
+    #[tokio::test]
+    async fn v2_shared_snapshot_and_platform_breaker_do_not_stop_other_channels() {
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, state) = temp_state("native-state");
+        let mut run = begin_with_options(&state, false, Some(3)).unwrap();
+        let path = dir.join("auto-greet-status.json");
+        let snapshot = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(snapshot()["running"], true);
+        trip_platform(&state, "liepin", "AUTH_EXPIRED");
+        trip_platform(&state, "liepin", "AUTH_EXPIRED");
+        assert_eq!(state.db.list_sync_events(10).len(), 1);
+        let mut rows = Vec::new();
+        for p in ["liepin", "job51"] {
+            let (id, _) = state
+                .db
+                .upsert_job(&json!({"company_name":format!("虚构{p}"),"external_id":p,
+                "platform":p,"job_title":"测试占位","filter_status":"FILTERED"}))
+                .unwrap();
+            rows.push(state.db.get_job_by_id(id).unwrap());
+        }
+        finish(&mut run, &state, rows).await;
+        let s = snapshot();
+        assert_eq!(s["platformResults"]["liepin"]["status"], "SKIPPED_BREAKER");
+        run.record("liepin","AUTH_EXPIRED",12,"");
+        run.record("liepin","SKIPPED_BREAKER",13,"");
+        assert_eq!(snapshot()["platformResults"]["liepin"]["status"],"AUTH_EXPIRED");
+        run.record("job51","PREPARED_HANDOFF",14,"offline-space");
+        run.record("job51","SKIPPED",15,"");
+        let handoff = snapshot()["platformResults"]["job51"]["receipts"].clone();
+        assert!(handoff.as_array().unwrap().iter().any(|r| r["recovery"]["taskSpaceId"]=="offline-space"));
+        assert_eq!(s["platformResults"]["job51"]["counts"]["SKIPPED"], 1);
+        assert_eq!(s["sentCount"], 0);
+        assert!(!run.is_stopped());
+        drop(run);
+        assert_eq!(snapshot()["running"], false);
+        // Both requested channels are unavailable. No keywords or browser are needed.
+        state.db.set_setting("auto_greet_platforms",r#"["liepin"]"#).unwrap();
+        state.mark_desktop_mode();
+        let report = crate::api::run_daily_patrol(&state,
+            &json!({"autoGreet":true,"platforms":["liepin","job51"]})).await.unwrap();
+        assert_eq!(report["status"],"SKIPPED");
+        let stats = &report["autoGreet"]["platformResults"];
+        assert_eq!(stats["liepin"]["recovery"]["action"],"open_external");
+        assert_eq!(stats["job51"]["status"],"DISABLED");
+        assert_eq!(report["autoGreet"]["sentCount"],0);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn seed_test_job(db: &crate::db::Database, ext: &str) -> i64 {
@@ -2063,7 +2975,8 @@ mod tests {
         assert_eq!(res["job_id"], json!(id2));
         let job2 = state.db.get_job_by_id(id2).unwrap();
         assert_eq!(job2["status"], "DELIVERED");
-        assert_eq!(job2["platform_stage"], "已沟通");
+        assert_eq!(job2["platform_stage"], "仅沟通");
+        assert_eq!(job2["platform_stage_key"],"CHATTING");
         assert_eq!(job2["boss_stage"], "CHATTING");
         assert_eq!(job2["assigned_profile_id"], PROFILE_ID);
         let logs = state.db.list_delivery_logs(50);
@@ -2150,16 +3063,17 @@ mod tests {
 
     #[test]
     fn image_first_binds_current_uploaded_png_or_jpeg_and_cleans_private_snapshot() {
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, state) = temp_state("image-bind");
         assert!(read_current_resume_image(&state).is_err());
         assert!(begin_with_image_first(&state, true).is_err());
 
         let png_bytes = b"\x89PNG\r\n\x1a\nfictional-png-content";
-        let asset_png = state.db.resume_assets_dir.join("resume-image.png");
+        let asset_png = state.db.resume_dir(true).unwrap().join("resume-image.png");
         fs::write(&asset_png, png_bytes).unwrap();
         state
             .db
-            .save_resume_image_meta("虚构简历.png", "resume-image.png", png_bytes.len() as u64, 1, 1);
+            .save_resume_image_meta("虚构简历.png", "resume-image.png", png_bytes.len() as u64, 1, 1).unwrap();
 
         {
             let run = begin_with_image_first(&state, true).unwrap();
@@ -2200,7 +3114,7 @@ mod tests {
         assert!(read_current_resume_image(&state).is_err());
 
         let jpg_bytes = &[0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02];
-        let asset_jpg = state.db.resume_assets_dir.join("resume-image.jpg");
+        let asset_jpg = state.db.resume_dir(true).unwrap().join("resume-image.jpg");
         fs::write(&asset_jpg, jpg_bytes).unwrap();
         let _ = state
             .db
@@ -2465,5 +3379,241 @@ mod tests {
 
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_skip_codes_include_salary_not_intersect_only_for_job_skips() {
+        for code in [
+            "DUPLICATE",
+            "JOB_EXCLUDED",
+            "JOB_NOT_ALLOWED",
+            "SALARY_INVALID",
+            "SALARY_OUT_OF_RANGE",
+            "SALARY_NOT_INTERSECT",
+            "CITY_NOT_ALLOWED",
+        ] {
+            assert!(is_gate_skip_code(code), "{code}");
+        }
+        for code in [
+            "PENDING",
+            "RISK_STOPPED",
+            "PRECONDITIONS_NOT_MET",
+            "SEARCH_AT_INVALID",
+            "INSERTED_AT_INVALID",
+            "GATE_BUSY",
+            "",
+        ] {
+            assert!(!is_gate_skip_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn safe_draft_error_is_single_line_redacted_and_truncated() {
+        let raw = format!(
+            "line1\nline2\tBearer abc.def.ghi api_key=secret-value token: tok-123 sk-live-456 {}",
+            "长".repeat(220)
+        );
+        let safe = safe_draft_error(&raw);
+        assert!(!safe.contains('\n'));
+        assert!(!safe.contains('\r'));
+        assert!(!safe.contains('\t'));
+        assert!(safe.contains("Bearer ***"), "{safe}");
+        assert!(safe.contains("api_key=***"), "{safe}");
+        assert!(safe.contains("token=***"), "{safe}");
+        assert!(!safe.contains("abc.def.ghi"), "{safe}");
+        assert!(!safe.contains("secret-value"), "{safe}");
+        assert!(!safe.contains("tok-123"), "{safe}");
+        assert!(!safe.contains("sk-live-456"), "{safe}");
+        assert!(safe.contains("sk-***"), "{safe}");
+        assert!(safe.chars().count() <= 120, "{}", safe.chars().count());
+        assert!(safe.ends_with('…'));
+        assert_eq!(safe_draft_error("  short\nerror  "), "short error");
+    }
+
+    #[test]
+    fn draft_failure_skips_first_job_and_stops_on_consecutive_failure() {
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let run = begin().unwrap();
+        run.note_draft_failure(101, "draft_preview 失败\nsk-secret-value").unwrap();
+        let st = status();
+        let logs = st["logs"].as_array().unwrap();
+        let last = logs.last().unwrap().as_str().unwrap();
+        assert!(last.starts_with("跳过岗位 101：生成招呼语失败"), "{last}");
+        assert!(last.contains("sk-***"), "{last}");
+        assert!(!last.contains("sk-secret-value"), "{last}");
+        assert!(!last.contains('\n'), "{last}");
+        assert_eq!(st["running"], true);
+        assert_eq!(st["stopped"], false);
+
+        let err = run.note_draft_failure(102, "draft_preview 执行超时").unwrap_err();
+        assert!(err.contains("连续 2 个岗位生成招呼语失败"), "{err}");
+        drop(run);
+    }
+
+    #[test]
+    fn script_resolver_finds_gate_and_copy_without_hardcoded_old_directory() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for name in ["offer-gate.mjs", "offer-copy.mjs"] {
+            let found = resolve_script_path_from(name, None, None, None, None, None, manifest)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(found.is_file(), "{name}: {}", found.display());
+            assert!(found.ends_with(Path::new("scripts").join(name)));
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "offerrouter-script-resolve-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let app_dir = root.join("installed-app");
+        let scripts_dir = app_dir.join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let gate = scripts_dir.join("offer-gate.mjs");
+        std::fs::write(&gate, "// fixture").unwrap();
+        let found = resolve_script_path_from(
+            "offer-gate.mjs",
+            None,
+            None,
+            None,
+            Some(&app_dir.join("OfferRouter.exe")),
+            None,
+            &root.join("missing-manifest"),
+        )
+        .unwrap();
+        assert_eq!(found, gate);
+
+        let resources_scripts = app_dir.join("resources").join("scripts");
+        std::fs::create_dir_all(&resources_scripts).unwrap();
+        let copy = resources_scripts.join("offer-copy.mjs");
+        std::fs::write(&copy, "// fixture").unwrap();
+        let found = resolve_script_path_from(
+            "offer-copy.mjs",
+            None,
+            None,
+            None,
+            Some(&app_dir.join("OfferRouter.exe")),
+            None,
+            &root.join("missing-manifest"),
+        )
+        .unwrap();
+        assert_eq!(found, copy);
+
+        let err = resolve_script_path_from(
+            "offer-gate.mjs",
+            Some(root.join("missing.mjs").to_string_lossy().as_ref()),
+            None,
+            None,
+            Some(&app_dir.join("OfferRouter.exe")),
+            None,
+            &root.join("missing-manifest"),
+        )
+        .unwrap_err();
+        assert!(err.contains("OFFERROUTER_GATE_SCRIPT"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn patrol_gate_ignores_other_platform_breaker_and_errors_for_boss_auto_greet() {
+        use crate::api::evaluate_patrol_auto_greet_gate;
+        let ok = json!({
+            "boss": { "status": "OK" },
+            "job51": { "status": "SKIPPED_BREAKER" },
+            "zhaopin": { "status": "ERROR" }
+        });
+        let gate = evaluate_patrol_auto_greet_gate("OK", ok.as_object());
+        assert!(!gate.risk);
+        assert!(gate.boss_ready);
+        assert_eq!(gate.failures, vec!["zhaopin:ERROR".to_string()]);
+
+        let boss_failed = json!({ "boss": { "status": "FAILED" }, "job51": { "status": "SKIPPED_BREAKER" } });
+        let gate = evaluate_patrol_auto_greet_gate("OK", boss_failed.as_object());
+        assert!(!gate.risk);
+        assert!(!gate.boss_ready);
+        assert_eq!(gate.failures, vec!["boss:FAILED".to_string()]);
+
+        let verify_other = json!({ "boss": { "status": "OK" }, "job51": { "status": "VERIFICATION_REQUIRED" } });
+        let gate = evaluate_patrol_auto_greet_gate("OK", verify_other.as_object());
+        assert!(!gate.risk);
+        assert!(gate.boss_ready);
+
+        let auth_expired = json!({ "boss": { "status": "OK" }, "zhaopin": { "status": "AUTH_EXPIRED" } });
+        let gate = evaluate_patrol_auto_greet_gate("OK", auth_expired.as_object());
+        assert!(!gate.risk);
+
+        let top_risk = json!({ "boss": { "status": "OK" } });
+        assert!(evaluate_patrol_auto_greet_gate("VERIFICATION_REQUIRED", top_risk.as_object()).risk);
+        assert!(evaluate_patrol_auto_greet_gate("AUTH_EXPIRED", top_risk.as_object()).risk);
+
+        let no_boss = json!({ "zhaopin": { "status": "SKIPPED_BREAKER" } });
+        let gate = evaluate_patrol_auto_greet_gate("OK", no_boss.as_object());
+        assert!(!gate.risk);
+        assert!(gate.boss_ready);
+        assert!(gate.failures.is_empty());
+
+        let missing = evaluate_patrol_auto_greet_gate("OK", None);
+        assert!(!missing.risk);
+        assert!(!missing.boss_ready);
+    }
+
+    #[test]
+    fn max_sends_env_merge_and_reached_limit() {
+        assert_eq!(resolve_max_sends(Some(20), None), Some(20));
+        assert_eq!(resolve_max_sends(Some(20), Some("12")), Some(12));
+        assert_eq!(resolve_max_sends(Some(8), Some("12")), Some(8));
+        assert_eq!(resolve_max_sends(None, Some("20")), Some(20));
+        assert_eq!(resolve_max_sends(Some(20), Some("0")), Some(20));
+        assert_eq!(resolve_max_sends(Some(20), Some("51")), Some(20));
+        assert_eq!(resolve_max_sends(Some(20), Some("abc")), Some(20));
+        assert_eq!(resolve_max_sends(None, Some(" 7 ")), Some(7));
+        assert_eq!(resolve_max_sends(Some(100), None), Some(50));
+        assert_eq!(crate::api::parse_auto_greet_max(Some(&json!(20))), Some(20));
+        assert_eq!(crate::api::parse_auto_greet_max(Some(&json!("20"))), Some(20));
+        assert_eq!(crate::api::parse_auto_greet_max(Some(&json!(99))), Some(50));
+        assert_eq!(crate::api::parse_auto_greet_max(Some(&json!(0))), None);
+        assert_eq!(crate::api::parse_auto_greet_max(Some(&json!(-3))), None);
+        assert_eq!(crate::api::parse_auto_greet_max(None), None);
+
+        let (dir, state) = temp_state("max-sends");
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("OFFERROUTER_AUTO_GREET_MAX_SENDS", "12");
+        let run = begin_with_options(&state, false, Some(20)).unwrap();
+        assert_eq!(run.max_sends, Some(12));
+        assert_eq!(status()["maxSends"], json!(12));
+        drop(run);
+        std::env::remove_var("OFFERROUTER_AUTO_GREET_MAX_SENDS");
+
+        let run = begin_with_options(&state, false, Some(2)).unwrap();
+        assert_eq!(run.max_sends, Some(2));
+        assert!(!run.reached_max_sends());
+        run.note_sent();
+        assert!(!run.reached_max_sends());
+        run.note_sent();
+        assert!(run.reached_max_sends());
+        assert_eq!(status()["maxSends"], json!(2));
+        run.log("已连续成功发送 2 条，达到本轮自动首招呼上限，自动停止");
+        assert!(status()["zeroSendReason"].is_null());
+        drop(run);
+
+        let compat = begin().unwrap();
+        assert_eq!(compat.max_sends, None);
+        assert_eq!(status()["maxSends"], Value::Null);
+        assert!(!compat.reached_max_sends());
+        drop(compat);
+
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cooldown_boundary_buffer_allows_final_short_wait() {
+        assert_eq!(cooldown_wait_secs(&json!({"details":{"waitSeconds":200}})), 180);
+        assert_eq!(cooldown_sleep_secs(180, 0).unwrap(), 181);
+        assert_eq!(cooldown_sleep_secs(1, 181).unwrap(), 2);
+        assert_eq!(cooldown_sleep_secs(180, 181).unwrap(), 19);
+        assert_eq!(cooldown_sleep_secs(180, 199).unwrap(), 1);
+        let err = cooldown_sleep_secs(1, 200).unwrap_err();
+        assert!(err.contains("200"), "{err}");
+        assert!(cooldown_sleep_secs(180, 250).is_err());
     }
 }

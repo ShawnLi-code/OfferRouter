@@ -442,7 +442,7 @@ fn test_quick_greetings_scheduler_and_freshness_helpers() {
     assert!(crate::is_within_reply_active_hours("09:00-21:30", nine));
     assert!(!crate::is_within_reply_active_hours("09:00-21:30", late));
     assert!(crate::is_within_reply_active_hours("22:00-06:00", late));
-    assert_eq!(crate::reply_sync_interval_minutes("1"), 5);
+    assert_eq!(crate::reply_sync_interval_minutes("1"), 2);
     assert_eq!(crate::reply_sync_interval_minutes("15"), 15);
 
     let now = chrono::Utc::now();
@@ -582,7 +582,7 @@ fn test_settings_contract_and_ai_enrich_requires_llm() {
         assert_eq!(init.body["settings"]["user_quick_greetings"], "[]");
         assert_eq!(init.body["settings"]["commute_mode"], "transit");
         assert_eq!(init.body["settings"]["reply_sync_enabled"], "false");
-        assert_eq!(init.body["settings"]["reply_sync_interval_min"], "15");
+        assert_eq!(init.body["settings"]["reply_sync_interval_min"], "5");
         assert_eq!(init.body["settings"]["reply_sync_mode"], "incremental");
         assert_eq!(init.body["settings"]["reply_sync_active_hours"], "09:00-21:30");
         assert_eq!(init.body["settings"]["auto_ai_enrich_on_scrape"], "false");
@@ -612,7 +612,7 @@ fn test_settings_contract_and_ai_enrich_requires_llm() {
         assert_eq!(saved.body["state"]["settings"]["commute_mode"], "drive");
         assert_eq!(
             saved.body["state"]["settings"]["reply_sync_interval_min"],
-            "5"
+            "2"
         );
         assert_eq!(saved.body["state"]["settings"]["reply_sync_mode"], "full");
         assert_eq!(
@@ -2446,6 +2446,103 @@ fn test_amap_commute_parsers_and_decoupled_ai_scopes() {
 }
 
 #[test]
+fn native_delivery_resolves_desktop_templates_without_reviving_cleared_text() {
+    use crate::api::native_delivery_args;
+    for platform in ["zhaopin", "liepin", "job51", "nowcoder"] {
+        let job = json!({
+            "platform":platform, "company_name":"虚构甲公司", "job_title":"测试岗",
+            "custom_greeting":"岗位草稿", "match":{"greeting_templates":[
+                {"key":"first","text":"首条模板"}, {"key":"brief","text":"简短模板"}
+            ]}
+        });
+        for (body, expected) in [
+            (json!({"templateStyle":"brief"}), "简短模板"),
+            (json!({"templateStyle":"auto"}), "岗位草稿"),
+            (json!({"templateStyle":"brief","greetingText":" 手写 "}), "手写"),
+            (json!({"greetingText":"   ","templateStyle":"brief"}), "简短模板"),
+            (json!({"greetingText":""}), ""),
+            (json!({"templateStyle":"  "}), ""),
+            (json!({}), ""),
+        ] {
+            let args = native_delivery_args(&job, &body, "Demo", true, true);
+            assert_eq!(args["greetingText"], expected);
+            let bind = platform != "zhaopin" && !expected.is_empty();
+            assert_eq!(args["strictBatch"], bind);
+            assert_eq!(args["bindDesktop"], bind);
+            if bind {
+                assert_eq!(args["batchTarget"]["greetingText"], expected);
+                assert_eq!(args["batchTarget"]["job_title"], job["job_title"]);
+                assert_eq!(args["batchTarget"]["company_name"], job["company_name"]);
+            } else {
+                assert!(args["batchTarget"].is_null());
+            }
+        }
+        let plan = json!({"batchTarget":{"greetingText":"已确认文案","id":1},
+            "chatGuard":{"accountId":"demo","resumeId":"demo-r"},"greetingText":"已确认文案"});
+        let args = native_delivery_args(&job, &plan, "Demo", true, false);
+        assert_eq!(args["batchTarget"], plan["batchTarget"]);
+        assert_eq!(args["chatGuard"], plan["chatGuard"]);
+        assert_eq!(args["strictBatch"], true);
+        assert_eq!(args["bindDesktop"], false);
+        let prefill = native_delivery_args(&job, &json!({"templateStyle":"brief"}), "Demo", false, true);
+        assert_eq!(prefill["bindDesktop"], false);
+    }
+}
+
+#[tokio::test]
+async fn native_delivery_unknown_is_locked_and_distinct_from_handoff() {
+    use crate::api::{native_delivery_args, record_native_delivery};
+    let tmp = make_temp_dir("native_receipts");
+    let db = Arc::new(Database::open_in_dir(&tmp).unwrap());
+    let state = Arc::new(AppState::new(db.clone(), Arc::new(NoopEventSink)));
+    state.mark_desktop_mode();
+    let (empty, _) = db.upsert_job(&json!({
+        "platform":"liepin", "company_name":"虚构无模板企业", "job_title":"测试岗"
+    })).unwrap();
+    let missing = dispatch(state.clone(), "POST", &format!("/api/jobs/{empty}/deliver"),
+        r#"{"templateStyle":"auto","autoSend":true}"#).await;
+    assert_eq!(missing.status, 400);
+    assert!(db.list_delivery_logs(1).is_empty());
+    assert_eq!(db.get_job_by_id(empty).unwrap()["status"], "NEW");
+    for (status, applied, sent, expected, action) in [
+        ("UNKNOWN", false, false, "UNKNOWN", "ZHAOPIN_APPLY"),
+        ("PREPARED_HANDOFF", false, false, "PREPARED", "PREFILL_HANDOFF"),
+        ("SENT", true, true, "DELIVERED", "ZHAOPIN_APPLY"),
+        ("UNKNOWN_TEXT", true, false, "DELIVERED", "ZHAOPIN_APPLY"),
+    ] {
+        let (id, _) = db.upsert_job(&json!({
+            "external_id":status, "platform":"zhaopin", "company_name":format!("虚构企业{status}"),
+            "job_title":"离线测试", "custom_greeting":"自动模板原文",
+        })).unwrap();
+        let job = db.get_job_by_id(id).unwrap();
+        let args = native_delivery_args(&job, &json!({"templateStyle":"auto"}), "Profile 1", status != "PREPARED_HANDOFF", true);
+        let receipt = json!({"status":status,"submitted":status!="PREPARED_HANDOFF",
+            "applied":applied,"textSent":sent,"message":"模拟平台回执"});
+        record_native_delivery(&db, &job, &args, "ZHAOPIN_APPLY", &receipt).unwrap();
+        let log = db.list_delivery_logs(1).pop().unwrap();
+        assert_eq!(log["status"], expected);
+        assert_eq!(log["action"], action);
+        assert_eq!(log["text_sent"], sent);
+        assert_eq!(log["greeting_text"], if sent { "自动模板原文" } else { "" });
+        assert_eq!(db.get_job_by_id(id).unwrap()["status"], if applied { "DELIVERED" } else { "PREPARED" });
+        if status == "UNKNOWN" {
+            assert!(log["detail"].as_str().unwrap().contains("人工核实，禁止重复投递"));
+            let wrong = dispatch(state.clone(), "POST", &format!("/api/jobs/{id}/deliver"), r#"{"profileId":"Demo"}"#).await;
+            assert_eq!(wrong.status, 403);
+            let retry = dispatch(state.clone(), "POST", &format!("/api/jobs/{id}/deliver"), r#"{"profileId":"Profile 1"}"#).await;
+            assert_eq!(retry.status, 409);
+            assert_eq!(retry.body["code"], "UNKNOWN_RECEIPT_PENDING");
+            assert_eq!(db.list_delivery_logs(2).len(), 1);
+        } else {
+            assert_eq!(log["detail"], "模拟平台回执");
+        }
+    }
+    drop(state);
+    drop(db);
+    fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn test_sync_logs_do_not_consume_daily_delivery_quota() {
     let tmp = std::env::temp_dir().join(format!(
         "offerrouter_quota_sync_{}",
@@ -2661,7 +2758,8 @@ fn test_slot_manager_semaphore_cap_and_cancel_epoch() {
                 slots_q.acquire_slot("job51:queued", "queued", "PATROL").await.unwrap();
             (lease_opt.is_none(), cancelled)
         });
-        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         slots.abort_all();
         drop(hold1);
         drop(hold2);
@@ -2898,4 +2996,109 @@ fn full_search_payload_and_sections_survive_reopen() {
     assert_eq!(j["work_address"], "甲路");
     drop(state);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+
+#[tokio::test]
+async fn v2_monitor_onboarding_and_native_application_transactions() {
+    let dir = make_temp_dir("m2-monitor");
+    let state = Arc::new(AppState::new(
+        Arc::new(Database::open_in_dir(&dir).unwrap()),
+        Arc::new(NoopEventSink),
+    ));
+    let db = &state.db;
+    let request =
+        |m: &'static str, path: &'static str, body: &'static str| dispatch(state.clone(), m, path, body);
+    let status = request("GET", "/api/monitor/status", "").await.body;
+    assert_eq!(status["reply_sync_interval_min"], 5);
+    assert_eq!(status["reply_sync_platforms"].as_array().unwrap().len(), 6);
+    assert_eq!(status["enabled"], false);
+    let saved=request("POST","/api/settings",r#"{"reply_sync_interval_min":1,"reply_sync_platforms":["liepin","job51","liepin"],"reply_sync_active_hours":"00:00-23:59"}"#).await;
+    assert_eq!(saved.status, 200);
+    assert_eq!(
+        request(
+            "POST",
+            "/api/settings",
+            r#"{"reply_sync_active_hours":"24:01-25:00"}"#
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        request(
+            "POST",
+            "/api/settings",
+            r#"{"auto_greet_platforms":["email163"]}"#
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(crate::reply_sync_interval_minutes("61"), 60);
+    assert!(crate::is_within_reply_active_hours(
+        "00:00-23:59",
+        chrono::NaiveTime::from_hms_opt(23, 59, 59).unwrap()
+    ));
+    db.set_setting(
+        "last_reply_sync_at",
+        &(chrono::Utc::now() - chrono::Duration::minutes(4)).to_rfc3339(),
+    )
+    .unwrap();
+    let status = request("POST", "/api/monitor/toggle", r#"{"paused":true,"enabled":true}"#)
+        .await
+        .body;
+    assert_eq!(status["catch_up_due"], true);
+    assert_eq!(status["reply_sync_interval_min"], 2);
+    assert_eq!(status["eligible_platforms"], json!(["liepin", "job51"]));
+    assert!(crate::monitor::is_paused());
+    assert_eq!(
+        request("POST", "/api/monitor/toggle", r#"{"paused":false}"#)
+            .await
+            .body["paused"],
+        false
+    );
+    assert!(!crate::monitor::is_paused());
+    db.set_setting("email_notify_enabled", "false").unwrap();
+    let onboarding = request("GET", "/api/onboarding/status", "").await.body;
+    assert_eq!(onboarding["resume"]["ready"], false);
+    assert_eq!(onboarding["readiness"]["ai"], false);
+    assert_eq!(onboarding["readiness"]["email"], false);
+    assert_eq!(
+        request("GET", "/api/platforms/meta", "").await.body["platforms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        8
+    );
+    for i in 0..3 {
+        let (id, _) = db
+            .upsert_job(
+                &json!({"company_name":format!("虚构墨竹{i}"),"job_title":"产品经理",
+            "platform":"liepin","external_id":format!("liepin:{i}")}),
+            )
+            .unwrap();
+        let log = db
+            .insert_delivery_log(
+                &json!({"platform":"liepin","action":"AUTO_APPLY","job_id":id,"status":"PENDING"}),
+            )
+            .unwrap();
+        let (code, next) = [
+            ("PREPARED_HANDOFF", "PREPARED"),
+            ("UNKNOWN", "NEW"),
+            ("SENT", "DELIVERED"),
+        ][i];
+        db.finish_native_apply(id, log, "liepin", code, "demo").unwrap();
+        assert_eq!(db.get_job_by_id(id).unwrap()["status"], next);
+        assert!(db.finish_native_apply(id, log, "liepin", "SENT", "").is_err());
+        if code == "PREPARED_HANDOFF" {
+            assert!(db.find_greeting_conflict(id, "", "", true).is_none());
+        } else {
+            let conflict = db.find_greeting_conflict(id, "", "", true).unwrap();
+            assert_eq!(conflict["status"], code);
+            assert!(conflict.get("conflict_kind").is_some());
+        }
+    }
+    drop(state);
+    fs::remove_dir_all(dir).unwrap();
 }

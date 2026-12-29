@@ -813,7 +813,7 @@ fn full_chat_stays_local_and_dynamic_text_is_sanitized() {
 }
 
 #[test]
-fn failed_send_is_recorded_and_not_retried_automatically() {
+fn failed_send_retries_with_exponential_backoff_then_dead_letters() {
     let tmp = TempDir::new("failure");
     let db = Database::open_in_dir(tmp.path()).unwrap();
     init_engine(&db);
@@ -834,28 +834,67 @@ fn failed_send_is_recorded_and_not_retried_automatically() {
         Some(job),
         "boss",
     );
-    let mut attempts = 0usize;
+    let attempts = std::sync::atomic::AtomicUsize::new(0usize);
     {
         let mut sender = |_subject: &str, _body: &str| -> Result<(), String> {
-            attempts += 1;
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Err("AUTH_FAILED".to_string())
         };
         let r = tick_with_sender(&db, at(2026, 12, 24, 10, 0), &[], &mut sender).unwrap();
         assert_eq!(r.failed, 1);
     }
-    assert_eq!(attempts, 1);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     let status = read_state_status(&db);
-    assert_eq!(status["last_status"].as_str(), Some("FAILED"));
     assert_eq!(status["last_error"].as_str(), Some("AUTH_FAILED"));
+    assert_eq!(status["recent"][0]["retry_count"].as_i64(), Some(1));
+    assert_eq!(status["recent"][0]["max_retries"].as_i64(), Some(3));
+    assert!(!status["recent"][0]["next_retry_at"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
 
     {
         let mut sender = |_subject: &str, _body: &str| -> Result<(), String> {
-            attempts += 1;
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         };
-        let r = tick_with_sender(&db, at(2026, 12, 24, 10, 5), &[], &mut sender).unwrap();
+        // 1 minute later: still inside 2-minute backoff, must not retry.
+        let r = tick_with_sender(&db, at(2026, 12, 24, 10, 1), &[], &mut sender).unwrap();
+        assert_eq!(r.sent, 0);
+        assert_eq!(r.failed, 0);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1, "backoff must suppress early retry");
+    }
+    // 2-minute retry -> fail -> next retry 10 minutes later (10:12).
+    {
+        let mut sender = |_subject: &str, _body: &str| -> Result<(), String> {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("AUTH_FAILED".to_string())
+        };
+        tick_with_sender(&db, at(2026, 12, 24, 10, 2), &[], &mut sender).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(read_state_status(&db)["recent"][0]["retry_count"].as_i64(), Some(2));
+        tick_with_sender(&db, at(2026, 12, 24, 10, 11), &[], &mut sender).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2, "10-minute backoff must suppress early retry");
+        // 10-minute retry -> fail -> next retry 30 minutes later (10:42).
+        tick_with_sender(&db, at(2026, 12, 24, 10, 12), &[], &mut sender).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(read_state_status(&db)["recent"][0]["retry_count"].as_i64(), Some(3));
+        tick_with_sender(&db, at(2026, 12, 24, 10, 41), &[], &mut sender).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3, "30-minute backoff must suppress early retry");
+        // 30-minute retry -> still failing -> DEAD_LETTER (max_retries=3 retries used).
+        tick_with_sender(&db, at(2026, 12, 24, 10, 42), &[], &mut sender).unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let status = read_state_status(&db);
+        assert_eq!(status["recent"][0]["status"].as_str(), Some("DEAD_LETTER"));
+    }
+    {
+        let mut sender = |_subject: &str, _body: &str| -> Result<(), String> {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        };
+        let r = tick_with_sender(&db, at(2026, 12, 24, 11, 30), &[], &mut sender).unwrap();
         assert_eq!(r.sent, 0);
         assert_eq!(r.failed, 0);
     }
-    assert_eq!(attempts, 1, "failed batch is not auto-retried to avoid duplicates");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 4, "dead-lettered batch is never retried again");
 }

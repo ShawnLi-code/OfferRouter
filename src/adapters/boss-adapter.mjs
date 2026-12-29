@@ -35,7 +35,9 @@ export function normalizeBossChatItem(ch = {}) {
     unread_count: Number(ch.unread_count || 0),
     hr_replied: Boolean(ch.hr_replied),
     last_msg: String(ch.last_msg || "").trim(),
-    last_msg_at: "最新",
+    last_msg_at: String(ch.last_msg_at ?? ch.last_msg_at_raw ?? "").trim(),
+    last_msg_at_raw: String(ch.last_msg_at_raw ?? ch.last_msg_at ?? "").trim(),
+    list_order: Number.isFinite(Number(ch.list_order)) ? Number(ch.list_order) : null,
     last_sender: ch.hr_replied ? "HR" : "ME",
     raw_text: String(ch.raw_text || "").trim(),
     external_meta: {

@@ -36,7 +36,6 @@ fn schema(name: &str, key: &str) -> Value {
         "platforms" => {
             let mut options = vec!["boss", "job51", "zhaopin", "liepin", "nowcoder"];
             if name == "sync" {
-                options.retain(|x| *x != "liepin");
                 options.push("email163");
             }
             json!({"type":"array","minItems":1,"items":{"type":"string","enum":options}})
@@ -45,7 +44,8 @@ fn schema(name: &str, key: &str) -> Value {
         "eventIds" | "jobIds" => {
             json!({"type":"array","minItems":1,"items":{"type":"integer","minimum":1}})
         }
-        "unnotified"
+        "paused" | "enabled" | "confirm" | "favorite_only"
+        | "unnotified"
         | "force"
         | "fetchMissingAddress"
         | "forceAddress"
@@ -60,6 +60,79 @@ fn schema(name: &str, key: &str) -> Value {
         _ => json!({"type":"string"}),
     }
 }
+fn capability_groups(tools: &[Tool]) -> Value {
+    let labels = [
+        "环境与引导",
+        "偏好与配置",
+        "多平台搜岗与入库",
+        "背调、评估与通勤",
+        "全平台投递与兜底",
+        "多平台回复与原生状态",
+        "实时监控与邮件提醒",
+    ];
+    let mut groups: Vec<Value> = labels
+        .iter()
+        .map(|label| json!({"label":label,"tools":[]}))
+        .collect();
+    for t in tools {
+        let group = match t.name {
+            "health" | "preflight" | "onboarding_status" | "profiles" | "capabilities" | "platform_meta"
+            | "platforms" | "update_check" | "update_apply" | "open_url" => 0,
+            "state" | "preset" | "settings" | "models" | "llm_test" | "blacklist" | "block" | "unblock"
+            | "track" | "swap" | "sync_phones" | "resume_sync" | "resume_save" | "resume_image"
+            | "resume_upload" | "resume_generate" => 1,
+            "search" | "scrape" | "import_jobs" | "jobs" | "job" | "edit" | "filter" | "favorite"
+            | "purge" => 2,
+            "intel" | "evaluate" | "reevaluate" | "enrich" | "commute" | "commutes" | "official" => 3,
+            "sync" | "sync_boss" | "chat_sync" | "conversation" | "suggest" | "send" | "events" | "ack"
+            | "funnel" => 5,
+            "monitor_status" | "monitor_toggle" | "email_status" | "email_test" | "export" => 6,
+            _ => 4,
+        };
+        let permission = match t.name {
+            "deliver" | "batch" | "chat_batch" | "conversation" | "send" | "email_test" => "external_send",
+            _ if t.mode == "read" => "read",
+            _ => "local_write",
+        };
+        groups[group]["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":t.name,"permission":permission,"description":t.info["description"]}));
+    }
+    json!(groups)
+}
+
+fn matches_job(job: &Value, body: &Value) -> bool {
+    let platform = body["platform"].as_str().unwrap_or("all");
+    if platform != "all" && !platform.is_empty() && job["platform"] != platform {
+        return false;
+    }
+    if body["favorite_only"] == true && job["is_favorite"] != true {
+        return false;
+    }
+    let status = body["status"].as_str().unwrap_or("ALL");
+    if !matches!(status, "ALL" | "") && job["status"] != status {
+        return false;
+    }
+    let query = body["search"].as_str().unwrap_or("").trim().to_lowercase();
+    if !query.is_empty()
+        && ![
+            "job_title",
+            "company_name",
+            "city",
+            "recruiter_name",
+            "notes",
+            "matched_query",
+        ]
+        .iter()
+        .any(|k| job[k].as_str().is_some_and(|v| v.to_lowercase().contains(&query)))
+    {
+        return false;
+    }
+    let key = body["native_stage"].as_str().unwrap_or("ALL");
+    boss_ai_router_lib::platform_sync::matches_native_stage(job, platform, key)
+}
+
 fn catalog() -> Vec<Tool> {
     let mut tools: Vec<Tool> = include_str!("tools.txt")
         .lines()
@@ -139,6 +212,7 @@ fn sensitive(key: &str) -> bool {
         "apikey",
         "secret",
         "password",
+        "smtppass",
         "cookie",
         "token",
         "authorization",
@@ -282,7 +356,10 @@ impl Router {
         if name == "capabilities" {
             let settings = state.db.get_settings();
             return Ok(
-                json!({"ok":true,"configuredModel":settings.get("llm_model"),"magpieLocal":settings.get("llm_base_url").is_some_and(|s|s.trim_end_matches('/')=="http://127.0.0.1:3425/v1"),
+                json!({"ok":true,"groups":capability_groups(&self.tools),
+                "mcpConfig":{"mcpServers":{"offerrouter":{"command":"offerrouter","args":["mcp"],
+                    "env":{"OFFERROUTER_DATA_DIR":"<absolute-data-directory>","OFFERROUTER_TOOLS":self.tools.iter().filter(|t|t.mode=="read").map(|t|t.name).collect::<Vec<_>>().join(",")}}}},
+                "configuredModel":settings.get("llm_model"),"magpieLocal":settings.get("llm_base_url").is_some_and(|s|s.trim_end_matches('/')=="http://127.0.0.1:3425/v1"),
                 "authorization":"conversation","batchMaximum":null,"platforms":(["boss","liepin","zhaopin","job51","nowcoder"].map(|p|json!({"platform":p,"search":"search","apply":"chat_batch","firstGreeting":"chat_batch","inbox":(if p=="boss"{"sync"}else{"conversation"}),"inboxKind":(p!="boss").then_some("inbox"),"inboxCoverage":(p!="boss").then_some("visible"),"selectedChat":"conversation","attachments":["image","pdf"],"requiresVerifiedPage":true})))}),
             );
         }
@@ -329,7 +406,7 @@ impl Router {
         if name == "jobs" && res.status == 200 {
             let page = body["page"].as_u64().unwrap_or(1);
             let limit = body["limit"].as_u64().unwrap_or(50).min(200);
-            let rows = data["jobs"].as_array().ok_or("未获得岗位列表")?;
+            let rows:Vec<_>=data["jobs"].as_array().ok_or("未获得岗位列表")?.iter().filter(|j|matches_job(j,&body)).collect();
             let items: Vec<_> = rows
                 .iter()
                 .skip((page - 1).saturating_mul(limit) as usize)
@@ -536,6 +613,87 @@ mod tests {
     fn tool(name: &str) -> Tool {
         catalog().into_iter().find(|t| t.name == name).unwrap()
     }
+    #[tokio::test]
+    async fn v2_router_and_stdio_catalog_filters_and_permissions() {
+        let dir = env::temp_dir().join(format!("or-v2-cli-{}", rand::random::<u64>()));
+        let db = Database::open_in_dir(&dir).unwrap();
+        for (platform, stage) in [("liepin", "猎头/HR回复"), ("job51", "被查看")] {
+            let (id, _) = db
+                .upsert_job(
+                    &json!({"platform":platform,"external_id":format!("{platform}:ABC"),
+                "job_title":"后端工程师","company_name":"虚构星港","status":"REPLIED","platform_stage":stage}),
+                )
+                .unwrap();
+            db.update_job_fields(
+                id,
+                json!({"is_favorite":true,"status":"REPLIED"})
+                    .as_object()
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+        let mut router = Router {
+            tools: catalog(),
+            state: Arc::default(),
+        };
+        assert!(router
+            .state
+            .set(Arc::new(AppState::new(Arc::new(db), Arc::new(NoopEventSink))))
+            .is_ok());
+        let caps = router.call("capabilities", json!({}), false).await.unwrap();
+        let groups = caps["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 7);
+        assert_eq!(
+            groups
+                .iter()
+                .map(|g| g["tools"].as_array().unwrap().len())
+                .sum::<usize>(),
+            router.tools.len()
+        );
+        assert_eq!(caps["mcpConfig"]["mcpServers"]["offerrouter"]["args"][0], "mcp");
+        for (name, permission) in [
+            ("monitor_toggle", "local_write"),
+            ("auto_greet_stop", "local_write"),
+            ("email_test", "external_send"),
+            ("platform_meta", "read"),
+            ("onboarding_status", "read"),
+            ("auto_greet_status", "read"),
+            ("monitor_status", "read"),
+            ("email_status", "read"),
+        ] {
+            assert!(groups.iter().any(|g| g["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == name && t["permission"] == permission)));
+            let args = match name {
+                "email_test" => json!({"confirm":false}),
+                "monitor_toggle" => json!({"paused":false}),
+                _ => json!({}),
+            };
+            let v = rpc(
+                &mut router,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(v["result"]["isError"], name == "email_test", "{name}");
+        }
+        assert!(tool("sync").prepare(json!({"platforms":["liepin"]})).is_ok());
+        assert!(tool("email_test").prepare(json!({})).is_err());
+        let mut filter = json!({"platform":"liepin","status":"REPLIED","native_stage":"REPLIED","search":"星港","favorite_only":true,"limit":1});
+        let got = router.call("jobs", filter.clone(), false).await.unwrap();
+        assert_eq!(got["data"]["total"], 1);
+        assert_eq!(got["data"]["jobs"][0]["platform"], "liepin");
+        filter["native_stage"] = json!("VIEWED");
+        assert_eq!(
+            router.call("jobs", filter, false).await.unwrap()["data"]["total"],
+            0
+        );
+        drop(router);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn registry() {
         let mut names = std::collections::HashSet::new();
@@ -553,6 +711,18 @@ mod tests {
             assert_eq!(tool(name).mode, "act");
         }
     }
+    #[test]
+    fn sync_preserves_six_platform_keys_and_profile() {
+        let input = json!({
+            "profileId":"Profile 1",
+            "platforms":["boss","zhaopin","job51","nowcoder","liepin","email163"]
+        });
+        let (path, body) = tool("sync").prepare(input.clone()).unwrap();
+        assert_eq!(path, "/api/deliveries/sync-platforms");
+        assert_eq!(body, input);
+        assert!(tool("sync").prepare(json!({"platforms":["unknown"]})).is_err());
+    }
+
     #[test]
     fn platform_outcomes() {
         for status in ["NO_CARDS_DETECTED", "PARSE_FAILED", "UNEXPLAINED_ZERO"] {

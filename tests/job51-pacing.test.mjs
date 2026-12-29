@@ -4,14 +4,20 @@ import {readFileSync} from "node:fs";
 
 async function simulate(mode, verifyAt = 0) {
   const source = readFileSync(new URL("../src-tauri/ego_scripts/" + mode + "_job51.js", import.meta.url), "utf8");
-  const urls = [], waits = [];
+  const urls = [], waits = [], finishes = [];
   let result, reloads = 0, handoffs = 0;
   const noop = async () => {};
   const page = {
     goto: async url => urls.push(url), url: async () => urls.at(-1),
     waitForSelector: noop, waitForLoadState: noop, mouse: { wheel: noop },
     waitForTimeout: async ms => waits.push(ms), reload: async () => reloads++,
-    evaluate: async fn => {
+    evaluate: async (fn,arg) => {
+      if (mode === "sync") {
+        const empty = arg.chat ? "暂无会话" : "暂无申请记录";
+        const body = urls.length === verifyAt ? "滑动验证" : "阿里云 WAF 测试工程师\n" + empty;
+        return Function("document","location","arg","return (" + fn + ")(arg)")(
+          {body:{innerText:body},title:"招聘",querySelectorAll:()=>[]}, new URL(urls.at(-1)),arg);
+      }
       if (String(fn).includes("isVerify")) {
         const body = urls.length === verifyAt ? "滑动验证" : "阿里云 WAF 测试工程师";
         return Function("document","location","return (" + fn + ")()")(
@@ -23,15 +29,19 @@ async function simulate(mode, verifyAt = 0) {
       return [];
     }
   };
-  const task = {pages:async()=>[page],finish:noop,handOff:async()=>handoffs++};
+  const task = {pages:async()=>[page],finish:async opts=>finishes.push(opts),handOff:async()=>handoffs++};
   const args = {existingIds:["old"],safeMinDelay:9999,safeMaxDelay:9999,handOffOnVerify:true,
     searches:["a","a","b"].map(searchUrl=>({searchUrl}))};
   const log = line => { if(line.startsWith("RESULT_JSON:")) result=JSON.parse(line.slice(12)); };
   await Function("__ARGS__","taskSpace","console","__orDisableResourceBlock",
     "return (async()=>{"+source+"})()")(args,async()=>task,{log,error:noop},noop);
   assert.equal(reloads,0);
-  assert.equal(handoffs,verifyAt ? 1 : 0);
+  assert.equal(handoffs,mode === "scrape" && verifyAt ? 1 : 0);
   assert.equal(result.status,verifyAt ? "VERIFICATION_REQUIRED" : "OK");
+  if (mode === "sync" && verifyAt) {
+    assert.deepEqual(finishes,[{keep:[]}]);
+    assert.equal(result.taskSpaceId,null);
+  }
   return {urls,waits};
 }
 

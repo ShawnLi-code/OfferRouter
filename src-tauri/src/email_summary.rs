@@ -171,13 +171,13 @@ fn python_candidates() -> Vec<(String, Vec<String>)> {
     if let Ok(custom) = std::env::var(ENV_PYTHON) {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
-            out.push((trimmed.to_string(), vec!["-c".into(), SMTP_SUMMARY_PY.into()]));
+            out.push((trimmed.to_string(), vec!["-I".into(), "-c".into(), SMTP_SUMMARY_PY.into()]));
         }
     }
-    out.push(("python".into(), vec!["-c".into(), SMTP_SUMMARY_PY.into()]));
-    out.push(("python3".into(), vec!["-c".into(), SMTP_SUMMARY_PY.into()]));
+    out.push(("python".into(), vec!["-I".into(), "-c".into(), SMTP_SUMMARY_PY.into()]));
+    out.push(("python3".into(), vec!["-I".into(), "-c".into(), SMTP_SUMMARY_PY.into()]));
     #[cfg(windows)]
-    out.push(("py".into(), vec!["-3".into(), "-c".into(), SMTP_SUMMARY_PY.into()]));
+    out.push(("py".into(), vec!["-3".into(), "-I".into(), "-c".into(), SMTP_SUMMARY_PY.into()]));
     out
 }
 
@@ -187,6 +187,11 @@ fn run_python_smtp_payload(payload: String) -> Result<(), &'static str> {
         let mut command = Command::new(&program);
         command
             .args(&args)
+            .env_remove(ENV_PASS)
+            .env_remove(ENV_USER)
+            .env_remove(ENV_FROM)
+            .env_remove(ENV_TO)
+            .env_remove(ENV_HOST)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -234,13 +239,6 @@ fn run_python_smtp_payload(payload: String) -> Result<(), &'static str> {
     Err(last_error)
 }
 
-#[allow(dead_code)]
-fn run_python_smtp(subject: &str, body: &str) -> Result<(), &'static str> {
-    let payload = serde_json::to_string(&json!({ "subject": subject, "body": body }))
-        .unwrap_or_else(|_| "{}".to_string());
-    run_python_smtp_payload(payload)
-}
-
 /// Send through the backend Python SMTP helper with an explicitly resolved
 /// runtime config. The authorization code is passed via stdin JSON only (never
 /// argv, persistent env, logs, or SQLite).
@@ -253,7 +251,7 @@ pub fn run_python_smtp_configured(
         "subject": subject,
         "body": body,
         "smtp": {
-            "host": cfg.host,
+            "host": cfg.host, "port": cfg.port, "security": cfg.security,
             "user": cfg.user,
             "pass": cfg.secret,
             "to": cfg.to,
@@ -261,6 +259,12 @@ pub fn run_python_smtp_configured(
         }
     }))
     .unwrap_or_else(|_| "{}".to_string());
+    #[cfg(windows)]
+    let payload = {
+        use base64::Engine;
+        let data=mail_config::dpapi_with_entropy(payload.as_bytes(), true).ok_or("SECRET_ENCRYPT_FAILED")?;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    };
     run_python_smtp_payload(payload)
 }
 
@@ -276,8 +280,9 @@ pub fn on_settings_changed(db: &Database) {
     notifier::on_settings_changed(db);
 }
 
-pub fn save_secret_desktop(secret: &str) -> Result<(), String> {
-    mail_config::save_default_secret(secret)
+pub fn save_secret_desktop(db: &Database, secret: &str) -> Result<(), String> {
+    let path = mail_config::profile_credential_path(&db.active_profile_id())?;
+    mail_config::save_secret_to_path(&path, secret)
 }
 
 pub fn send_test_email(db: &Database) -> Result<Value, String> {

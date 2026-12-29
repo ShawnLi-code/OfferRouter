@@ -47,6 +47,71 @@ struct Continuation {
     space: String,
     user_hash: String,
 }
+pub(crate) fn history_block_sql(a: &str) -> String {
+    format!(
+        "(
+          UPPER(COALESCE({a}.status,'')) IN ('DELIVERED','SENT','ALREADY_CONTACTED','PENDING','UNKNOWN','VERIFICATION')
+          OR (
+            UPPER(COALESCE({a}.status,''))='PREPARED'
+            AND (
+              COALESCE({a}.text_sent,0)!=0 OR COALESCE({a}.image_sent,0)!=0
+              OR COALESCE({a}.detail,'')=''
+              OR instr(lower(COALESCE({a}.detail,'')), '未确证完成')>0
+              OR instr(lower(COALESCE({a}.detail,'')), 'check_target')>0
+              OR instr(lower(COALESCE({a}.detail,'')), 'check_incoming')>0
+              OR instr(lower(COALESCE({a}.detail,'')), 'check_')>0
+              OR instr(lower(COALESCE({a}.detail,'')), '已触发')>0
+              OR instr(lower(COALESCE({a}.detail,'')), '已发出')>0
+              OR instr(lower(COALESCE({a}.proof_json,'')), '\"outcome\":\"unknown\"')>0
+              OR instr(lower(COALESCE({a}.proof_json,'')), '\"outcome\":\"pending\"')>0
+              OR NOT (
+                instr(lower(COALESCE({a}.detail,'')), '预填')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '请确认后发送')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '暂不可直接发图')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '与目标不符')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '页面未加载')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '风险')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '预检')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '未发送')>0
+                OR instr(lower(COALESCE({a}.detail,'')), '未提交')>0
+                OR instr(lower(COALESCE({a}.detail,'')), 'auth_expired')>0
+                OR instr(lower(COALESCE({a}.detail,'')), 'verification_required')>0
+                OR instr(lower(COALESCE({a}.detail,'')), 'limit')>0
+                OR instr(lower(COALESCE({a}.detail,'')), 'prefill')>0
+              )
+            )
+          )
+          OR (
+            UPPER(COALESCE({a}.status,''))='FAILED'
+            AND (COALESCE({a}.text_sent,0)!=0 OR COALESCE({a}.image_sent,0)!=0)
+          )
+          OR (
+            UPPER(COALESCE({a}.action,'')) IN ('BOSS_ALREADY_CONTACTED','ALREADY_CONTACTED','FOLLOWUP_REPLY')
+            AND NOT (UPPER(COALESCE({a}.status,''))='FAILED' AND COALESCE({a}.text_sent,0)=0 AND COALESCE({a}.image_sent,0)=0)
+          )
+          OR (COALESCE({a}.text_sent,0)!=0 OR COALESCE({a}.image_sent,0)!=0)
+        )
+        AND NOT (
+          UPPER(COALESCE({a}.status,''))='DRAFT'
+          OR UPPER(COALESCE({a}.status,''))='OFFLINE'
+          OR (UPPER(COALESCE({a}.action,''))='EMAIL_DRAFT_IMPORT' AND COALESCE({a}.text_sent,0)=0 AND COALESCE({a}.image_sent,0)=0)
+          OR (
+            UPPER(COALESCE({a}.status,'')) IN ('PREPARED','FAILED','PREPARED_HANDOFF')
+            AND COALESCE({a}.text_sent,0)=0 AND COALESCE({a}.image_sent,0)=0
+            AND (
+              instr(lower(COALESCE({a}.detail,'')), '已下线')>0
+              OR instr(lower(COALESCE({a}.detail,'')), '停止招聘')>0
+              OR instr(lower(COALESCE({a}.detail,'')), '职位关闭')>0
+              OR instr(lower(COALESCE({a}.detail,'')), '已关闭')>0
+              OR instr(lower(COALESCE({a}.detail,'')), 'job_unavailable')>0
+              OR instr(lower(COALESCE({a}.detail,'')), 'closed')>0
+            )
+          )
+        )",
+        a = a
+    )
+}
+
 fn clean(s: &str, n: usize) -> bool {
     !s.trim().is_empty()
         && s.chars().count() <= n
@@ -113,6 +178,41 @@ fn parse(raw: &str) -> Result<Plan, String> {
     }
     Ok(p)
 }
+fn delivery_logs_has_full_history_cols(db: &Connection) -> bool {
+    let Ok(mut stmt) = db.prepare("PRAGMA table_info(delivery_logs)") else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    let cols: std::collections::HashSet<String> = rows.flatten().collect();
+    ["action", "text_sent", "image_sent", "detail", "proof_json"]
+        .iter()
+        .all(|c| cols.contains(*c))
+}
+
+fn history_block_sql_for_conn(db: &Connection, a: &str) -> String {
+    if delivery_logs_has_full_history_cols(db) {
+        return history_block_sql(a);
+    }
+    let has_action = db
+        .prepare("PRAGMA table_info(delivery_logs)")
+        .ok()
+        .and_then(|mut s| {
+            s.query_map([], |r| r.get::<_, String>(1))
+                .ok()
+                .map(|rows| rows.flatten().any(|c| c == "action"))
+        })
+        .unwrap_or(false);
+    if has_action {
+        format!(
+            "(UPPER(COALESCE({a}.status,''))!='DRAFT' AND COALESCE({a}.action,'') NOT IN ('BOSS_HISTORY_SYNC','PLATFORM_SYNC','PLATFORM_IMPORT','EMAIL_DRAFT_IMPORT','MANUAL_SYNC'))"
+        )
+    } else {
+        format!("(UPPER(COALESCE({a}.status,''))!='DRAFT')")
+    }
+}
+
 fn snapshot(dir: &Path, j: &Item) -> Result<Value, String> {
     let db = Connection::open_with_flags(dir.join("router.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|_| "无法只读打开数据库")?;
@@ -124,16 +224,31 @@ fn snapshot(dir: &Path, j: &Item) -> Result<Value, String> {
         {
             return Err("缺少原尝试记录或已接续".into());
         }
-        db.query_row("SELECT j.company_name,j.job_title,j.job_url,j.normalized_company FROM jobs j JOIN delivery_logs d ON d.job_id=j.id
+        let block_sql = history_block_sql_for_conn(&db, "l");
+        let cont_sql = format!(
+            "SELECT j.company_name,j.job_title,j.job_url,j.normalized_company FROM jobs j JOIN delivery_logs d ON d.job_id=j.id
           WHERE j.id=?1 AND j.status='PREPARED' AND j.platform='boss' AND j.chat_messages_json='[]'
           AND d.id=?2 AND d.status='PREPARED' AND d.platform='boss' AND d.action='AUTO_SEND' AND d.profile_id='Profile 1'
           AND d.greeting_text=?3 AND d.company_name=j.company_name AND d.job_title=j.job_title AND d.text_sent=0 AND d.image_sent=0
-          AND NOT EXISTS (SELECT 1 FROM delivery_logs l WHERE l.id!=d.id AND l.status!='DRAFT' AND (l.job_id=j.id OR l.company_name=j.company_name OR (j.normalized_company!='' AND l.normalized_company=j.normalized_company)))",
-          rusqlite::params![j.id,c.log_id,j.greeting],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|"原会话记录不符或已有消息")?
-    } else {
+          AND NOT EXISTS (SELECT 1 FROM delivery_logs l WHERE l.id!=d.id AND {block_sql} AND (l.job_id=j.id OR l.company_name=j.company_name OR (j.normalized_company!='' AND l.normalized_company=j.normalized_company)))"
+        );
         db.query_row(
-        "SELECT company_name,job_title,job_url,normalized_company FROM jobs j WHERE id=?1 AND platform=?2 AND status='NEW' AND NOT EXISTS (SELECT 1 FROM delivery_logs l WHERE l.status!='DRAFT' AND (l.job_id=j.id OR l.company_name=j.company_name OR (j.normalized_company!='' AND l.normalized_company=j.normalized_company)))",
-        rusqlite::params![j.id,j.platform],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|_|format!("{} 目标不符、已有历史或无法核验",j.id))?
+            &cont_sql,
+            rusqlite::params![j.id, c.log_id, j.greeting],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| "原会话记录不符或已有消息")?
+    } else {
+        let block_sql = history_block_sql_for_conn(&db, "l");
+        let new_sql = format!(
+            "SELECT company_name,job_title,job_url,normalized_company FROM jobs j WHERE id=?1 AND platform=?2 AND status='NEW' AND NOT EXISTS (SELECT 1 FROM delivery_logs l WHERE {block_sql} AND (l.job_id=j.id OR l.company_name=j.company_name OR (j.normalized_company!='' AND l.normalized_company=j.normalized_company)))"
+        );
+        db.query_row(
+            &new_sql,
+            rusqlite::params![j.id, j.platform],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| format!("{} 目标不符、已有历史或无法核验", j.id))?
     };
     let prefix = match j.platform.as_str() {
         "boss" => "https://www.zhipin.com/job_detail/",
@@ -311,18 +426,26 @@ async fn execute_in(
     {
         return Err("接续仅允许单个已重新授权的原会话".into());
     }
+    let db = Database::open_in_dir(&dir)?;
+    if db.active_profile_id() != plan.profile {
+        return Err("批次账号与当前账号不一致".into());
+    }
+    let db = Arc::new(db.for_profile(&plan.profile)?);
     let generation = STOP_GENERATION.load(Ordering::SeqCst);
     let mut seen = std::collections::HashSet::new();
     let mut urls = std::collections::HashSet::new();
     let mut targets = vec![];
     for j in &plan.jobs {
+        if !db.owns_job(j.id) {
+            return Err("岗位不存在".into());
+        }
         let t = snapshot(&dir, j)?;
         if !seen.insert(t["companyKey"].clone()) || !urls.insert(job_key(&t)) {
             return Err("批内公司或岗位重复".into());
         }
         targets.push(t);
     }
-    let image_path = dir.join("resume-assets/resume-image.png");
+    let image_path = db.resume_dir(false)?.join("resume-image.png");
     #[cfg(windows)]
     let _image_guard = if plan.jobs.iter().any(|j| j.platform == "boss") {
         use std::os::windows::fs::OpenOptionsExt;
@@ -446,7 +569,6 @@ async fn execute_in(
             }
         }
     }
-    let db = Arc::new(Database::open_in_dir(&dir)?);
     let state = Arc::new(AppState::new(db.clone(), Arc::new(NoopEventSink)));
     let mut done = vec![];
     let mut outcomes = vec![];
@@ -569,6 +691,23 @@ async fn execute_in(
             complete(&j.platform, d)
         };
         if res.status != 200 || !confirmed {
+            let proven_zero_send = d["imageSent"] == false
+                && d["textSent"] == false
+                && matches!(
+                    status,
+                    Some(Value::String(s)) if matches!(
+                        s.as_str(),
+                        "CHECK_TARGET_OR_RISK" | "CHECK_TARGET_OR_HISTORY" | "CHECK_TARGET"
+                        | "CHECK_ACCOUNT" | "CHECK_RESUME" | "IMAGE_BLOCKED" | "ALREADY_CONTACTED"
+                        | "ALREADY_CONTACTED_ON_BOSS" | "OFFLINE" | "JOB_UNAVAILABLE"
+                        | "PREFILL_HANDOFF" | "AUTH_EXPIRED" | "VERIFICATION_REQUIRED"
+                    )
+                );
+            if proven_zero_send {
+                if let Some(f) = flight.take() {
+                    let _ = f.release_unsent(j.id);
+                }
+            }
             return Ok(
                 json!({"ok":false,"status":"STOPPED","reason":status,"http":res.status,"id":j.id,"completed":done,"outcomes":outcomes,"imageSent":d["imageSent"],"textSent":d["textSent"],"taskSpaceId":d["taskSpaceId"],"next":"暂停并核对当前会话，勿重试"}),
             );
@@ -612,7 +751,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let c = Connection::open(dir.join("router.db")).unwrap();
         c.execute_batch("CREATE TABLE jobs(id,platform,company_name,job_title,job_url,normalized_company,status);
-            CREATE TABLE delivery_logs(job_id,company_name,normalized_company,status);
+            CREATE TABLE delivery_logs(job_id,company_name,normalized_company,status,action TEXT DEFAULT 'AUTO_SEND',detail TEXT DEFAULT '',text_sent INTEGER DEFAULT 0,image_sent INTEGER DEFAULT 0,proof_json TEXT DEFAULT '{}');
             INSERT INTO jobs VALUES(1,'liepin','示例公司','测试','https://www.liepin.com/job/123.shtml','示例','NEW');").unwrap();
         let item = Item {
             account: None,
@@ -627,7 +766,7 @@ mod tests {
         c.execute_batch("UPDATE jobs SET job_title='新岗位'")
             .unwrap();
         assert_ne!(first, snapshot(&dir, &item).unwrap());
-        c.execute_batch("INSERT INTO delivery_logs VALUES(2,'示例企业','示例','DELIVERED');")
+        c.execute_batch("INSERT INTO delivery_logs(job_id,company_name,normalized_company,status) VALUES(2,'示例企业','示例','DELIVERED');")
             .unwrap();
         assert!(snapshot(&dir, &item).is_err());
         drop(c);
@@ -639,9 +778,9 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let c = Connection::open(dir.join("router.db")).unwrap();
         c.execute_batch("CREATE TABLE jobs(id,platform,company_name,job_title,job_url,normalized_company,status,chat_messages_json);
-            CREATE TABLE delivery_logs(id,job_id,status,platform,action,profile_id,greeting_text,company_name,job_title,text_sent,image_sent,normalized_company);
+            CREATE TABLE delivery_logs(id,job_id,status,platform,action,profile_id,greeting_text,company_name,job_title,text_sent,image_sent,normalized_company,detail TEXT DEFAULT '',proof_json TEXT DEFAULT '{}');
             INSERT INTO jobs VALUES(1,'boss','公司','测试','https://www.zhipin.com/job_detail/example.html','公司','PREPARED','[]');
-            INSERT INTO delivery_logs VALUES(7,1,'PREPARED','boss','AUTO_SEND','Profile 1','您好','公司','测试',0,0,'公司');").unwrap();
+            INSERT INTO delivery_logs VALUES(7,1,'PREPARED','boss','AUTO_SEND','Profile 1','您好','公司','测试',0,0,'公司','','{}');").unwrap();
         let j = Item {
             account: None,
             resume: None,
@@ -658,7 +797,7 @@ mod tests {
         assert!(snapshot(&dir, &j).is_err());
         claim(&dir, 1).unwrap();
         assert_eq!(snapshot(&dir, &j).unwrap()["continuation"]["logId"], 7);
-        for update in ["UPDATE delivery_logs SET text_sent=1","UPDATE delivery_logs SET image_sent=1","UPDATE delivery_logs SET profile_id='Profile 2'","UPDATE delivery_logs SET greeting_text='不同'","UPDATE jobs SET chat_messages_json='[1]'","INSERT INTO delivery_logs SELECT 8,1,'DELIVERED','boss','AUTO_SEND','Profile 1','您好','公司','测试',1,1,'公司'"]{
+        for update in ["UPDATE delivery_logs SET text_sent=1","UPDATE delivery_logs SET image_sent=1","UPDATE delivery_logs SET profile_id='Profile 2'","UPDATE delivery_logs SET greeting_text='不同'","UPDATE jobs SET chat_messages_json='[1]'","INSERT INTO delivery_logs SELECT 8,1,'DELIVERED','boss','AUTO_SEND','Profile 1','您好','公司','测试',1,1,'公司','','{}'"]{
             c.execute_batch(&format!("{update};")).unwrap();
             assert!(snapshot(&dir,&j).is_err(),"{update}");
             c.execute_batch("DELETE FROM delivery_logs WHERE id=8; UPDATE delivery_logs SET text_sent=0,image_sent=0,profile_id='Profile 1',greeting_text='您好'; UPDATE jobs SET chat_messages_json='[]';").unwrap();

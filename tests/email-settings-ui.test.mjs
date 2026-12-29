@@ -223,7 +223,9 @@ test("5. test email button requires manual confirmation and sends explicit confi
 test("6. settings HTML wires email fields with fixed host, no secret name, and desktop-only buttons", () => {
   const sectionStart = indexHtml.indexOf('id="email-notify-card"');
   assert.ok(sectionStart > 0, "missing email notification settings card");
-  const section = indexHtml.slice(sectionStart, indexHtml.indexOf("settings-save-bar", sectionStart));
+  const sectionEnd = indexHtml.indexOf("</section>", sectionStart);
+  assert.ok(sectionEnd > sectionStart, "missing end of email notification settings card");
+  const section = indexHtml.slice(sectionStart, sectionEnd);
   for (const name of ["email_notify_enabled", "email_smtp_user", "email_smtp_to", "email_ordinary_interval_min", "email_daily_time"]) {
     assert.ok(section.includes(`name="${name}"`), `missing field name=${name}`);
   }

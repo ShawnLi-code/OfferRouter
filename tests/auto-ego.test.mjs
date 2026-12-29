@@ -601,6 +601,54 @@ test("send blocks wrong thread, wrong hrId and missing/disabled send controls", 
   }
 });
 
+test("BOSS 未读回执视为发送成功，等待确认/失败/待确认/发送中仍判失败", async () => {
+  for (const receipt of ["已读", "送达", "已送达", "未读"]) {
+    const f = fixture({ onSend: s => s.messages.push({ text: s.draft, mine: true, receipt }) });
+    const r = await runScript({ ...baseArgs, mode: "send", hrId: "hr-1", text: "您好" }, f);
+    assert.equal(r.status, "SENT", receipt);
+    assert.equal(r.textSent, true, receipt);
+  }
+  for (const receipt of ["等待对方确认", "发送失败", "待确认", "发送中"]) {
+    const f = fixture({ onSend: s => s.messages.push({ text: s.draft, mine: true, receipt }) });
+    const r = await runScript({ ...baseArgs, mode: "send", hrId: "hr-1", text: "您好" }, f);
+    assert.equal(r.status, "UNKNOWN", receipt);
+    assert.equal(r.textSent, false, receipt);
+  }
+});
+
+test("图片先发模式同样接受未读回执，仍拒绝等待确认/发送失败/发送中", async t => {
+  const p = tempResumeImage(t);
+  const text = "您好，我想了解一下这个岗位。";
+  for (const receipt of ["未读", "已送达"]) {
+    const f = fixture({
+      onUpload: s => { s.confirmDialogPresent = true; },
+      onConfirm: s => {
+        s.confirmDialogPresent = false;
+        s.messages.push({ id: "img-1", image: true, mine: true, receipt });
+      },
+      onSend: s => s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "未读" }),
+    });
+    const r = await runScript(imageSendArgs(p, { text }), f);
+    assert.equal(r.status, "SENT", receipt);
+    assert.equal(r.imageSent, true, receipt);
+    assert.equal(r.imageStatus, "SENT", receipt);
+    assert.equal(r.textSent, true, receipt);
+  }
+  for (const receipt of ["等待对方确认", "发送失败", "发送中"]) {
+    const f = fixture({
+      onUpload: s => { s.confirmDialogPresent = true; },
+      onConfirm: s => {
+        s.confirmDialogPresent = false;
+        s.messages.push({ id: "img-1", image: true, mine: true, receipt });
+      },
+    });
+    const r = await runScript(imageSendArgs(p, { text }), f);
+    assert.equal(r.status, "UNKNOWN", receipt);
+    assert.equal(r.imageSent, false, receipt);
+    assert.equal(r.textSent, false, receipt);
+  }
+});
+
 test("send blocks changed draft after fill before clicking send", async () => {
   const f = fixture({ onFill: s => { s.draft = "被改写的文本"; } });
   const r = await runScript({ ...baseArgs, mode: "send", hrId: "hr-1", text: "您好" }, f);
@@ -1092,7 +1140,7 @@ test("图片确认后发文字前复核账号/HR/岗位/历史/草稿/风险/停
     ["title", s => { s.title = "其他岗位"; }, "UNKNOWN", "CHECK_TARGET"],
     ["incoming", s => { s.messages.push({ id: "hr-2", text: "HR 新消息", mine: false }); }, "UNKNOWN", "CHECK_INCOMING"],
     ["extra image", s => { s.messages.push({ id: "img-2", image: true, mine: true, receipt: "已送达" }); }, "UNKNOWN", "CHECK_HISTORY"],
-    ["image receipt lost", s => { s.messages[0].receipt = "未读"; }, "UNKNOWN", "CHECK_HISTORY"],
+    ["image receipt lost", s => { s.messages[0].receipt = "等待对方确认"; }, "UNKNOWN", "CHECK_HISTORY"],
     ["draft", s => { s.draft = "旧草稿"; }, "UNKNOWN", "CHECK_DRAFT"],
     ["send disabled", s => { s.sendButtonDisabled = true; }, "UNKNOWN", "CHECK_TEXT"],
     ["risk", s => { s.bodyText = "操作频繁"; }, "RISK", "VERIFICATION_REQUIRED"],
@@ -1148,7 +1196,7 @@ test("图片已确认后文字失败/不明严格 UNKNOWN 不重试，保留 ima
     ["incoming after", s => s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "已读" }, { id: "m2", text: "HR", mine: false })],
     ["file extra", s => s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "已读", file: "demo.pdf" })],
     ["image extra", s => s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "已读", image: true })],
-    ["first image changed", s => { s.messages[0].receipt = "未读"; s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "已读" }); }],
+    ["first image changed", s => { s.messages[0].receipt = "发送中"; s.messages.push({ id: "txt-1", text: s.draft, mine: true, receipt: "已读" }); }],
   ];
   for (const [name, onSend] of cases) {
     const f = fixture({

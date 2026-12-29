@@ -264,9 +264,9 @@ fn incoming_evidence(dir: &Path, id: i64) -> Result<IncomingEvidence, String> {
     )
     .map_err(|_| STOP)?;
     db.execute_batch("BEGIN").map_err(|_| STOP)?;
-    let (company, title, url, log, created_at): (String, String, String, i64, String) = db
-        .query_row(
-            "SELECT j.company_name,j.job_title,j.job_url,l.id,l.created_at
+    let block_sql = history_block_sql("x");
+    let sql = format!(
+        "SELECT j.company_name,j.job_title,j.job_url,l.id,l.created_at
              FROM jobs j JOIN delivery_logs l ON l.job_id=j.id
              WHERE j.id=?1 AND j.platform='boss' AND j.status='PREPARED'
                AND j.chat_messages_json='[]' AND j.boss_unread_count=0
@@ -274,14 +274,19 @@ fn incoming_evidence(dir: &Path, id: i64) -> Result<IncomingEvidence, String> {
                AND j.zone!='RED' AND j.filter_status!='FILTERED'
                AND l.platform='boss' AND l.action='AUTO_SEND' AND l.status='PREPARED'
                AND l.detail=?2 AND l.image_sent=0 AND l.text_sent=0 AND l.image_status='NONE'
-               AND l.proof_json='{}' AND l.company_name=j.company_name AND l.job_title=j.job_title
+               AND l.proof_json='{{}}' AND l.company_name=j.company_name AND l.job_title=j.job_title
                AND (SELECT count(*) FROM delivery_logs WHERE job_id=?1)=1
                AND NOT EXISTS (
                  SELECT 1 FROM delivery_logs x
-                 WHERE x.id!=l.id AND x.status!='DRAFT'
+                 WHERE x.id!=l.id
                    AND (x.job_id=j.id OR x.company_name=j.company_name
                      OR (j.normalized_company!='' AND x.normalized_company=j.normalized_company))
-               )",
+                   AND {block_sql}
+               )"
+    );
+    let (company, title, url, log, created_at): (String, String, String, i64, String) = db
+        .query_row(
+            &sql,
             rusqlite::params![id, INCOMING_DETAIL],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )

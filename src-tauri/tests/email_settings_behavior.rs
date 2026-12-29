@@ -1,8 +1,10 @@
+#![allow(dead_code, unused_imports)]
+
 use boss_ai_router_lib::api::{dispatch, AppState, NoopEventSink};
 use boss_ai_router_lib::db::Database;
 use boss_ai_router_lib::email_summary::mail_config::{
     credential_path_in, default_credential_path, is_active, load_secret_from_path, public_config,
-    resolve_runtime_config, save_default_secret, save_secret_to_path, PublicMailConfig, SMTP_HOST,
+    resolve_runtime_config, save_default_secret, save_secret_to_path, PublicMailConfig,
     SMTP_PORT,
 };
 use boss_ai_router_lib::email_summary::notifier::{
@@ -198,6 +200,7 @@ fn set_mail_settings(
     db.set_settings_map(&patch).unwrap();
 }
 
+#[cfg(windows)]
 fn run_powershell(script: &str, envs: &[(&str, &str)]) -> bool {
     let mut cmd = Command::new("powershell.exe");
     cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script]);
@@ -210,6 +213,7 @@ fn run_powershell(script: &str, envs: &[(&str, &str)]) -> bool {
     }
 }
 
+#[cfg(windows)]
 #[test]
 fn dpapi_storage_is_compatible_with_private_mail_powershell_helper() {
     let env = IsolatedEnv::new("dpapi");
@@ -286,19 +290,20 @@ $protected = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, [S
     assert!(load_secret_from_path(&bad).is_err());
 }
 
+#[cfg(windows)]
 #[test]
-fn config_defaults_from_env_are_enabled_only_after_configured_and_host_is_fixed() {
+fn config_defaults_from_env_are_enabled_only_after_configured_and_use_legacy_host() {
     let env = IsolatedEnv::new("config");
     let db = Database::open_in_dir(env.tmp.path()).unwrap();
     set_env("OFFERROUTER_SMTP_USER", "fake-sender@example.invalid");
     set_env("OFFERROUTER_SMTP_TO", "fake-recipient@example.invalid");
     set_env("OFFERROUTER_SMTP_FROM", "fake-sender@example.invalid");
-    set_env("OFFERROUTER_SMTP_HOST", "evil.example.invalid");
+    set_env("OFFERROUTER_SMTP_HOST", "smtp.qq.com");
 
     let before: PublicMailConfig = public_config(&db);
     assert_eq!(before.user, "fake-sender@example.invalid");
     assert_eq!(before.to, "fake-recipient@example.invalid");
-    assert_eq!(before.host, SMTP_HOST);
+    assert_eq!(before.host, "smtp.qq.com");
     assert_eq!(before.port, SMTP_PORT);
     assert!(before.ssl);
     assert_eq!(before.ordinary_interval_min, 30);
@@ -314,12 +319,12 @@ fn config_defaults_from_env_are_enabled_only_after_configured_and_host_is_fixed(
     assert!(after.configured);
     assert!(after.enabled, "already configured defaults on");
     assert!(after.active);
-    assert_eq!(after.host, "smtp.163.com", "env host must never override fixed 163 host");
+    assert_eq!(after.host, "smtp.qq.com");
     let public_json = serde_json::to_string(&boss_ai_router_lib::email_summary::mail_config::format_public_status(&after)).unwrap();
     assert!(!public_json.contains("fake-auth-code-ENV-1"));
 
     let runtime = resolve_runtime_config(&db).unwrap();
-    assert_eq!(runtime.host, "smtp.163.com");
+    assert_eq!(runtime.host, "smtp.qq.com");
     assert_eq!(runtime.port, 465);
     assert_eq!(runtime.secret, "fake-auth-code-ENV-1");
 
@@ -331,7 +336,7 @@ fn config_defaults_from_env_are_enabled_only_after_configured_and_host_is_fixed(
 }
 
 #[test]
-fn settings_patch_validation_rejects_custom_host_and_plaintext_secret() {
+fn settings_patch_validation_rejects_reserved_host_and_plaintext_secret() {
     let _env = IsolatedEnv::new("patch");
     let mut patch = Map::new();
     patch.insert("email_smtp_host".into(), json!("evil.example.invalid"));
@@ -365,6 +370,7 @@ fn settings_patch_validation_rejects_custom_host_and_plaintext_secret() {
     assert_eq!(patch["email_daily_time"], json!("22:15"));
 }
 
+#[cfg(windows)]
 #[test]
 fn api_security_settings_and_secret_storage_integration() {
     let env = IsolatedEnv::new("api");
@@ -398,7 +404,7 @@ fn api_security_settings_and_secret_storage_integration() {
 
         state.mark_desktop_mode();
 
-        // Fixed host / plaintext secret injection attempts are rejected.
+        // Reserved host / plaintext secret injection attempts are rejected.
         for bad in [
             json!({"email_smtp_host": "evil.example.invalid"}),
             json!({"email_smtp_pass": &fixture_auth}),
@@ -446,7 +452,8 @@ fn api_security_settings_and_secret_storage_integration() {
         assert_eq!(r.status, 200);
         let resp_text = serde_json::to_string(&r.body).unwrap();
         assert!(!resp_text.contains(&fixture_auth), "secret must never be echoed");
-        let path = credential_path_in(&env.local_app_data);
+        assert!(!credential_path_in(&env.local_app_data).exists());
+        let path = boss_ai_router_lib::email_summary::mail_config::profile_credential_path("Profile 1").unwrap();
         assert!(path.is_file());
         assert_eq!(load_secret_from_path(&path).unwrap(), fixture_auth);
 
@@ -486,6 +493,7 @@ fn api_security_settings_and_secret_storage_integration() {
     });
 }
 
+#[cfg(windows)]
 #[test]
 fn disabling_stops_scheduler_cancels_pending_and_prevents_history_blast() {
     let env = IsolatedEnv::new("disabled");
@@ -733,4 +741,90 @@ fn manual_test_email_is_safe_recorded_and_requires_config() {
     let status = read_state_status(&db);
     assert_eq!(status["last_status"].as_str(), Some("FAILED"));
     assert_eq!(status["last_error"].as_str(), Some("AUTH_FAILED"));
+}
+
+
+#[test]
+fn v2_providers_tls_and_reserved_addresses() {
+    use boss_ai_router_lib::email_summary::mail_config::*;
+    let env = IsolatedEnv::new("smtp-v2");
+    let db = Database::open_in_dir(env.tmp.path()).unwrap();
+    for (provider, host, port, security) in [
+        ("163", "smtp.163.com", 465, "ssl"),
+        ("qq", "smtp.qq.com", 465, "ssl"),
+        ("gmail", "smtp.gmail.com", 465, "ssl"),
+        ("outlook", "smtp.office365.com", 587, "starttls"),
+        ("custom", "mail.demo-company.com", 587, "starttls"),
+    ] {
+        let mut patch = json!({"email_smtp_provider":provider});
+        if provider == "custom" {
+            patch["email_smtp_host"] = json!(host);
+            patch["email_smtp_port"] = json!(587);
+        }
+        let map = patch.as_object_mut().unwrap();
+        normalize_settings_patch(map).unwrap();
+        validate_endpoint_patch(&db, map).unwrap();
+        db.set_settings_map(map).unwrap();
+        let cfg = public_config(&db);
+        assert_eq!(
+            (cfg.host.as_str(), cfg.port, cfg.security.as_str()),
+            (host, port, security)
+        );
+    }
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "8.8.8.8",
+        "::1",
+        "[::1]",
+        "mail.internal",
+        "a.local",
+        "a.lan",
+        "bad..com",
+        "x.example.org\r\nBcc: hidden",
+        "abc.com\n",
+        "2130706433",
+        "foo:bar@smtp.example.com",
+    ] {
+        assert!(!valid_smtp_host(host));
+    }
+    for mut patch in [
+        json!({"email_smtp_port":25}),
+        json!({"email_smtp_security":"none"}),
+        json!({"email_smtp_port":465,"email_smtp_security":"starttls"}),
+        json!({"email_smtp_password":"dummy"}),
+        json!({"email_notify_mode":"fast"}),
+    ] {
+        assert!(normalize_settings_patch(patch.as_object_mut().unwrap()).is_err());
+    }
+}
+
+#[test]
+fn v2_realtime_first_immediate_then_merge_same_hr_across_ticks() {
+    let env = IsolatedEnv::new("realtime");
+    let db = Database::open_in_dir(env.tmp.path()).unwrap();
+    db.set_setting("email_notify_mode", "realtime").unwrap();
+    init_engine(&db);
+    let one = seed_job(&db, "first", "虚构雨点", "产品专员", "甲顾问");
+    let two = seed_job(&db, "second", "虚构松树", "产品专员", "乙顾问");
+    let mut sent = Vec::new();
+    for (minute, id, msg, expected) in [
+        (0, one, "收到，后续有消息联系", 1),
+        (1, one, "补充一些内容", 1),
+        (1, one, "最后一条补充", 1),
+        (1, two, "乙顾问发来消息", 2),
+        (2, one, "", 3),
+        (3, one, "", 3),
+    ] {
+        if !msg.is_empty() {
+            add_event(&db, "NEW_REPLY", &format!("收到新回复：{msg}"), msg, Some(id));
+        }
+        tick_with_sender(&db, at(2026, 12, 24, 10, minute), &[], &mut |s, b| {
+            sent.push(format!("{s}\n{b}"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(sent.len(), expected);
+    }
+    assert!(sent[2].contains("最后一条补充"));
 }

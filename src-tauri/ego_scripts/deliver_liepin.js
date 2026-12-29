@@ -10,7 +10,7 @@ try {
   const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
   if (!targetUrl) {
     console.log("RESULT_JSON:" + JSON.stringify({ status: "FAILED", message: "猎聘岗位链接为空，请先打开原页查看" }));
-    process.exit(0);
+    return;
   }
 
   await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
@@ -35,60 +35,66 @@ try {
   });
 
   if (check.isVerify || check.isLogin) {
-    handedOff = true;
     await task.handOff();
+    handedOff = true;
     console.log("RESULT_JSON:" + JSON.stringify({
-      status: "VERIFICATION_REQUIRED",
+      status: __ARGS__.autoApply && check.isLogin && !check.isVerify ? "AUTH_EXPIRED" : "VERIFICATION_REQUIRED", submitted: false,
       taskSpaceId: task.spaceId,
       url: check.url,
       message: check.isVerify ? "猎聘触发安全验证，请在 Ego 完成验证" : "猎聘需要登录，请在 Ego 登录后重试",
     }));
-    process.exit(0);
+    return;
   }
 
   if (__ARGS__.strictBatch && (new URL(check.url).origin !== new URL(targetUrl).origin
       || new URL(check.url).pathname !== new URL(targetUrl).pathname)) {
-    console.log("RESULT_JSON:" + JSON.stringify({ status: "CHECK_TARGET" }));
-    process.exit(0);
+    if (__ARGS__.autoApply) {
+      await task.handOff();
+      handedOff = true;
+    }
+    console.log("RESULT_JSON:" + JSON.stringify({
+      status: "CHECK_TARGET", submitted: false, taskSpaceId: handedOff ? task.spaceId : null
+    }));
+    return;
   }
   if (check.offline) {
     console.log("RESULT_JSON:" + JSON.stringify({
-      status: "OFFLINE",
-      taskSpaceId: task.spaceId,
+      status: "OFFLINE", submitted: false,
+      taskSpaceId: null,
       message: "该猎聘岗位已下线或暂停招聘",
     }));
-    process.exit(0);
+    return;
   }
 
   if (check.alreadyApplied) {
     console.log("RESULT_JSON:" + JSON.stringify({
-      status: "ALREADY_CONTACTED",
-      taskSpaceId: task.spaceId,
+      status: "ALREADY_CONTACTED", submitted: false,
+      taskSpaceId: null,
       message: "猎聘页面显示该岗位此前已沟通过或已投递",
     }));
-    process.exit(0);
+    return;
   }
 
   if (!autoSend) {
-    handedOff = true;
     await task.handOff();
+    handedOff = true;
     console.log("RESULT_JSON:" + JSON.stringify({
-      status: "PREPARED_HANDOFF",
+      status: "PREPARED_HANDOFF", submitted: false,
       taskSpaceId: task.spaceId,
       url: check.url,
       message: "已在 Ego 打开猎聘岗位页，请核对后点击聊一聊/投简历",
     }));
-    process.exit(0);
+    return;
   }
 
   if (__ARGS__.strictBatch) {
     const delivery = await nativeDelivery(page, __ARGS__);
     const { status } = delivery;
     if (status !== "SENT") {
-      handedOff = true;
       await task.handOff();
+      handedOff = true;
     }
-    console.log("RESULT_JSON:" + JSON.stringify({...delivery, taskSpaceId: task.spaceId}));
+    console.log("RESULT_JSON:" + JSON.stringify({...delivery, taskSpaceId: handedOff ? task.spaceId : null}));
     return;
   }
   const clicked = await page.evaluate(() => {
@@ -101,15 +107,15 @@ try {
   });
 
   if (!clicked) {
-    handedOff = true;
     await task.handOff();
+    handedOff = true;
     console.log("RESULT_JSON:" + JSON.stringify({
       status: "PREPARED_HANDOFF",
       taskSpaceId: task.spaceId,
       url: check.url,
       message: "未自动匹配到猎聘投递/沟通按钮，已交接 Ego 页面处理",
     }));
-    process.exit(0);
+    return;
   }
 
   await page.waitForTimeout(randDelay(1400, 2200));
@@ -121,15 +127,15 @@ try {
   }).catch(() => false);
 
   if (loginTriggered) {
-    handedOff = true;
     await task.handOff();
+    handedOff = true;
     console.log("RESULT_JSON:" + JSON.stringify({
       status: "VERIFICATION_REQUIRED",
       taskSpaceId: task.spaceId,
       url: await page.url().catch(() => targetUrl),
       message: "猎聘需要登录后才能投递或沟通，请在 Ego 登录后重试",
     }));
-    process.exit(0);
+    return;
   }
 
   await page.evaluate(() => {
@@ -149,15 +155,15 @@ try {
   });
 
   if (after.isVerify) {
-    handedOff = true;
     await task.handOff();
+    handedOff = true;
     console.log("RESULT_JSON:" + JSON.stringify({
       status: "VERIFICATION_REQUIRED",
       taskSpaceId: task.spaceId,
       url: await page.url().catch(() => targetUrl),
       message: "猎聘投递时触发安全验证，请在 Ego 完成后重试",
     }));
-    process.exit(0);
+    return;
   }
 
   console.log("RESULT_JSON:" + JSON.stringify({

@@ -378,8 +378,8 @@ async function inspectGreeting({ identity, owner, jobKey, stage, company, title,
     const value = fromNode || fromText;
     return {
       value,
-      ok: /^(已读|送达|已送达)$/.test(value),
-      bad: /未读|等待对方确认|发送失败|待确认/.test(value)
+      ok: /^(已读|送达|已送达|未读)$/.test(value),
+      bad: /等待对方确认|发送失败|待确认|发送中/.test(value)
         || /发送失败|等待对方确认|发送中/.test(raw),
     };
   };
@@ -597,7 +597,7 @@ async function run() {
     cleanup,
   });
   if (mode !== "probe" && mode !== "send") return fail("UNKNOWN", "CHECK_MODE", "none");
-  if (__ARGS__.attachments || !__ARGS__.owner || !stopFile || profileId !== "Profile 1" || !space || !url || !validUrl || !company || !title || !accountId || accountId !== profileId) {
+  if (__ARGS__.attachments || !__ARGS__.owner || !stopFile || !profileId.trim() || /[\x00-\x1f]/.test(profileId) || !space || !url || !validUrl || !company || !title || !accountId || accountId !== profileId) {
     return fail("UNKNOWN", "CHECK_ARGS", "none");
   }
   if (mode === "probe") {

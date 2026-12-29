@@ -193,6 +193,12 @@ pub fn handle_tray_gesture(app: &AppHandle<Wry>, session: &TraySession, gesture:
 
 pub fn toggle_monitor_from_menu(app: &AppHandle<Wry>, session: &TraySession) -> bool {
     let paused = crate::monitor::toggle();
+    if let Some(state) = app.try_state::<Arc<AppState>>() {
+        if state.db.set_setting("monitor_paused", &paused.to_string()).is_err() {
+            crate::monitor::set_paused(!paused);
+            return !paused;
+        }
+    }
     let _ = session.sync_toggle_text();
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         state.log_event(

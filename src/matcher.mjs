@@ -1112,7 +1112,15 @@ export function selectTopBatchJobIds(jobs = [], limit = 20, activeProfileId = "P
     if (!j || j.filter_status === "FILTERED" || j.blacklisted) continue;
     if (CONTACTED_JOB_STATUSES.has(j.status)) continue;
     const hist = Array.isArray(j.company_history) ? j.company_history : [];
-    if (hist.some((h) => h.status !== "DRAFT" && (!h.profile_id || h.profile_id === activeProfileId))) continue;
+    const hasBlockingHistory = hist.some((h) => {
+      if (!h) return false;
+      if (h.profile_id && h.profile_id !== activeProfileId) return false;
+      if (h.history_class) {
+        return h.history_class === "REAL_APPLIED_OR_CONTACTED" || h.history_class === "UNKNOWN_NEEDS_VERIFY";
+      }
+      return h.status !== "DRAFT";
+    });
+    if (hasBlockingHistory) continue;
     picked.push(j.id);
     if (picked.length >= cap) break;
   }

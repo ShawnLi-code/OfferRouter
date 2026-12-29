@@ -2,7 +2,7 @@ health GET health read 健康检查
 preflight GET preflight read 环境预检
 profiles GET ego/profiles read 浏览器配置列表
 state GET state read 桌面状态含个人资料
-jobs GET state read 岗位列表，默认50条最多200条 page limit
+jobs GET state read 岗位列表，默认50条最多200条 page limit platform status native_stage search favorite_only
 export GET export read 导出业务记录
 update_check GET update/check act 检查更新
 update_apply POST update/apply act 安装官方更新
@@ -53,3 +53,11 @@ official POST jobs/:id/official-contact act 官网联系方式 id! profileId
 deliver POST jobs/:id/deliver act 单次投递 id! profileId greetingText autoSend sendImageResume onlySendImage platformStage
 finish POST ego/spaces/:id/finish act 关闭任务空间 id!
 cancel POST tasks/cancel act 取消本进程任务
+platform_meta GET platforms/meta read 原生阶段与平台能力
+onboarding_status GET onboarding/status read 环境与首投就绪检查
+auto_greet_status GET auto-greet/status read 本轮自动投递与单平台回执
+auto_greet_stop POST auto-greet/stop act 停止本轮自动投递
+monitor_status GET monitor/status read 刷新计划、时段与平台熔断状态
+monitor_toggle POST monitor/toggle act 暂停或恢复后台监控，可同时开关回复刷新 paused enabled
+email_status GET email-notify/status read 邮件通知就绪状态
+email_test POST email-notify/test act 仅向现有配置发测试邮件，须明确确认 confirm!

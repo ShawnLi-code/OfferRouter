@@ -35,6 +35,8 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
+    let profile_id = state.db.active_profile_id();
+    let state = state.for_profile(&profile_id)?;
     let inbox = a["kind"] == "inbox";
     let id = a["id"].as_i64().unwrap_or(0);
     if !inbox && id <= 0 {
@@ -67,7 +69,7 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
         "nowcoder" => vec!["www.nowcoder.com"],
         _ => return Err("非招聘平台".into()),
     };
-    let profile = "Profile 1";
+    let profile = profile_id.as_str();
     if state
         .db
         .get_platform_sync_states()
@@ -106,7 +108,7 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
     if inbox {
         meta["kind"] = json!("inbox");
     }
-    let dir = &state.db.resume_assets_dir;
+    let dir = state.db.resume_dir(false)?;
     let script = include_str!("../../ego_scripts/conversation.js");
     let scope = if platform == "boss" {
         profile.into()
@@ -220,8 +222,7 @@ pub(super) async fn call(state: &AppState, a: &Value) -> Result<Value, String> {
         .write(true)
         .create_new(true)
         .open(
-            dir.parent()
-                .ok_or("数据目录无效")?
+            state.db.data_dir
                 .join(format!("conversation-{lock}.attempt")),
         )
         .map_err(|_| "本条来信已有同类尝试或无法登记，勿重试")?;

@@ -1,6 +1,7 @@
 #[path = "patrol_result.rs"]
 mod patrol_result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::Timelike;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -22,7 +23,7 @@ use crate::ego::{
     normalize_parsed_resume, parse_marked_json, parse_patrol_progress_line,
     run_ego_script_in_slot, search_companies_intel_via_ego, SlotManager, DELIVER_BOSS_JS,
     DELIVER_JOB51_JS, DELIVER_LIEPIN_JS, DELIVER_NOWCODER_JS, DELIVER_ZHAOPIN_JS,
-    FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS, OPEN_BOSS_JOB_JS,
+    FETCH_CHAT_MSGS_JS, FETCH_PHONE_JS, FINISH_SPACE_JS, OPEN_BOSS_JOB_JS, OPEN_BOSS_CHAT_JS,
     RENDER_RESUME_IMAGE_JS, RENDER_RESUME_PDF_JS, RESUME_PRINT_HTML, SCRAPE_BOSS_JS,
     SCRAPE_JOB51_JS, SCRAPE_LIEPIN_JS, SCRAPE_NOWCODER_JS, SCRAPE_ZHAOPIN_JS,
     SEARCH_OFFICIAL_CONTACT_JS, SEND_BOSS_REPLY_JS, SYNC_BOSS_CHATS_JS, SYNC_RESUME_JS,
@@ -35,7 +36,7 @@ use crate::matcher::{
     is_voice_outbound_job, match_resume_to_job, pick_greeting_by_template_style,
 };
 use crate::platform_sync::{
-    normalize_platform, platform_label, reconcile_platform_items, sync_platforms,
+    normalize_platform, platform_label, reconcile_platform_items_with_mode,
 };
 use crate::profiles::{
     company_risk_modes, experience_mode_options, find_boss_city_by_code, find_boss_city_by_name,
@@ -63,12 +64,14 @@ impl EventSink for NoopEventSink {
     fn emit(&self, _event_name: &str, _payload: Value) {}
 }
 
+#[derive(Clone)]
 pub struct AppState {
+    profile_lock: Arc<Mutex<()>>,
     pub db: Arc<Database>,
     pub slots: Arc<SlotManager>,
-    pub recent_logs: Mutex<Vec<Value>>,
-    pub patrol_running: AtomicBool,
-    pub desktop_mode: AtomicBool,
+    pub recent_logs: Arc<Mutex<Vec<Value>>>,
+    pub patrol_running: Arc<AtomicBool>,
+    pub desktop_mode: Arc<AtomicBool>,
     pub event_sink: Arc<dyn EventSink>,
 }
 
@@ -246,11 +249,30 @@ impl AppState {
         Self {
             db,
             slots: Arc::new(SlotManager::new()),
-            recent_logs: Mutex::new(Vec::new()),
-            patrol_running: AtomicBool::new(false),
-            desktop_mode: AtomicBool::new(false),
+            profile_lock: Arc::new(Mutex::new(())),
+            recent_logs: Arc::new(Mutex::new(Vec::new())),
+            patrol_running: Arc::new(AtomicBool::new(false)),
+            desktop_mode: Arc::new(AtomicBool::new(false)),
             event_sink,
         }
+    }
+
+    pub fn for_profile(&self, target_profile_id: &str) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            db: Arc::new(self.db.for_profile(target_profile_id)?),
+            ..self.clone()
+        }))
+    }
+
+    fn check_binding(&self, value: &Value) -> Result<(), ApiResponse> {
+        let Some(profile) = value.as_str().filter(|p| crate::db::valid_profile_id(p)) else {
+            return Err(ApiResponse::err(400, "无效的账号绑定"));
+        };
+        if profile != self.db.active_profile_id()
+            && (self.patrol_running.load(Ordering::SeqCst) || crate::auto_greet::status()["running"] == true) {
+            return Err(ApiResponse::err(409, "巡检或自动首招呼运行中，禁止切换账号"));
+        }
+        Ok(())
     }
 
     pub fn mark_desktop_mode(&self) {
@@ -309,15 +331,7 @@ impl ApiResponse {
 }
 
 fn get_active_profile_id(db: &Database) -> String {
-    let tracks = db.get_tracks();
-    tracks
-        .first()
-        .and_then(|t| t.get("profile_id"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| db.get_setting("active_profile_id"))
-        .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_string())
+    db.active_profile_id()
 }
 
 fn parse_watchlist_keywords(settings: &HashMap<String, String>) -> Vec<String> {
@@ -1192,6 +1206,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
 
     let mut masked_settings = Map::new();
     for (k, v) in &settings {
+        if k.starts_with("email_") && !crate::email_summary::mail_config::EMAIL_PUBLIC_KEYS.contains(&k.as_str()) {continue;}
         if k == "llm_api_key" || k == "amap_api_key" {
             masked_settings.insert(
                 k.clone(),
@@ -1232,6 +1247,11 @@ pub fn build_state_payload(state: &AppState) -> Value {
         .values()
         .filter_map(|b| b.get("company_name").and_then(|v| v.as_str()))
         .collect();
+
+    let active_pid_for_yu = get_active_profile_id(&state.db);
+    let yu_locks = state.db.load_unread_followup_locks(&active_pid_for_yu, "boss");
+    let yu_ledger = state.db.list_unread_followup_ledger(&active_pid_for_yu);
+    let yu_now_ms = chrono::Utc::now().timestamp_millis();
 
     let slim_jobs: Vec<Value> = all_jobs
         .iter()
@@ -1319,6 +1339,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
                 "status": j.get("status").cloned().unwrap_or(json!("NEW")),
                 "notes": j.get("notes").cloned().unwrap_or(json!("")),
                 "platform": j.get("platform").cloned().unwrap_or(json!("boss")),
+                "platform_stage_key": j["platform_stage_key"],
                 "platform_stage": j.get("platform_stage").cloned().unwrap_or(json!("")),
                 "last_synced_at": j.get("last_synced_at").cloned().unwrap_or(json!("")),
                 "external_meta": j.get("external_meta").cloned().unwrap_or(json!({})),
@@ -1357,6 +1378,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
                     "image_delivery": j.pointer("/tailored_resume/image_delivery").cloned().unwrap_or(json!("NONE")),
                 },
                 "chat_messages": j.get("chat_messages").cloned().unwrap_or(json!([])),
+                "yesterday_unread": crate::unread_followup::evaluate_yesterday_unread(j, &yu_locks, yu_now_ms),
                 "company_history": comp_hist,
                 "blacklisted": is_bl,
             })
@@ -1374,7 +1396,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
     let today_by_plat = state.db.count_today_deliveries_by_platform(&active_pid);
     let plat_limits = state.db.get_platform_daily_limits();
     let mut platform_quotas = Map::new();
-    for p in ["boss", "zhaopin", "job51", "nowcoder", "official"] {
+    for p in ["boss", "zhaopin", "job51", "nowcoder", "liepin", "official"] {
         let used = today_by_plat.get(p).copied().unwrap_or(0);
         let limit = plat_limits
             .get(p)
@@ -1401,10 +1423,14 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "browser_concurrency": state.slots.max_browser_concurrency(),
         "resumes": state.db.get_all_resumes(),
         "resume_image": state.db.get_resume_image_meta(),
+        "active_profile_id": active_pid,
+        "legacy_unknown_count": state.db.count_legacy_unknown_jobs(),
         "jobs": slim_jobs,
+        "unread_followup_ledger": yu_ledger,
         "blacklist": state.db.list_blacklist(),
         "funnel": state.db.get_funnel_stats_from_jobs(&all_jobs, None),
         "patrol_runs": state.db.list_patrol_runs(25),
+        "patrol_outcomes": state.db.latest_patrol_outcomes(),
         "scrape_telemetry": state.db.get_scrape_telemetry_from_jobs(&all_jobs),
         "logs": state.db.list_delivery_logs(400),
         "platform_defs": PLATFORM_DEFS.iter().map(|d| json!({ "platform": d.platform, "label": d.label, "short_label": d.short_label })).collect::<Vec<_>>(),
@@ -1414,7 +1440,7 @@ pub fn build_state_payload(state: &AppState) -> Value {
         "email_summary": crate::email_summary::status_payload(&state.db),
         "activeLock": state.slots.get_active_summary(),
         "patrolRunning": state.patrol_running.load(Ordering::Relaxed),
-        "monitorPaused": crate::monitor::is_paused(),
+        "monitorPaused": crate::monitor::is_paused() || settings.get("monitor_paused").is_some_and(|v|v=="true"),
         "defaultWatchlist": parse_watchlist_keywords(&settings),
         "profile_presets": serialize_profile_presets(),
         "city_options": BOSS_CITY_OPTIONS.iter().map(|c| json!({ "code": c.code, "name": c.name })).collect::<Vec<_>>(),
@@ -1434,6 +1460,8 @@ pub async fn sync_boss_chats_once(
     profile_id: &str,
     mode: &str,
 ) -> Result<Value, String> {
+    let scoped = state.for_profile(profile_id)?;
+    let state = scoped.as_ref();
     let mode = if mode == "full" { "full" } else { "incremental" };
     let settings = state.db.get_settings();
     let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
@@ -1463,14 +1491,16 @@ pub async fn sync_boss_chats_once(
         |line| state.log_event(line, "info"),
     )
     .await;
-    let (combined, _, _) = run_res?;
-    let parsed = parse_marked_json(&combined)
-        .unwrap_or_else(|_| json!({ "status": "OK", "chats": [] }));
-    if parsed.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+    let (combined, timed_out, aborted) = run_res?;
+    if timed_out || aborted {return Err("同步超时或取消".into());}
+    let parsed = parse_marked_json(&combined)?;
+    if matches!(parsed["status"].as_str(),Some("VERIFICATION_REQUIRED"|"AUTH_EXPIRED")) {
+        crate::auto_greet::trip_platform(state,"boss",parsed["status"].as_str().unwrap());
         let mut out = parsed;
         out["mode"] = json!(mode);
         return Ok(out);
     }
+    if parsed["status"]!="OK" {return Err("会话同步未就绪".into());}
     let chats = parsed
         .get("chats")
         .and_then(|v| v.as_array())
@@ -1478,10 +1508,22 @@ pub async fn sync_boss_chats_once(
         .unwrap_or_default();
     let norm_items: Vec<Value> = chats
         .iter()
-        .map(crate::platform_sync::normalize_boss_chat_item)
+        .enumerate()
+        .map(|(idx, ch)| {
+            let mut item = crate::platform_sync::normalize_boss_chat_item(ch);
+            if item.get("list_order").and_then(Value::as_i64).is_none() {
+                item["list_order"] = json!(idx as i64);
+            }
+            item
+        })
         .collect();
-    let rec = reconcile_platform_items(&state.db, "boss", &norm_items, profile_id);
-    if state.is_desktop_mode() {
+    let sync_mode = if mode == "full" {
+        "full_history"
+    } else {
+        "incremental"
+    };
+    let rec = reconcile_platform_items_with_mode(&state.db, "boss", &norm_items, profile_id, sync_mode);
+    if state.is_desktop_mode() && sync_mode != "full_history" {
         let new_events = rec
             .get("newEvents")
             .and_then(Value::as_array)
@@ -1490,8 +1532,8 @@ pub async fn sync_boss_chats_once(
         crate::email_summary::trigger_after_sync(state.db.clone(), &new_events);
     }
     let new_ev_cnt = rec["newEvents"].as_array().map(|a| a.len()).unwrap_or(0);
-    let _ = state.db.update_platform_sync_state(
-        "boss",
+    state.db.update_platform_sync_state_for(
+        profile_id, "boss",
         &json!({
             "status": "OK",
             "breaker_date": "",
@@ -1505,7 +1547,7 @@ pub async fn sync_boss_chats_once(
                 "newEventsCount": new_ev_cnt
             }
         }),
-    );
+    )?;
     Ok(json!({
         "ok": true,
         "status": "OK",
@@ -1629,22 +1671,95 @@ pub fn open_url_in_google_chrome(target_url: &str) -> Result<Value, String> {
     Ok(json!({ "browser": "系统默认浏览器", "url": target_url }))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PatrolAutoGreetGate {
+    pub risk: bool,
+    pub boss_ready: bool,
+    pub failures: Vec<String>,
+}
+
+/// A top-level safety signal is global only when it cannot be traced to a specific site.
+pub(crate) fn evaluate_patrol_auto_greet_gate(
+    status: &str,
+    platform_results: Option<&serde_json::Map<String, Value>>,
+) -> PatrolAutoGreetGate {
+    let mut risk = matches!(status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED");
+    let mut boss_seen = false;
+    let mut boss_ready = false;
+    let mut failures = Vec::new();
+    match platform_results {
+        Some(results) => {
+            for (plat, result) in results {
+                let st = result.get("status").and_then(Value::as_str).unwrap_or("");
+                if matches!(st, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED") {
+                    risk = false;
+                }
+                if plat == "boss" {
+                    boss_seen = true;
+                    boss_ready = st == "OK";
+                    if !boss_ready {
+                        failures.push(format!("boss:{st}"));
+                    }
+                } else if st != "OK" && st != "SKIPPED_BREAKER" {
+                    failures.push(format!("{plat}:{st}"));
+                }
+            }
+            if !boss_seen {
+                boss_ready = true;
+            }
+        }
+        None => {
+            boss_ready = false;
+        }
+    }
+    PatrolAutoGreetGate {
+        risk,
+        boss_ready,
+        failures,
+    }
+}
+
+pub(crate) fn parse_auto_greet_max(value: Option<&Value>) -> Option<usize> {
+    let raw = match value {
+        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_u64().and_then(|v| i64::try_from(v).ok())),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }?;
+    (raw > 0).then(|| raw.clamp(1, 50) as usize)
+}
+
 pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Value, String> {
     let auto_greet = opts.get("autoGreet").and_then(Value::as_bool) == Some(true);
+    if auto_greet && !state.is_desktop_mode(){return Err("自动投递仅允许桌面端单次授权".into());}
+    if auto_greet && opts.get("platforms").is_some_and(|v|!v.as_array().is_some_and(|a|!a.is_empty() && a.iter().all(|p|
+        matches!(p.as_str(),Some("boss"|"job51"|"zhaopin"|"nowcoder"|"liepin"))))) {
+        return Err("投递平台列表无效".into());
+    }
     let auto_greet_image_first =
         opts.get("autoGreetImageFirst").and_then(Value::as_bool) == Some(true);
     if auto_greet_image_first && !auto_greet {
         return Err("先图片再文字仅依赖本轮明确手动首招呼授权".to_string());
     }
-    if state.patrol_running.swap(true, Ordering::SeqCst) {
-        return Err("已有巡检任务正在执行中，请稍候".to_string());
-    }
+    let scoped = {
+        let _guard = state.profile_lock.lock().unwrap();
+        let profile = state.db.active_profile_id();
+        if opts.get("profileId").is_some_and(|p| p.as_str() != Some(&profile)) {
+            return Err("巡检账号与当前账号不一致".into());
+        }
+        let scoped = state.for_profile(&profile)?;
+        if state.patrol_running.swap(true, Ordering::SeqCst) {
+            return Err("已有巡检任务正在执行中，请稍候".to_string());
+        }
+        scoped
+    };
+    let state = &scoped;
+    let auto_greet_max = parse_auto_greet_max(opts.get("autoGreetMax"));
     let mut run = if auto_greet {
-        let begun = if auto_greet_image_first {
-            crate::auto_greet::begin_with_image_first(state.as_ref(), true)
-        } else {
-            crate::auto_greet::begin()
-        };
+        let begun = crate::auto_greet::begin_with_options(
+            state.as_ref(),
+            auto_greet_image_first,
+            auto_greet_max,
+        );
         match begun {
             Ok(run) => {
                 if auto_greet_image_first {
@@ -1663,44 +1778,97 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
     let res = run_daily_patrol_inner(state, opts, auto_greet).await;
     match res {
         Ok((mut payload, jobs, patrol_run_id)) => {
+            let jobs_for_outcomes = jobs.clone();
             let mut auto_status: Option<Value> = None;
             if let Some(mut run) = run.take() {
+                if let Some(id) = patrol_run_id {
+                    run.set_patrol_run_id(id);
+                }
                 let status = payload.get("status").and_then(|v| v.as_str()).unwrap_or("OK");
-                let mut risk = matches!(status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED");
-                let mut all_ok = status == "OK";
-                let mut failures: Vec<String> = Vec::new();
-                match payload.get("platformResults").and_then(|v| v.as_object()) {
-                    Some(results) => {
-                        for (plat, result) in results {
-                            let st = result.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                            if matches!(st, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED" | "SKIPPED_BREAKER") {
-                                risk = true;
-                            }
-                            if st != "OK" {
-                                all_ok = false;
-                                if st != "SKIPPED_BREAKER" {
-                                    failures.push(format!("{plat}:{st}"));
-                                }
-                            }
-                        }
-                    }
-                    None => all_ok = false,
-                }
-                if risk {
+                let gate = evaluate_patrol_auto_greet_gate(
+                    status,
+                    payload.get("platformResults").and_then(|v| v.as_object()),
+                );
+                if gate.risk {
                     run.risk();
-                } else if all_ok {
-                    crate::auto_greet::finish(&mut run, state.as_ref(), jobs).await;
+                } else if let Some(results)=payload["platformResults"].as_object() {
+                    for (platform,result) in results {
+                        let code=result["status"].as_str().unwrap_or("FAILED");
+                        run.record(platform,code,0,"");
+                    }
+                    let eligible=jobs.into_iter().filter(|j|j["platform"].as_str().is_some_and(|p|
+                        results.get(p).is_some_and(|r|r["status"]=="OK"))).collect();
+                    crate::auto_greet::finish(&mut run,state.as_ref(),eligible).await;
                 } else {
-                    let reason = if failures.is_empty() {
-                        status.to_string()
-                    } else {
-                        failures.join("; ")
-                    };
-                    run.log(&reason);
+                    run.set_zero_reason("巡检结果缺失，禁止发送");
                 }
+                drop(run);
                 auto_status = Some(crate::auto_greet::status());
+                payload["autoGreet"]=json!(auto_status);
             }
             if let Some(id) = patrol_run_id {
+                // Ensure every new job from this patrol batch has an explicit outcome.
+                let profile = get_active_profile_id(&state.db);
+                let existing_ids: HashSet<i64> = state
+                    .db
+                    .list_patrol_outcomes(id, &profile)
+                    .into_iter()
+                    .filter_map(|o| o.get("job_id").and_then(Value::as_i64))
+                    .collect();
+                let mut fallback: Vec<Value> = Vec::new();
+                for job in &jobs_for_outcomes {
+                    let Some(jid) = job.get("id").and_then(Value::as_i64) else {
+                        continue;
+                    };
+                    if existing_ids.contains(&jid) {
+                        continue;
+                    }
+                    let filter_status = job
+                        .get("filter_status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("PASS");
+                    let (code, reason) = if filter_status != "PASS" {
+                        let fr = job.get("filter_reason").and_then(Value::as_str).unwrap_or("");
+                        (
+                            "FILTERED_OUT",
+                            if fr.trim().is_empty() {
+                                "岗位未通过筛选，未发起打招呼".to_string()
+                            } else {
+                                format!("岗位未通过筛选（{}），未发起打招呼", fr.trim())
+                            },
+                        )
+                    } else if job.get("status").and_then(Value::as_str) == Some("PREPARED") {
+                        (
+                            "PREPARED_HANDOFF",
+                            "已打开聊天页但未收到平台发送回执，为防重复未自动补发，请打开原页核实"
+                                .to_string(),
+                        )
+                    } else if auto_status.is_none() {
+                        (
+                            "PATROL_ONLY",
+                            "本轮仅巡检未开启自动首招呼，未发起打招呼".to_string(),
+                        )
+                    } else {
+                        (
+                            "NOT_SELECTED_CAP",
+                            "本轮自动打招呼已达发送上限或未排入发送队列，未发起打招呼"
+                                .to_string(),
+                        )
+                    };
+                    fallback.push(json!({
+                        "job_id": jid,
+                        "outcome_code": code,
+                        "reason_text": reason,
+                        "evidence": {
+                            "source": "patrol",
+                            "filter_status": filter_status,
+                            "job_status": job.get("status").cloned().unwrap_or(json!("NEW")),
+                        }
+                    }));
+                }
+                if !fallback.is_empty() {
+                    let _ = state.db.insert_patrol_outcomes(id, &profile, &fallback);
+                }
                 let final_summary = payload
                     .get("runSummary")
                     .map(|rs| format_result_summary(rs, auto_status.as_ref()))
@@ -1713,11 +1881,7 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
         }
         Err(e) => {
             if let Some(run) = run.take() {
-                if e.contains("熔断") {
-                    run.risk();
-                } else {
-                    run.log(&e);
-                }
+                run.log(&e);
             }
             state.patrol_running.store(false, Ordering::SeqCst);
             Err(e)
@@ -1728,7 +1892,7 @@ pub async fn run_daily_patrol(state: &Arc<AppState>, opts: &Value) -> Result<Val
 async fn run_daily_patrol_inner(
     state: &Arc<AppState>,
     opts: &Value,
-    collect_boss_new: bool,
+    collect_new: bool,
 ) -> Result<(Value, Vec<Value>, Option<i64>), String> {
     let settings = state.db.get_settings();
     let tracks = state.db.get_tracks();
@@ -1738,18 +1902,24 @@ async fn run_daily_patrol_inner(
         .map(String::from)
         .unwrap_or_else(|| get_active_profile_id(&state.db));
 
-    let target_platforms: Vec<String> = if let Some(arr) = opts.get("platforms").and_then(|v| v.as_array()) {
-        let mut out: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(normalize_platform))
+    let configured = settings.get("auto_greet_platforms")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+        .unwrap_or_default();
+    let mut target_platforms = match opts.get("platforms").and_then(Value::as_array) {
+        Some(arr) => arr.iter().filter_map(Value::as_str).map(normalize_platform)
             .filter(|p| matches!(p.as_str(), "boss" | "zhaopin" | "job51" | "nowcoder" | "liepin"))
-            .collect();
-        let mut seen = HashSet::new();
-        out.retain(|p| seen.insert(p.clone()));
-        if out.is_empty() { vec!["boss".to_string()] } else { out }
-    } else {
-        vec!["boss".to_string()]
+            .collect::<Vec<_>>(),
+        None if collect_new => configured.clone(),
+        _ => Vec::new(),
     };
+    let mut seen = HashSet::new();
+    target_platforms.retain(|p| seen.insert(p.clone()));
+    if target_platforms.is_empty() {
+        if collect_new {
+            return Err("请先启用自动投递平台".into());
+        }
+        target_platforms.push("boss".to_string());
+    }
 
     let boss_breaker = tracks
         .iter()
@@ -1758,52 +1928,28 @@ async fn run_daily_patrol_inner(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let plat_states = state.db.get_platform_sync_states();
-    let zhaopin_breaker = plat_states
-        .iter()
-        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("zhaopin"))
-        .and_then(|s| s.get("breaker_active"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let job51_breaker = plat_states
-        .iter()
-        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("job51"))
-        .and_then(|s| s.get("breaker_active"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let nowcoder_breaker = plat_states
-        .iter()
-        .find(|s| s.get("platform").and_then(|v| v.as_str()) == Some("nowcoder"))
-        .and_then(|s| s.get("breaker_active"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    let mut runnable_platforms: Vec<String> = Vec::new();
+    let mut runnable_platforms = Vec::new();
+    let mut platform_results = json!({});
     for p in &target_platforms {
-        if p == "liepin" && plat_states.iter().any(|s| s["platform"] == "liepin" && s["breaker_active"] == true) {
-            state.log_event("猎聘今日已熔断，跳过猎聘巡检", "warn");
-            continue;
-        }
-        if p == "boss" && boss_breaker {
-            state.log_event(&format!("⚠️ Boss 账号 {profile_id} 今日已熔断，跳过 Boss 巡检"), "warn");
-            continue;
-        }
-        if p == "zhaopin" && zhaopin_breaker {
-            state.log_event("⚠️ 智联招聘今日已熔断，跳过智联巡检", "warn");
-            continue;
-        }
-        if p == "job51" && job51_breaker {
-            state.log_event("⚠️ 前程无忧 51job 今日已熔断，跳过 51job 巡检", "warn");
-            continue;
-        }
-        if p == "nowcoder" && nowcoder_breaker {
-            state.log_event("⚠️ 牛客网今日已熔断，跳过牛客巡检", "warn");
-            continue;
-        }
-        if !runnable_platforms.contains(p) {
+        let channel = plat_states.iter().find(|s| s["platform"] == p.as_str());
+        let disabled = (collect_new && !configured.contains(p))
+            || channel.is_none_or(|s| s["enabled"] != true);
+        let broken = (p == "boss" && boss_breaker)
+            || channel.is_some_and(|s| s["breaker_active"] == true);
+        if disabled || broken {
+            let status = if disabled { "DISABLED" } else { "SKIPPED_BREAKER" };
+            platform_results[p] = json!({"status":status,"jobIds":[]});
+            state.log_event(&format!("{p} 已停用或熔断，本轮跳过"), "warn");
+        } else {
             runnable_platforms.push(p.clone());
         }
     }
     if runnable_platforms.is_empty() {
+        if collect_new {
+            return Ok((json!({"status":"SKIPPED","platformResults":platform_results,
+                "scanned":0,"savedCount":0,"kept":0,"filtered":0,
+                "summary":"所选自动投递渠道均已停用或熔断"}), Vec::new(), None));
+        }
         return Err(format!("所选巡检渠道均已触发当日防封熔断（{profile_id}），请先解除熔断或切换渠道"));
     }
 
@@ -1876,7 +2022,7 @@ async fn run_daily_patrol_inner(
     let mut early_stop_known = false;
     let mut details: Vec<Value> = Vec::new();
     let mut verification_hit: Option<Value> = None;
-    let mut new_boss_jobs: Vec<Value> = Vec::new();
+    let mut new_delivery_jobs: Vec<Value> = Vec::new();
 
     if let Some(first_kw) = keywords.first() {
         state.emit_event(
@@ -1984,7 +2130,7 @@ async fn run_daily_patrol_inner(
                     "safeMinDelay": min_delay,
                     "safeMaxDelay": max_delay,
                     "maxClickBudget": (max_per_kw + 5).min(45),
-                    "earlyStopKnownStreak": 15,
+                    "earlyStopKnownStreak": if collect_new { 60 } else { 15 },
                     "minHrActive": min_hr_active,
                 });
 
@@ -2035,10 +2181,6 @@ async fn run_daily_patrol_inner(
     let mut kw_early_map: HashMap<String, Value> = HashMap::new();
     let mut seen_external: HashSet<String> = HashSet::new();
 
-    let mut platform_results = json!({});
-    for platform in &target_platforms {
-        platform_results[platform] = json!({"status":"SKIPPED_BREAKER","jobIds":[]});
-    }
     for (plat, run_res) in outcomes {
         let mut job_ids = Vec::new();
         let mut save_failed = 0;
@@ -2129,12 +2271,12 @@ async fn run_daily_patrol_inner(
                         Ok((saved, is_new)) => {
                             if let Some(id) = saved["id"].as_i64() {
                                 job_ids.push(id);
-                                if collect_boss_new && is_new && plat == "boss" {
+                                if is_new {
                                     if let Some(row) = state.db.get_job_by_id(id) {
-                                        if row.get("platform").and_then(|v| v.as_str()) == Some("boss")
-                                            && !new_boss_jobs.iter().any(|j| j["id"].as_i64() == Some(id))
+                                        if row.get("platform").and_then(|v| v.as_str()) == Some(plat.as_str())
+                                            && !new_delivery_jobs.iter().any(|j| j["id"].as_i64() == Some(id))
                                         {
-                                            new_boss_jobs.push(row);
+                                            new_delivery_jobs.push(row);
                                         }
                                     }
                                 }
@@ -2170,19 +2312,7 @@ async fn run_daily_patrol_inner(
                 );
                 if st == "VERIFICATION_REQUIRED" || st == "AUTH_EXPIRED" {
                     if let Some(parsed) = parsed_opt {
-                        if plat == "boss" {
-                            state.db.set_track_breaker(&profile_id, "巡检采集过程中触发安全验证");
-                        } else {
-                            let _ = state.db.update_platform_sync_state(
-                                &plat,
-                                &json!({
-                                    "profile_id": profile_id,
-                                    "status": st,
-                                    "breaker_date": today_date_str(),
-                                    "breaker_reason": format!("{plat} 巡检触发登录或安全验证"),
-                                }),
-                            );
-                        }
+                        crate::auto_greet::trip_platform(state,&plat,&st);
                         if verification_hit.is_none() {
                             verification_hit = Some(parsed.clone());
                         }
@@ -2264,7 +2394,7 @@ async fn run_daily_patrol_inner(
             "kept": total_kept,
             "summary": summary_text,
             "runSummary": patrol_run_summary,
-        }), new_boss_jobs, patrol_run_id));
+        }), new_delivery_jobs, patrol_run_id));
     }
 
     Ok((json!({
@@ -2275,7 +2405,7 @@ async fn run_daily_patrol_inner(
         "filtered": total_filtered,
         "summary": summary_text,
         "runSummary": patrol_run_summary,
-    }), new_boss_jobs, patrol_run_id))
+    }), new_delivery_jobs, patrol_run_id))
 }
 
 fn normalize_boss_chat_text(raw: &str) -> String {
@@ -2353,6 +2483,19 @@ fn canonical_boss_chat_message(msg: &Value) -> Option<Value> {
     }))
 }
 
+fn focus_ego_main_window() {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        use std::os::windows::process::CommandExt;
+        let ps = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W32EgoF { [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int n); [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr h); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, IntPtr pid); [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint a, uint b, bool f); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool altTab); [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId(); }' -ErrorAction SilentlyContinue; $ps = Get-Process ego -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -ne '' }; $p = $ps | Where-Object { $_.MainWindowTitle -like '*BOSS*' -or $_.MainWindowTitle -like '*直聘*' -or $_.MainWindowTitle -like '*测试工程师*' } | Select-Object -First 1; if (-not $p) { $p = $ps | Select-Object -First 1 }; if ($p) { $h = $p.MainWindowHandle; $fg = [W32EgoF]::GetForegroundWindow(); $ft = [W32EgoF]::GetWindowThreadProcessId($fg, [IntPtr]::Zero); $ct = [W32EgoF]::GetCurrentThreadId(); [W32EgoF]::AttachThreadInput($ct, $ft, $true) | Out-Null; [W32EgoF]::ShowWindowAsync($h, 9) | Out-Null; [W32EgoF]::BringWindowToTop($h) | Out-Null; [W32EgoF]::SetForegroundWindow($h) | Out-Null; [W32EgoF]::SwitchToThisWindow($h, $true); [W32EgoF]::AttachThreadInput($ct, $ft, $false) | Out-Null }"#;
+        let _ = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+}
+
 fn canonical_boss_chat_snapshot(value: Option<&Value>) -> Result<Vec<Value>, &'static str> {
     let rows = value.and_then(Value::as_array).ok_or("INCOMPLETE")?;
     if rows.is_empty() {
@@ -2369,6 +2512,185 @@ fn canonical_boss_chat_snapshot(value: Option<&Value>) -> Result<Vec<Value>, &'s
         out.push(canonical);
     }
     Ok(out)
+}
+
+fn monitor_status(db: &Database) -> Value {
+    let settings = db.get_settings();
+    let get = |k: &str| settings.get(k).map(String::as_str).unwrap_or("");
+    let paused = get("monitor_paused") == "true";
+    let enabled = get("reply_sync_enabled") == "true";
+    let hours = get("reply_sync_active_hours");
+    let now_local = chrono::Local::now();
+    let in_active_hours = crate::is_within_reply_active_hours(hours, now_local.time());
+    let selected: Vec<String> =
+        serde_json::from_str::<Vec<String>>(get("reply_sync_platforms")).unwrap_or_default();
+    let states = db.get_platform_sync_states();
+    let eligible = crate::reply_sync_targets(db);
+    let tracks = db.get_tracks();
+    let mut skipped_platforms: Vec<Value> = Vec::new();
+    for p in &selected {
+        let row = states.iter().find(|s| s["platform"] == p.as_str());
+        let boss_track_breaker = *p == "boss"
+            && tracks
+                .iter()
+                .any(|t| t["breaker_active"] == true);
+        let reason = if row.is_none() {
+            Some("平台状态未初始化".to_string())
+        } else if row.is_some_and(|s| s["enabled"] == false) {
+            Some("平台已停用".to_string())
+        } else if row.is_some_and(|s| s["breaker_active"] == true) {
+            let detail = row
+                .and_then(|s| s.get("breaker_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("今日已触发安全验证");
+            Some(format!("平台今日防封熔断：{detail}"))
+        } else if boss_track_breaker {
+            let detail = tracks
+                .iter()
+                .find(|t| t["breaker_active"] == true)
+                .and_then(|t| t.get("breaker_reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("今日已触发安全验证");
+            Some(format!("主账号今日防封熔断：{detail}"))
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            skipped_platforms.push(json!({ "platform": p, "reason": reason }));
+        }
+    }
+    let inactive_reason = if paused {
+        "监控已手动暂停，请恢复后继续自动刷新".to_string()
+    } else if !enabled {
+        "自动刷新开关未开启，开启后才会定时同步".to_string()
+    } else if !in_active_hours {
+        let start = hours
+            .split_once('-')
+            .map(|(a, _)| a.trim())
+            .and_then(crate::parse_hhmm);
+        let when = match start {
+            Some(start_t) => {
+                let now_t = chrono::NaiveTime::from_hms_opt(
+                    now_local.hour(),
+                    now_local.minute(),
+                    now_local.second(),
+                )
+                .unwrap_or_else(|| chrono::NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+                if now_t < start_t {
+                    format!("今日 {}", start_t.format("%H:%M"))
+                } else {
+                    format!("明日 {}", start_t.format("%H:%M"))
+                }
+            }
+            None => "次日活跃时段开始时".to_string(),
+        };
+        format!("当前不在活跃时段（{hours}），下次恢复时间：{when}")
+    } else if eligible.is_empty() {
+        if selected.is_empty() {
+            "尚未勾选自动刷新平台，请先选择平台".to_string()
+        } else {
+            "全部勾选平台均已熔断或停用，请先处理平台验证或启用平台".to_string()
+        }
+    } else {
+        String::new()
+    };
+    json!({
+        "ok": true,
+        "paused": paused,
+        "enabled": enabled,
+        "reply_sync_enabled": enabled,
+        "reply_sync_interval_min": crate::reply_sync_interval_minutes(get("reply_sync_interval_min")),
+        "reply_sync_active_hours": hours,
+        "in_active_hours": in_active_hours,
+        "inactive_reason": inactive_reason,
+        "reply_sync_platforms": selected,
+        "eligible_platforms": eligible,
+        "skipped_platforms": skipped_platforms,
+        "last_reply_sync_at": get("last_reply_sync_at"),
+        "last_reply_sync_summary": get("last_reply_sync_summary"),
+        "catch_up_due": crate::reply_sync_overdue(&settings, chrono::Utc::now()),
+        "platforms": states,
+    })
+}
+
+pub(crate) fn native_delivery_args(
+    job: &Value, body: &Value, profile_id: &str, auto_send: bool, desktop: bool,
+) -> Value {
+    // Only a requested template may fall back to the saved draft. A cleared
+    // single-job input means apply without a greeting.
+    let nonempty = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let greeting = nonempty(&body["greetingText"])
+        .or_else(|| nonempty(&body["batchTarget"]["greetingText"]))
+        .or_else(|| nonempty(&body["templateStyle"])
+            .map(|style| pick_greeting_by_template_style(job, &style).trim().to_owned()))
+        .unwrap_or_default();
+    let strict_batch = body.get("batchTarget").is_some();
+    // Zhaopin binds the current account itself. The other three scripts only
+    // enter nativeDelivery on their strict path and read batchTarget.greetingText.
+    let bind_desktop = desktop && !strict_batch && job["platform"] != "zhaopin"
+        && auto_send && !greeting.is_empty() && body["chatGuard"].is_null();
+    let target = json!({"company_name":job["company_name"],"job_title":job["job_title"]});
+    let mut batch_target = if bind_desktop { target.clone() } else { body["batchTarget"].clone() };
+    if batch_target.is_object() {
+        batch_target["greetingText"] = json!(greeting);
+    }
+    json!({
+        "profileId":profile_id, "targetUrl":job["job_url"], "autoSend":auto_send,
+        "strictBatch":strict_batch || bind_desktop, "bindDesktop":bind_desktop,
+        "chatGuard":body["chatGuard"], "batchTarget":batch_target,
+        "greetingText":greeting, "job":target,
+    })
+}
+
+pub(crate) fn record_native_delivery(
+    db: &Database, job: &Value, args: &Value, action_code: &str, receipt: &Value,
+) -> Result<(), String> {
+    let id = job["id"].as_i64().ok_or("岗位编号缺失")?;
+    let platform = job["platform"].as_str().unwrap_or_default();
+    let previous = job["status"].as_str().unwrap_or("NEW");
+    let status = receipt["status"].as_str().unwrap_or("PREPARED_HANDOFF");
+    let existing = platform == "zhaopin" && status == "ALREADY_CONTACTED";
+    let applied = receipt["applied"] == true || existing
+        || (args["strictBatch"] == false && status == "SENT" && platform != "zhaopin");
+    let greeted = receipt["textSent"] == true;
+    let unknown = !applied && status == "UNKNOWN";
+    let mut patch = Map::new();
+    patch.insert("assigned_profile_id".into(), args["profileId"].clone());
+    if applied {
+        if !matches!(previous, "REPLIED" | "INTERVIEW" | "REJECTED") {
+            patch.insert("status".into(), json!("DELIVERED"));
+            patch.insert("platform_stage".into(), json!("已投递"));
+        }
+    } else if args["strictBatch"] == true && greeted {
+        patch.insert("status".into(), json!("PREPARED"));
+        patch.insert("platform_stage".into(), json!("已首招呼，未投简历"));
+    } else if !matches!(previous, "DELIVERED" | "REPLIED" | "INTERVIEW") {
+        patch.insert("status".into(), json!("PREPARED"));
+    }
+    let (action, log_status) = if unknown {
+        (action_code, "UNKNOWN")
+    } else if existing {
+        ("ALREADY_CONTACTED", "ALREADY_CONTACTED")
+    } else if applied {
+        (action_code, "DELIVERED")
+    } else if greeted {
+        ("FIRST_GREETING", "PREPARED")
+    } else {
+        ("PREFILL_HANDOFF", "PREPARED")
+    };
+    db.update_job_fields(id, &patch)?;
+    db.insert_delivery_log(&json!({
+        "job_id":id, "company_name":job["company_name"], "job_title":job["job_title"],
+        "track_key":"A", "profile_id":args["profileId"], "platform":platform,
+        "action":action, "status":log_status,
+        "greeting_text":if greeted { args["greetingText"].as_str() } else { None },
+        "text_sent":greeted,
+        "image_sent":receipt["imageSent"] == true,
+        "image_status":if receipt["imageSent"] == true { "SENT" } else { "NONE" },
+        "detail":if unknown { "投递结果未确认，请人工核实，禁止重复投递。" }
+                 else { receipt["message"].as_str().unwrap_or(status) },
+    }))?;
+    Ok(())
 }
 
 pub async fn dispatch(
@@ -2405,11 +2727,168 @@ pub(crate) async fn dispatch_desktop(
         serde_json::from_str(body_str).unwrap_or_else(|_| json!({}))
     };
 
+    // Bind account work before the first await. Handlers that can switch
+    // accounts serialize the change with patrol startup under profile_lock.
+    let binding = m == "POST" && (matches!(pathname.as_str(),
+        "/api/profile/switch" | "/api/profile/apply-preset" | "/api/settings")
+        || pathname.starts_with("/api/tracks/") && pathname != "/api/tracks/sync-phones"
+            && !pathname.ends_with("/clear-breaker"));
+    let state = if binding {
+        state
+    } else {
+        let sync = pathname.starts_with("/api/resumes/") && pathname.ends_with("/sync")
+            || matches!(pathname.as_str(), "/api/deliveries/sync-boss" | "/api/deliveries/sync-platforms" | "/api/platforms/probe");
+        let target_profile_id = match body.get("profileId").filter(|_| sync) {
+            Some(value) => value.as_str().unwrap_or_default().to_owned(),
+            None => state.db.active_profile_id(),
+        };
+        match state.for_profile(&target_profile_id) {
+            Ok(scoped) => scoped,
+            Err(e) => return ApiResponse::err(400, e),
+        }
+    };
+    if pathname.starts_with("/api/jobs/") {
+        if let Some(id) = pathname.split('/').nth(3).and_then(|v| v.parse::<i64>().ok()) {
+            if !state.db.owns_job(id) {
+                return ApiResponse::err(404, "岗位不存在");
+            }
+        }
+        let owner = state.db.active_profile_id();
+        let wrong_owner = |item: &Value| {
+            ["profileId", "profile_id", "assigned_profile_id", "account_profile_id", "source_profile_id"]
+                .iter().any(|k| item.get(*k).and_then(Value::as_str).is_some_and(|p| !p.is_empty() && p != owner))
+        };
+        if wrong_owner(&body) || body.get("profileId").is_some_and(|p| p.as_str() != Some(&owner))
+            || body.as_array().or_else(|| body["jobs"].as_array()).is_some_and(|jobs| jobs.iter().any(wrong_owner)) {
+            return ApiResponse::err(403, "岗位账号与当前账号不一致");
+        }
+        if let Some(ids) = body.get("jobIds") {
+            let Some(ids) = ids.as_array() else { return ApiResponse::err(400, "岗位列表无效") };
+            if ids.iter().any(|id| !id.as_i64().is_some_and(|id| state.db.owns_job(id))) {
+                return ApiResponse::err(404, "岗位不存在");
+            }
+        }
+    }
+
+    if m=="GET" && pathname=="/api/platforms/meta" {
+        return ApiResponse::ok(json!({"ok":true,"platforms":crate::platform_sync::platform_native_meta(),
+            "counts":crate::platform_sync::stage_counts(&state.db.get_jobs_for_state())}));
+    }
+    if m=="GET" && pathname=="/api/monitor/status" {return ApiResponse::ok(monitor_status(&state.db));}
+    if m == "POST" && pathname == "/api/platforms/probe" {
+        let profile_id = body
+            .get("profileId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| get_active_profile_id(&state.db));
+        let platforms = crate::platform_probe::normalize_requested_platforms(body.get("platforms"));
+        let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let result = crate::platform_probe::probe_platforms(&state, &profile_id, &platforms, force).await;
+        state.log_event(
+            &format!(
+                "已完成逐平台登录探测（{} · {} 个平台）",
+                profile_id,
+                result["results"].as_array().map(|a| a.len()).unwrap_or(0)
+            ),
+            "info",
+        );
+        return ApiResponse::ok(result);
+    }
+    if m == "POST" && pathname == "/api/profile/switch" {
+        let Some(profile) = body
+            .get("profileId")
+            .or_else(|| body.get("profile_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return ApiResponse::err(400, "缺少有效的 profileId");
+        };
+        let _guard = state.profile_lock.lock().unwrap();
+        if !crate::db::valid_profile_id(profile) {
+            return ApiResponse::err(400, "账号绑定格式无效");
+        }
+        if state.patrol_running.load(Ordering::SeqCst) || crate::auto_greet::status()["running"] == true {
+            return ApiResponse::err(409, "巡检或自动首招呼运行中，禁止切换账号");
+        }
+        let previous_profile = get_active_profile_id(&state.db);
+        return match state.db.switch_profile(profile) {
+            Ok(()) => {
+                let state_payload = build_state_payload(&state);
+                let summary = json!({
+                    "active_profile_id": profile,
+                    "jobs_count": state_payload["jobs"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "patrol_runs": state_payload["patrol_runs"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "platforms": state_payload["platforms_status"].as_array().map(|a| a.len()).unwrap_or(0),
+                    "legacy_unknown_count": state_payload["legacy_unknown_count"],
+                });
+                state.log_event(&format!("已切换当前账号为 {profile}"), "info");
+                state.emit_event("state-updated", json!({"reason":"profile-switch","active_profile_id":profile}));
+                ApiResponse::ok(json!({
+                    "ok": true,
+                    "profileId": profile,
+                    "previousProfileId": previous_profile,
+                    "active_profile_id": profile,
+                    "summary": summary,
+                    "state": state_payload,
+                }))
+            }
+            Err(e) => ApiResponse::err(400, e),
+        };
+    }
+    if m == "GET" && pathname == "/api/deliveries" {
+        let limit = query_params
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .min(1000);
+        let logs = state.db.list_delivery_logs(limit);
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "active_profile_id": get_active_profile_id(&state.db),
+            "deliveries": logs,
+            "logs": logs,
+        }));
+    }
+    if m == "GET" && pathname == "/api/patrol/runs" {
+        let limit = query_params
+            .get("limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(50)
+            .min(500);
+        let runs = state.db.list_patrol_runs(limit);
+        return ApiResponse::ok(json!({
+            "ok": true,
+            "active_profile_id": get_active_profile_id(&state.db),
+            "runs": runs,
+            "patrol_runs": runs,
+        }));
+    }
+    if m=="POST" && pathname=="/api/monitor/toggle" {
+        if !body.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"paused"|"enabled"))) || ["enabled","paused"].iter().any(|k|body.get(k).is_some_and(|v|!v.is_boolean())) {
+            return ApiResponse::err(400,"paused 和 enabled 需要布尔值");
+        }
+        if !body_str.trim().is_empty() && serde_json::from_str::<Value>(body_str).is_err() {
+            return ApiResponse::err(400,"监控请求格式错误");
+        }
+        let paused=body["paused"].as_bool().unwrap_or_else(|| if body["enabled"].is_boolean() {false}
+            else {state.db.get_setting("monitor_paused").as_deref()!=Some("true")});
+        let mut patch=Map::new();
+        patch.insert("monitor_paused".into(),json!(paused));
+        if let Some(on)=body["enabled"].as_bool(){patch.insert("reply_sync_enabled".into(),json!(on));}
+        if state.db.set_settings_map(&patch).is_err(){return ApiResponse::err(500,"监控设置保存失败");}
+        crate::monitor::set_paused(paused);
+        let status=monitor_status(&state.db);
+        state.emit_event("monitor-state",status.clone());
+        return ApiResponse::ok(status);
+    }
     if m == "GET" && pathname == "/api/auto-greet/status" {
-        return ApiResponse::ok(crate::auto_greet::status());
+        return ApiResponse::ok(crate::auto_greet::shared_status(&state,false));
     }
     if m == "POST" && pathname == "/api/auto-greet/stop" {
-        return ApiResponse::ok(crate::auto_greet::stop());
+        return ApiResponse::ok(crate::auto_greet::shared_status(&state,true));
     }
     // GET /api/health
     if m == "GET" && pathname == "/api/health" {
@@ -2427,12 +2906,12 @@ pub(crate) async fn dispatch_desktop(
     }
 
     // GET /api/preflight
-    if m == "GET" && pathname == "/api/preflight" {
+    if m == "GET" && matches!(pathname.as_str(),"/api/preflight"|"/api/onboarding/status") {
         let settings = state.db.get_settings();
         let probe = query_params.get("probeProfiles").map(|s| s == "1").unwrap_or(false);
         let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
         let ego = check_ego_environment(&state.slots, custom_bin, probe).await;
-        return ApiResponse::ok(json!({
+        let mut result=json!({
             "ok": true,
             "os": { "platform": std::env::consts::OS, "arch": std::env::consts::ARCH },
             "runtime": { "engine": "rust-native", "ok": true },
@@ -2448,7 +2927,25 @@ pub(crate) async fn dispatch_desktop(
                 "preset": settings.get("job_profile_preset").cloned().unwrap_or_else(|| "general".to_string()),
                 "risk_mode": settings.get("company_risk_mode").cloned().unwrap_or_else(|| "balanced".to_string()),
             }
-        }));
+        });
+        if pathname=="/api/onboarding/status" {
+            let resume=state.db.get_primary_resume();
+            let ready=["summary","raw_text"].iter().any(|k|resume[k].as_str().is_some_and(|v|!v.trim().is_empty()))
+                || ["skills","experiences","projects"].iter().any(|k|resume[k].as_array().is_some_and(|a|!a.is_empty()));
+            let mut platforms=state.db.get_platform_sync_states();
+            for row in platforms.iter_mut() {
+                crate::platform_probe::decorate_platform_status(row);
+            }
+            let logged_in=platforms.iter().any(|p|p["enabled"]==true && p["login_status"]=="LOGGED_IN" && p["platform"]!="email163");
+            result["readiness"]=json!({"environment":result["ego"]["installed"]==true,"platform":logged_in,
+                "resume":ready,"ai":result["llm"]["configured"],"first_delivery":ready && logged_in && result["ego"]["installed"]==true});
+            result["platforms"]=json!(platforms);
+            result["resume"]=json!({"ready":ready,"image":state.db.get_resume_image_meta()});
+            result["email"]=crate::email_summary::mail_config::format_public_status(&crate::email_summary::mail_config::public_config(&state.db));
+            result["readiness"]["email"]=result["email"]["active"].clone();
+            result["monitor"]=monitor_status(&state.db);
+        }
+        return ApiResponse::ok(result);
     }
 
     // POST /api/system/open-url (https:// only, for Tauri WebView external links)
@@ -2638,6 +3135,9 @@ pub(crate) async fn dispatch_desktop(
         patch.insert("job_profile_preset".into(), json!(preset.key));
         patch.insert("job_profile_key".into(), json!(preset.key));
         patch.insert("company_risk_mode".into(), json!(risk_mode));
+        if let Some(profile) = body.get("profile_id") {
+            patch.insert("active_profile_id".into(), profile.clone());
+        }
         patch.insert("onboarding_completed".into(), json!("true"));
         patch.insert("watchlist_keywords".into(), json!(serde_json::to_string(&watch_arr).unwrap_or_else(|_| "[]".into())));
         patch.insert("search_query".into(), json!(watch_arr.first().cloned().unwrap_or_default()));
@@ -2680,8 +3180,17 @@ pub(crate) async fn dispatch_desktop(
                 patch.insert("llm_api_key".into(), json!(k.trim()));
             }
         }
-        if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
-
+        let state = {
+            let _guard = state.profile_lock.lock().unwrap();
+            if let Some(profile) = body.get("profile_id") {
+                if let Err(e) = state.check_binding(profile) { return e; }
+            }
+            if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
+            match state.for_profile(&state.db.active_profile_id()) {
+                Ok(state) => state,
+                Err(e) => return ApiResponse::err(400, e),
+            }
+        };
         if body.get("profile_id").is_some() || body.get("profile_name").is_some() || body.get("daily_limit").is_some() {
             let mut tr = state.db.get_tracks().into_iter().next().unwrap_or_else(|| json!({ "track_key": "A" }));
             if let Some(pid) = body.get("profile_id").and_then(|v| v.as_str()) {
@@ -2693,7 +3202,7 @@ pub(crate) async fn dispatch_desktop(
             if let Some(dl) = body.get("daily_limit").and_then(|v| v.as_i64()) {
                 tr["daily_limit"] = json!(dl.clamp(1, DEFAULT_DAILY_LIMIT));
             }
-            let _ = state.db.upsert_track(&tr);
+            if let Err(e) = state.db.save_track(&tr, false) { return ApiResponse::err(400, e); }
         }
 
         if body.get("resume_summary").is_some() || body.get("resume_skills").is_some() || body.get("resume_years_label").is_some() {
@@ -2740,7 +3249,7 @@ pub(crate) async fn dispatch_desktop(
             .or_else(|| body.get("authorization_code"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        match crate::email_summary::save_secret_desktop(secret) {
+        match crate::email_summary::save_secret_desktop(&state.db, secret) {
             Ok(()) => {
                 state.log_event("已更新本机加密邮件授权码", "info");
                 return ApiResponse::ok(json!({
@@ -2752,20 +3261,13 @@ pub(crate) async fn dispatch_desktop(
         }
     }
 
-    // POST /api/settings/email/test — desktop-only, explicit manual confirmation.
-    if m == "POST" && pathname == "/api/settings/email/test" {
-        if !state.is_desktop_mode() {
+    // The legacy route remains desktop-only. Both routes require confirmation and use saved settings.
+    if m == "POST" && matches!(pathname.as_str(), "/api/settings/email/test"|"/api/email-notify/test") {
+        if pathname=="/api/settings/email/test" && !state.is_desktop_mode() {
             return ApiResponse::err(403, "测试邮件仅允许桌面端本机调用");
         }
-        if let Some(host) = body
-            .get("host")
-            .or_else(|| body.get("smtp_host"))
-            .and_then(Value::as_str)
-        {
-            let host = host.trim();
-            if !host.is_empty() && host != crate::email_summary::mail_config::SMTP_HOST {
-                return ApiResponse::err(400, "SMTP 主机固定为 smtp.163.com:465（SSL），不支持任意主机");
-            }
+        if !body.as_object().is_some_and(|o|o.keys().all(|k|k=="confirm")) {
+            return ApiResponse::err(400,"测试邮件只能使用已保存的配置");
         }
         if body.get("confirm").and_then(Value::as_bool) != Some(true) {
             return ApiResponse::err(400, "发送测试邮件需要手动确认");
@@ -2800,12 +3302,23 @@ pub(crate) async fn dispatch_desktop(
     if m == "POST" && pathname == "/api/settings" {
         if let Some(obj) = body.as_object() {
             let mut patch = obj.clone();
+            let _guard = state.profile_lock.lock().unwrap();
+            if patch.contains_key("primary_profile_id")
+                || patch.get("active_profile_id").is_some_and(|v| !v.as_str().is_some_and(crate::db::valid_profile_id)) {
+                return ApiResponse::err(400,"账号绑定格式无效");
+            }
             let email_patch_present = patch.keys().any(|k| k.starts_with("email_"));
             if email_patch_present && !state.is_desktop_mode() {
                 return ApiResponse::err(403, "邮件通知设置仅允许桌面端本机调用");
             }
+            if let Err(msg)=crate::email_summary::mail_config::normalize_settings_patch(&mut patch) {
+                return ApiResponse::err(400,msg);
+            }
             if email_patch_present {
-                if let Err(msg) = crate::email_summary::mail_config::normalize_settings_patch(&mut patch) {
+                let target = patch.get("active_profile_id").and_then(Value::as_str).map(str::to_owned)
+                    .unwrap_or_else(|| state.db.active_profile_id());
+                let Ok(db) = state.db.for_profile(&target) else { return ApiResponse::err(400, "账号绑定格式无效") };
+                if let Err(msg) = crate::email_summary::mail_config::validate_endpoint_patch(&db,&mut patch) {
                     return ApiResponse::err(400, msg);
                 }
             }
@@ -2853,22 +3366,72 @@ pub(crate) async fn dispatch_desktop(
                         .unwrap_or_else(|| "auto".to_string())),
                 );
             }
+            if let Some(show_qs) = patch.get("show_quickstart_rail").cloned() {
+                let enabled = match show_qs {
+                    Value::Bool(b) => b,
+                    Value::String(ref s) => !matches!(s.trim().to_ascii_lowercase().as_str(), "false" | "0" | "off" | "no"),
+                    _ => true,
+                };
+                patch.insert(
+                    "show_quickstart_rail".into(),
+                    json!(if enabled { "true" } else { "false" }),
+                );
+            }
             if let Some(auto_ai) = patch.get("auto_ai_enrich_on_scrape").and_then(|v| v.as_str()) {
                 patch.insert(
                     "auto_ai_enrich_on_scrape".into(),
                     json!(normalize_auto_ai_mode(auto_ai)),
                 );
             }
+            if let Some(hours)=patch.get("reply_sync_active_hours") {
+                if !hours.as_str().and_then(|s|s.split_once('-')).is_some_and(|(a,b)|crate::parse_hhmm(a).is_some() && crate::parse_hhmm(b).is_some()){
+                    return ApiResponse::err(400,"监控时段应为 HH:MM-HH:MM");
+                }
+            }
+            for key in ["reply_sync_platforms","auto_greet_platforms"] {
+                if let Some(v)=patch.get(key) {
+                    let Ok(mut platforms)=serde_json::from_str::<Vec<String>>(&v.as_str().map(str::to_string).unwrap_or_else(||v.to_string())) else {
+                        return ApiResponse::err(400,"平台配置应为数组");
+                    };
+                    if platforms.iter().any(|p|!PLATFORM_DEFS.iter().any(|d|d.platform==p) || (key=="auto_greet_platforms" && p=="email163")) {
+                        return ApiResponse::err(400,"平台不受支持");
+                    }
+                    let mut seen=HashSet::new();
+                    platforms.retain(|s|seen.insert(s.clone()));
+                    patch.insert(key.into(),json!(platforms));
+                }
+            }
             if let Some(interval) = patch.get("reply_sync_interval_min") {
                 let minutes = interval
                     .as_i64()
                     .or_else(|| interval.as_str().and_then(|s| s.parse::<i64>().ok()))
-                    .unwrap_or(15)
-                    .max(5);
+                    .unwrap_or(5)
+                    .clamp(2,60);
                 patch.insert("reply_sync_interval_min".into(), json!(minutes.to_string()));
             }
+            let requested_profile = patch
+                .get("active_profile_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let current_profile = get_active_profile_id(&state.db);
+            let profile_changed = requested_profile
+                .as_deref()
+                .is_some_and(|p| p != current_profile.as_str());
+            if profile_changed
+                && (state.patrol_running.load(Ordering::SeqCst)
+                    || crate::auto_greet::status()["running"] == true)
+            {
+                return ApiResponse::err(409, "巡检或自动首招呼运行中，禁止切换账号");
+            }
             if state.db.set_settings_map(&patch).is_err() { return ApiResponse::err(500, "设置保存失败，请检查本机密钥保护和数据库权限"); }
-            if email_patch_present {
+            if profile_changed {
+                let next_profile = get_active_profile_id(&state.db);
+                state.log_event(&format!("已切换当前账号为 {next_profile}"), "info");
+                state.emit_event("state-updated", json!({"reason":"profile-switch","active_profile_id":next_profile}));
+            }
+            if email_patch_present || profile_changed {
                 crate::email_summary::on_settings_changed(&state.db);
             }
         }
@@ -2965,13 +3528,11 @@ pub(crate) async fn dispatch_desktop(
     if m == "POST" {
         if let Some(caps) = Regex::new(r"^/api/tracks/([^/]+)/clear-breaker$").unwrap().captures(&pathname) {
             let tkey = &caps[1];
-            let pid = state
-                .db
-                .get_tracks()
-                .into_iter()
-                .find(|t| t.get("track_key").and_then(|v| v.as_str()) == Some(tkey))
-                .and_then(|t| t.get("profile_id").and_then(|v| v.as_str()).map(String::from));
-            state.db.clear_track_breaker(pid.as_deref());
+            let pid = state.db.active_profile_id();
+            if !state.db.get_tracks().iter().any(|t| t["track_key"] == tkey && t["profile_id"] == pid) {
+                return ApiResponse::err(404, "账号轨道不存在");
+            }
+            state.db.clear_track_breaker(Some(&pid));
             state.log_event("已手动解除主力账号今日防封熔断", "info");
             return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
         }
@@ -2999,7 +3560,7 @@ pub(crate) async fn dispatch_desktop(
                         if let Ok(p) = parse_marked_json(&combined) {
                             if let Some(phone) = p.get("phone").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
                                 tr["profile_name"] = json!(phone);
-                                let _ = state.db.upsert_track(&tr);
+                                if let Err(e) = state.db.save_track(&tr, false) { return ApiResponse::err(400, e); }
                                 updated.push(json!({ "track_key": tr["track_key"], "phone": phone }));
                             }
                         }
@@ -3008,12 +3569,15 @@ pub(crate) async fn dispatch_desktop(
                 return ApiResponse::ok(json!({ "ok": true, "updated": updated, "state": build_state_payload(&state) }));
             }
 
+            let _guard = state.profile_lock.lock().unwrap();
+            let target = body.get("profile_id").or_else(|| body.get("profileId")).cloned().unwrap_or_else(|| json!(state.db.active_profile_id()));
+            if let Err(e) = state.check_binding(&target) { return e; }
             let mut existing = state
                 .db
                 .get_tracks()
                 .into_iter()
-                .find(|t| t.get("track_key").and_then(|v| v.as_str()) == Some(tkey))
-                .unwrap_or_else(|| json!({ "track_key": tkey }));
+                .find(|t| t["track_key"] == tkey && t["profile_id"] == target)
+                .unwrap_or_else(|| json!({ "track_key": tkey, "profile_id": target }));
             if let Some(obj) = body.as_object() {
                 for (k, v) in obj {
                     existing[k] = v.clone();
@@ -3022,7 +3586,8 @@ pub(crate) async fn dispatch_desktop(
             if let Some(dl) = existing.get("daily_limit").and_then(|v| v.as_i64()) {
                 existing["daily_limit"] = json!(dl.clamp(1, DEFAULT_DAILY_LIMIT));
             }
-            let _ = state.db.upsert_track(&existing);
+            existing["track_key"] = json!(tkey);
+            if let Err(e) = state.db.upsert_track(&existing) { return ApiResponse::err(400, e); }
             return ApiResponse::ok(json!({ "ok": true, "state": build_state_payload(&state) }));
         }
     }
@@ -3076,7 +3641,7 @@ pub(crate) async fn dispatch_desktop(
                         preset,
                         cand_years,
                     );
-                    let _ = state.db.upsert_resume(tkey, &norm_resume);
+                    if let Err(e) = state.db.upsert_resume(tkey, &norm_resume) { return ApiResponse::err(500, e); }
                     state.log_event("✅ 已从 Boss 在线简历同步并结构化入库", "info");
                     return ApiResponse::ok(json!({
                         "ok": true,
@@ -3138,6 +3703,10 @@ pub(crate) async fn dispatch_desktop(
 
     // POST /api/resume-assets/upload
     if m == "POST" && pathname == "/api/resume-assets/upload" {
+        let assets = match state.db.resume_dir(true) {
+            Ok(dir) => dir,
+            Err(e) => return ApiResponse::err(500, e),
+        };
         let raw_name = body.get("filename").and_then(|v| v.as_str()).unwrap_or("resume.pdf").trim();
         let raw_b64 = body.get("dataBase64").and_then(|v| v.as_str()).unwrap_or("");
         let clean_b64 = if let Some((_, rest)) = raw_b64.split_once("base64,") { rest } else { raw_b64 };
@@ -3154,17 +3723,17 @@ pub(crate) async fn dispatch_desktop(
             } else {
                 "resume-image.png"
             };
-            let out_img = state.db.resume_assets_dir.join(target_name);
+            let out_img = assets.join(target_name);
             if let Err(e) = fs::write(&out_img, &bytes) {
                 return ApiResponse::err(500, format!("保存图片失败: {e}"));
             }
-            let meta = state.db.save_resume_image_meta(raw_name, target_name, bytes.len() as u64, 0, 0);
+            let meta = match state.db.save_resume_image_meta(raw_name, target_name, bytes.len() as u64, 0, 0) { Ok(v) => v, Err(e) => return ApiResponse::err(500, e) };
             state.log_event(&format!("已上传图片简历：{raw_name}"), "info");
             return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
         }
         if lower.ends_with(".pdf") {
-            let src_pdf = state.db.resume_assets_dir.join("resume-source.pdf");
-            let out_png = state.db.resume_assets_dir.join("resume-image.png");
+            let src_pdf = assets.join("resume-source.pdf");
+            let out_png = assets.join("resume-image.png");
             if let Err(e) = fs::write(&src_pdf, &bytes) {
                 return ApiResponse::err(500, format!("保存 PDF 失败: {e}"));
             }
@@ -3194,7 +3763,7 @@ pub(crate) async fn dispatch_desktop(
                     let b = parsed.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0);
                     let w = parsed.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
                     let h = parsed.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let meta = state.db.save_resume_image_meta(raw_name, "resume-image.png", b, w, h);
+                    let meta = match state.db.save_resume_image_meta(raw_name, "resume-image.png", b, w, h) { Ok(v) => v, Err(e) => return ApiResponse::err(500, e) };
                     return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
                 }
                 Err(e) => return ApiResponse::err(500, e),
@@ -3205,8 +3774,12 @@ pub(crate) async fn dispatch_desktop(
 
     // POST /api/resume-assets/generate-from-online
     if m == "POST" && pathname == "/api/resume-assets/generate-from-online" {
-        let out_png = state.db.resume_assets_dir.join("resume-image.png");
-        let src_pdf = state.db.resume_assets_dir.join("resume-source.pdf");
+        let assets = match state.db.resume_dir(true) {
+            Ok(dir) => dir,
+            Err(e) => return ApiResponse::err(500, e),
+        };
+        let out_png = assets.join("resume-image.png");
+        let src_pdf = assets.join("resume-source.pdf");
         let settings = state.db.get_settings();
         let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
         let pid = get_active_profile_id(&state.db);
@@ -3235,7 +3808,7 @@ pub(crate) async fn dispatch_desktop(
                 let w = parsed.get("width").and_then(|v| v.as_u64()).unwrap_or(0);
                 let h = parsed.get("height").and_then(|v| v.as_u64()).unwrap_or(0);
                 let src_label = if has_pdf { "简历附件转高清长图.png" } else { "在线简历生成长图.png" };
-                let meta = state.db.save_resume_image_meta(src_label, "resume-image.png", b, w, h);
+                let meta = match state.db.save_resume_image_meta(src_label, "resume-image.png", b, w, h) { Ok(v) => v, Err(e) => return ApiResponse::err(500, e) };
                 return ApiResponse::ok(json!({ "ok": true, "resume_image": meta, "state": build_state_payload(&state) }));
             }
             Err(e) => return ApiResponse::err(500, e),
@@ -3276,7 +3849,7 @@ pub(crate) async fn dispatch_desktop(
             .map(String::from)
             .unwrap_or_else(|| get_active_profile_id(&state.db));
 
-        let breaker_active = tracks
+        let breaker_active = state.db.get_platform_sync_states().iter().any(|s|s["platform"]=="boss" && s["breaker_active"]==true) || tracks
             .iter()
             .find(|t| t.get("profile_id").and_then(|v| v.as_str()) == Some(&pid))
             .and_then(|t| t.get("breaker_active"))
@@ -3350,15 +3923,16 @@ pub(crate) async fn dispatch_desktop(
         if auto_greet_image_first && !auto_greet {
             return ApiResponse::err(409, "先图片再文字仅依赖本轮明确手动首招呼授权");
         }
+        let auto_greet_max = parse_auto_greet_max(body.get("autoGreetMax"));
         let mut greeting = if auto_greet {
-            if breaker_active || pid != "Profile 1" || state.patrol_running.load(Ordering::SeqCst) {
-                return ApiResponse::err(409, "本轮首招呼要求 Profile 1、无熔断且无并行巡检");
+            if breaker_active || pid != get_active_profile_id(&state.db) || state.patrol_running.load(Ordering::SeqCst) {
+                return ApiResponse::err(409, "本轮首招呼要求当前绑定账号、无熔断且无并行巡检");
             }
-            let begun = if auto_greet_image_first {
-                crate::auto_greet::begin_with_image_first(state.as_ref(), true)
-            } else {
-                crate::auto_greet::begin()
-            };
+            let begun = crate::auto_greet::begin_with_options(
+                state.as_ref(),
+                auto_greet_image_first,
+                auto_greet_max,
+            );
             match begun {
                 Ok(run) => {
                     if auto_greet_image_first {
@@ -3597,7 +4171,9 @@ pub(crate) async fn dispatch_desktop(
             .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
             .unwrap_or_default();
         let is_fav = body.get("is_favorite").and_then(|v| v.as_bool()).unwrap_or(true);
-        let updated = state.db.batch_set_favorite(&ids, is_fav).unwrap_or(0);
+        let Ok(updated) = state.db.batch_set_favorite(&ids, is_fav) else {
+            return ApiResponse::err(404, "岗位不存在");
+        };
         let fav_msg = if is_fav {
             format!("⭐ 已批量收藏 {updated} 个岗位")
         } else {
@@ -3738,7 +4314,7 @@ pub(crate) async fn dispatch_desktop(
         }
     }
 
-    if m == "GET" && pathname == "/api/email-summary/status" {
+    if m == "GET" && matches!(pathname.as_str(),"/api/email-summary/status"|"/api/email-notify/status") {
         return ApiResponse::ok(crate::email_summary::status_payload(&state.db));
     }
 
@@ -3773,20 +4349,39 @@ pub(crate) async fn dispatch_desktop(
     }
 
     if m == "POST" && pathname == "/api/deliveries/sync-platforms" {
-        let mode = if body.get("mode").and_then(|v| v.as_str()) == Some("scheduled") {
-            "scheduled"
-        } else {
-            "interactive"
+        let raw_mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("interactive");
+        let (mode, sync_mode) = match raw_mode {
+            "scheduled" => ("scheduled", "incremental"),
+            "full_history" => ("interactive", "full_history"),
+            "incremental" => ("interactive", "incremental"),
+            _ => ("interactive", "incremental"),
         };
+        let sync_mode = body
+            .get("syncMode")
+            .and_then(|v| v.as_str())
+            .filter(|m| matches!(*m, "incremental" | "full_history"))
+            .unwrap_or(sync_mode);
         let platforms: Vec<String> = body
             .get("platforms")
             .and_then(|v| v.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
             .unwrap_or_default();
-        let pid = body.get("profileId").and_then(|v| v.as_str());
+        let target_profile_id = state.db.active_profile_id();
         let skip_broken = body.get("skipBroken").and_then(|v| v.as_bool()).unwrap_or(true);
-        let mut res = sync_platforms(&state.db, &state.slots, &platforms, mode, pid, skip_broken, |l| state.log_event(l, "info")).await;
-        if state.is_desktop_mode() {
+        let mut res = crate::platform_sync::sync_platforms_for_request(
+            &state.db,
+            &state.slots,
+            &platforms,
+            mode,
+            sync_mode,
+            Some(&target_profile_id),
+            skip_broken,
+            &body,
+            |l| state.log_event(l, "info"),
+        )
+        .await;
+        res["sync_mode"] = json!(sync_mode);
+        if state.is_desktop_mode() && sync_mode != "full_history" {
             let new_events = res
                 .get("new_events")
                 .and_then(Value::as_array)
@@ -3816,10 +4411,9 @@ pub(crate) async fn dispatch_desktop(
         return match sync_boss_chats_once(&state, &pid, mode).await {
             Ok(mut result) => {
                 let now = now_iso();
-                if result.get("status").and_then(|v| v.as_str()) == Some("VERIFICATION_REQUIRED") {
+                if matches!(result["status"].as_str(),Some("VERIFICATION_REQUIRED"|"AUTH_EXPIRED")) {
                     let summary = "同步触发 Boss 安全验证，已暂停等待人工处理";
-                    let _ = state.db.set_setting("last_reply_sync_at", &now);
-                    let _ = state.db.set_setting("last_reply_sync_summary", summary);
+                    if let Err(e) = state.db.save_reply_summary(&now, summary) { return ApiResponse::err(500, e); }
                     state.emit_event("verify-required", result.clone());
                     result["state"] = build_state_payload(&state);
                     return ApiResponse::accepted(result);
@@ -3832,8 +4426,7 @@ pub(crate) async fn dispatch_desktop(
                     result.get("updatedCount").and_then(|v| v.as_u64()).unwrap_or(0),
                     result.get("newEventsCount").and_then(|v| v.as_u64()).unwrap_or(0),
                 );
-                let _ = state.db.set_setting("last_reply_sync_at", &now);
-                let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                if let Err(e) = state.db.save_reply_summary(&now, &summary) { return ApiResponse::err(500, e); }
                 result["state"] = build_state_payload(&state);
                 state.emit_event("state-updated", json!({ "reason": "reply-sync", "summary": summary }));
                 ApiResponse::ok(result)
@@ -3841,10 +4434,23 @@ pub(crate) async fn dispatch_desktop(
             Err(e) => {
                 let now_err = now_iso();
                 let summary = format!("同步失败：{e}");
-                let _ = state.db.set_setting("last_reply_sync_at", &now_err);
-                let _ = state.db.set_setting("last_reply_sync_summary", &summary);
+                if let Err(err) = state.db.save_reply_summary(&now_err, &summary) { return ApiResponse::err(500, err); }
                 ApiResponse::err(500, e)
             }
+        };
+    }
+
+    if pathname == "/api/deliveries/repair-chat-times" && m == "POST" {
+        let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
+        return match state.db.repair_chat_message_times_with_options(dry_run) {
+            Ok(mut res) => {
+                if !dry_run {
+                    state.emit_event("state-updated", json!({ "reason": "repair-chat-times" }));
+                    res["state"] = build_state_payload(&state);
+                }
+                ApiResponse::ok(res)
+            }
+            Err(e) => ApiResponse::err(500, e),
         };
     }
 
@@ -4112,6 +4718,52 @@ pub(crate) async fn dispatch_desktop(
             let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| get_active_profile_id(&state.db));
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let open_mode = body.get("mode").and_then(Value::as_str).unwrap_or("job");
+            if open_mode == "chat" && job.get("platform").and_then(Value::as_str).unwrap_or("boss") == "boss" {
+                let jurl_tmp = job.get("job_url").and_then(Value::as_str).unwrap_or("").to_string();
+                let target_ext = if !jurl_tmp.is_empty() { extract_boss_encrypt_job_id(&jurl_tmp) } else { job.get("external_id").and_then(Value::as_str).unwrap_or("").to_string() };
+                let run_res = run_ego_script_in_slot(
+                    &state.slots,
+                    &pid,
+                    &format!("在 Ego 打开 Boss 会话 ({})", job["company_name"].as_str().unwrap_or("")),
+                    "INTERACTIVE",
+                    custom_bin,
+                    OPEN_BOSS_CHAT_JS,
+                    json!({
+                        "profileId": pid,
+                        "externalId": target_ext,
+                        "companyName": job["company_name"],
+                        "jobTitle": job["job_title"],
+                        "recruiterName": job["recruiter_name"],
+                    }),
+                    50,
+                    |l| state.log_event(l, "info"),
+                ).await;
+                let Ok((combined, _, _)) = run_res else {
+                    return ApiResponse::err(500, run_res.unwrap_err());
+                };
+                let parsed = parse_marked_json(&combined).unwrap_or_else(|_| json!({"status":"UNKNOWN"}));
+                if parsed["status"] == "VERIFICATION_REQUIRED" {
+                    focus_ego_main_window();
+                    return ApiResponse::ok(json!({"ok": false, "status": "VERIFICATION_REQUIRED", "open": parsed, "state": build_state_payload(&state)}));
+                }
+                let fetched: Vec<Value> = parsed.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let mut saved_job = job.clone();
+                let prev: Vec<Value> = job.get("chat_messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let merged = crate::platform_sync::merge_chat_messages(&prev, &fetched);
+                if !fetched.is_empty() || merged != prev {
+                    let has_hr = merged.iter().any(|m| m.get("sender").and_then(Value::as_str) == Some("HR"));
+                    let cur_st = job.get("status").and_then(Value::as_str).unwrap_or("NEW");
+                    let next_st = if has_hr && matches!(cur_st, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
+                    saved_job = state.db.update_job_chat_snapshot(id, &json!(merged), job["boss_unread_count"].as_i64().unwrap_or(0), "", next_st).ok().flatten().unwrap_or(job);
+                }
+                focus_ego_main_window();
+                state.emit_event("state-updated", json!({"reason":"open-boss-chat","job_id":id}));
+                return ApiResponse::ok(json!({
+                    "ok": true, "open": parsed, "job": saved_job, "messages": saved_job.get("chat_messages").cloned().unwrap_or(json!([])),
+                    "state": build_state_payload(&state)
+                }));
+            }
             let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
             let target_url = if jurl.starts_with("http://") || jurl.starts_with("https://") {
                 jurl.to_string()
@@ -4136,6 +4788,11 @@ pub(crate) async fn dispatch_desktop(
                 }
                 Err(e) => return ApiResponse::err(500, e),
             }
+        }
+
+        if m == "POST" && pathname == "/api/ego/focus-active" {
+            focus_ego_main_window();
+            return ApiResponse::ok(json!({ "ok": true }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/pdf$").unwrap().captures(&pathname) {
@@ -4182,6 +4839,142 @@ pub(crate) async fn dispatch_desktop(
             }
         }
 
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/sync-chat$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            if job.get("account_profile_id").and_then(Value::as_str)
+                != Some(get_active_profile_id(&state.db).as_str())
+            {
+                return ApiResponse::err(404, "岗位不存在");
+            }
+            let platform = job.get("platform").and_then(Value::as_str).unwrap_or("boss").to_string();
+            let Some(script) = crate::platform_sync::sync_script(&platform) else {
+                return ApiResponse::err(400, "该平台不支持单会话深度同步");
+            };
+            let pid = job["account_profile_id"].as_str().unwrap().to_string();
+            if body["profileId"].as_str().map(str::trim).is_some_and(|p| !p.is_empty() && p != pid) {
+                return ApiResponse::err(403, "会话账号与岗位账号不一致");
+            }
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let last_cursor = state
+                .db
+                .get_platform_sync_states_for_profile(&pid)
+                .into_iter()
+                .find(|s| s.get("platform").and_then(Value::as_str) == Some(platform.as_str()))
+                .and_then(|s| s.get("last_cursor").cloned())
+                .unwrap_or_else(|| json!({}));
+            let company = job.get("company_name").and_then(Value::as_str).unwrap_or("");
+            let title = job.get("job_title").and_then(Value::as_str).unwrap_or("");
+            let mut args = crate::platform_sync::single_chat_args(&job, &pid, &last_cursor, &body);
+            if platform == "nowcoder" {
+                if let Some(url) = settings.get("nowcoder_deliver_url") {
+                    args["deliverUrl"] = json!(url);
+                }
+            }
+            let scope = if platform == "boss" { pid.clone() } else { format!("{platform}:{pid}") };
+            let run_res = run_ego_script_in_slot(
+                &state.slots,
+                &scope,
+                &format!("单会话深度同步「{company} · {title}」"),
+                "INTERACTIVE",
+                custom_bin,
+                script,
+                args,
+                120,
+                |l| state.log_event(l, "info"),
+            )
+            .await;
+            let Ok((combined, timed_out, aborted)) = run_res else {
+                return ApiResponse::err(500, run_res.unwrap_err());
+            };
+            if timed_out || aborted {
+                return ApiResponse::err(504, "单会话深度同步超时或已取消");
+            }
+            let Ok(parsed) = parse_marked_json(&combined) else {
+                return ApiResponse::err(502, "单会话同步未返回有效结果");
+            };
+            let Some(parsed_status) = parsed["status"].as_str() else {
+                return ApiResponse::err(502, "单会话同步缺少状态");
+            };
+            if pid != get_active_profile_id(&state.db) {
+                return ApiResponse::err(409, "同步期间账号已切换");
+            }
+            let Some(job) = state.db.get_job_by_id(id).filter(|j| j["account_profile_id"] == pid) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            if parsed_status != "OK" {
+                if matches!(parsed_status, "VERIFICATION_REQUIRED" | "AUTH_EXPIRED") {
+                    crate::auto_greet::trip_platform(&state, &platform, parsed_status);
+                }
+                let mut out = parsed;
+                out["ok"] = json!(false);
+                out["platform"] = json!(platform);
+                out["job_id"] = json!(id);
+                out["contextComplete"] = json!(false);
+                out["chat_messages"] = job["chat_messages"].clone();
+                out["messages"] = job["chat_messages"].clone();
+                return ApiResponse::accepted(out);
+            }
+            let (incoming, complete) = crate::platform_sync::single_chat_messages(&job, &parsed);
+            let prev_msgs = job
+                .get("chat_messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let merged = crate::platform_sync::merge_chat_messages(&prev_msgs, &incoming);
+            let has_hr = merged
+                .iter()
+                .any(|m| m.get("sender").and_then(Value::as_str) == Some("HR"));
+            let cur_status = job.get("status").and_then(Value::as_str).unwrap_or("NEW");
+            let next_status = if has_hr && !crate::platform_sync::is_message_center(&job)
+                && matches!(cur_status, "NEW" | "PREPARED" | "DELIVERED") {
+                Some("REPLIED")
+            } else {
+                None
+            };
+            let last_cursor_updated = crate::platform_sync::merge_cursor_state(&last_cursor, &parsed);
+            let updated_job = if merged == prev_msgs {
+                job
+            } else {
+                let unread = if complete { 0 } else { job["boss_unread_count"].as_i64().unwrap_or(0) };
+                match state.db.update_job_chat_snapshot(id, &json!(merged), unread, "", next_status) {
+                    Ok(Some(saved)) => saved,
+                    Ok(None) => return ApiResponse::err(404, "岗位不存在"),
+                    Err(e) => return ApiResponse::err(500, e),
+                }
+            };
+            if let Err(e) = state.db.update_platform_sync_state_for(
+                &pid, &platform, &json!({"last_sync_at":now_iso(), "last_cursor":last_cursor_updated}),
+            ) {
+                return ApiResponse::err(500, e);
+            }
+            state.emit_event(
+                "state-updated",
+                json!({"reason":"single-chat-sync","job_id":id,"platform":platform}),
+            );
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "status": parsed_status,
+                "platform": platform,
+                "job_id": id,
+                "profileId": pid,
+                "fetched_count": incoming.len(),
+                "merged_count": merged.len(),
+                "contextComplete": complete,
+                "historyComplete": last_cursor_updated["historyComplete"],
+                "hasMore": last_cursor_updated["hasMore"],
+                "warnings": parsed["warnings"],
+                "chat_messages": merged,
+                "messages": merged,
+                "last_cursor": last_cursor_updated,
+                "job": updated_job,
+                "state": build_state_payload(&state),
+            }));
+        }
+
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/chat/sync$").unwrap().captures(&pathname) {
             let id: i64 = caps[1].parse().unwrap_or(0);
             let Some(job) = state.db.get_job_by_id(id) else {
@@ -4204,6 +4997,8 @@ pub(crate) async fn dispatch_desktop(
                     "companyName": job["company_name"],
                     "jobTitle": job["job_title"],
                     "externalId": job["external_id"],
+                    "recruiterName": job["recruiter_name"],
+                    "fast": true,
                 }),
                 75,
                 |l| state.log_event(l, "info"),
@@ -4217,23 +5012,33 @@ pub(crate) async fn dispatch_desktop(
                 out["state"] = build_state_payload(&state);
                 return ApiResponse::accepted(out);
             }
+            let prev_msgs: Vec<Value> = job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let fetched: Vec<Value> = chat_res.get("messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
             if chat_res["contextComplete"] != true {
+                // History completeness gates AI drafting, but visible fresh bubbles must still update the UI/DB.
+                let merged = crate::platform_sync::merge_chat_messages(&prev_msgs, &fetched);
+                let has_hr = merged.iter().any(|m| m.get("sender").and_then(Value::as_str) == Some("HR"));
+                let cur_st = job.get("status").and_then(Value::as_str).unwrap_or("NEW");
+                let next_st = if has_hr && matches!(cur_st, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
+                let saved_job = if !fetched.is_empty() || merged != prev_msgs {
+                    state.db.update_job_chat_snapshot(id, &json!(merged), job["boss_unread_count"].as_i64().unwrap_or(0), "", next_st)
+                        .ok().flatten().unwrap_or_else(|| job.clone())
+                } else { job.clone() };
+                state.emit_event("state-updated", json!({"reason":"single-chat-sync","job_id":id,"platform":"boss"}));
                 return ApiResponse::ok(json!({
                     "ok": false, "chatStatus":"CHECK_HISTORY", "contextComplete":false,
+                    "visibleVerified": chat_res["visibleVerified"] == true,
                     "truncated":true, "autoReplyAllowed":false, "reason":chat_res["reason"],
-                    "message":"未确认完整会话，已暂停拟稿。", "messages":chat_res["messages"],
+                    "message":"已更新当前可见对话；完整历史未确认，暂不生成回复草稿。",
+                    "messages":merged, "chat_messages":merged, "job":saved_job, "canSendImage": chat_res["canSendImage"],
                     "state":build_state_payload(&state)
                 }));
             }
-            let msgs: Vec<Value> = chat_res
-                .get("messages")
-                .and_then(|v| v.as_array())
-                .filter(|a| !a.is_empty())
-                .cloned()
-                .unwrap_or_else(|| job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default());
+            let msgs: Vec<Value> = if fetched.is_empty() { prev_msgs.clone() } else { fetched };
             let has_hr = msgs.iter().any(|m| m.get("sender").and_then(|v| v.as_str()) == Some("HR"));
             let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             let next_st = if has_hr && matches!(jstatus, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
+            let msgs = crate::platform_sync::merge_chat_messages(&prev_msgs, &msgs);
             let updated_job = state.db.update_job_chat_snapshot(id, &json!(msgs), 0, "", next_st).ok().flatten().unwrap_or(job);
             let advice_started = std::time::Instant::now();
             let mut settings = settings;
@@ -4269,6 +5074,8 @@ pub(crate) async fn dispatch_desktop(
                 "chatStatus": chat_res.get("status").cloned().unwrap_or(json!("OK")),
                 "message": chat_res.get("message").cloned().unwrap_or(json!("")),
                 "messages": msgs,
+                "chat_messages": msgs,
+                "job": updated_job,
                 "canSendImage": chat_res.get("canSendImage").and_then(|v| v.as_bool()).unwrap_or(false),
                 "advice": advice,
                 "state": build_state_payload(&state),
@@ -4292,7 +5099,12 @@ pub(crate) async fn dispatch_desktop(
             if let Some(style) = body.get("stylePrompt").and_then(Value::as_str) {
                 settings.insert("followup_reply_prompt".into(), style.into());
             }
-            let mut advice = generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await;
+            let scenario = body.get("scenario").and_then(Value::as_str).unwrap_or("");
+            let mut advice = if scenario == "yesterday_unread" {
+                crate::unread_followup::generate_yesterday_unread_followup(&job, &resume, &msgs, &settings).await
+            } else {
+                generate_contextual_replies(&job, &resume, &msgs, &settings, body.get("customHint").and_then(|v| v.as_str()).unwrap_or("")).await
+            };
             let last_hr_text = msgs
                 .iter()
                 .rev()
@@ -4313,6 +5125,310 @@ pub(crate) async fn dispatch_desktop(
                 }
             }
             return ApiResponse::ok(json!({ "ok": true, "advice": advice }));
+        }
+
+        if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/unread-followup/send$").unwrap().captures(&pathname) {
+            let id: i64 = caps[1].parse().unwrap_or(0);
+            let Some(job) = state.db.get_job_by_id(id) else {
+                return ApiResponse::err(404, "岗位不存在");
+            };
+            if body.get("confirmed").and_then(Value::as_bool) != Some(true) {
+                return ApiResponse::err_payload(
+                    400,
+                    json!({
+                        "ok": false,
+                        "code": "CONFIRMATION_REQUIRED",
+                        "error": "发送昨日未读跟进前必须由本人明确确认",
+                    }),
+                );
+            }
+            let reply_text = body.get("replyText").and_then(Value::as_str).unwrap_or("").trim();
+            if reply_text.is_empty() {
+                return ApiResponse::err_payload(
+                    400,
+                    json!({
+                        "ok": false,
+                        "code": "EMPTY_REPLY_TEXT",
+                        "error": "请先输入或生成跟进内容",
+                    }),
+                );
+            }
+            if reply_text.chars().count() > 300 {
+                return ApiResponse::err_payload(
+                    400,
+                    json!({
+                        "ok": false,
+                        "code": "REPLY_TOO_LONG",
+                        "error": "跟进内容过长，请控制在 300 字以内",
+                    }),
+                );
+            }
+            let pid = body
+                .get("profileId")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| get_active_profile_id(&state.db));
+            if state.db.get_tracks().iter().any(|t| t["profile_id"] == pid && t["breaker_active"] == true) {
+                return ApiResponse::err_payload(
+                    429,
+                    json!({
+                        "ok": false,
+                        "code": "BREAKER_ACTIVE",
+                        "error": "当前账号处于风控熔断状态，已暂停跟进发送",
+                    }),
+                );
+            }
+            let now_utc_ms = body
+                .get("nowUtcMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+            let platform = job.get("platform").and_then(Value::as_str).unwrap_or("boss");
+            let locks = state.db.load_unread_followup_locks(&pid, platform);
+            let pre_eval = crate::unread_followup::evaluate_yesterday_unread(&job, &locks, now_utc_ms);
+            if pre_eval.get("eligible").and_then(Value::as_bool) != Some(true) {
+                let code = if pre_eval.get("locked").and_then(Value::as_bool) == Some(true) {
+                    "LOCKED_UNKNOWN"
+                } else if pre_eval.get("followedUp").and_then(Value::as_bool) == Some(true) {
+                    "ALREADY_FOLLOWED_UP"
+                } else {
+                    "FOLLOWUP_NO_LONGER_ELIGIBLE"
+                };
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "ok": false,
+                        "code": code,
+                        "reason": pre_eval["reason"],
+                        "eval": pre_eval,
+                        "error": "该会话当前不符合昨日未读跟进条件或已锁定",
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            }
+
+            let thread_key = pre_eval["threadKey"].as_str().unwrap_or("").to_string();
+            let recruiter_key = pre_eval["recruiterKey"].as_str().unwrap_or("").to_string();
+            let mut claim_req = crate::unread_followup::ClaimFollowupRequest::new(
+                &pid,
+                platform,
+                &thread_key,
+                &recruiter_key,
+            );
+            claim_req.job_id = Some(id);
+            claim_req.receipt_before = pre_eval["receipt"].as_str().unwrap_or("未读").to_string();
+            claim_req.draft_text = reply_text.to_string();
+
+            let ledger_id = match state.db.claim_unread_followup(&claim_req) {
+                Ok(lid) => lid,
+                Err(conflict) => {
+                    return ApiResponse::err_payload(
+                        409,
+                        json!({
+                            "ok": false,
+                            "code": conflict.code(),
+                            "error": format!("防重拦截（{}）：该会话或招聘者已跟进或处于锁定状态", conflict.code()),
+                            "state": build_state_payload(&state),
+                        }),
+                    );
+                }
+            };
+
+            let settings = state.db.get_settings();
+            let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let recheck_run = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("发送前复核昨日未读状态 ({})", job["company_name"].as_str().unwrap_or("")),
+                "INTERACTIVE",
+                custom_bin,
+                FETCH_CHAT_MSGS_JS,
+                json!({
+                    "profileId": pid,
+                    "companyName": job["company_name"],
+                    "jobTitle": job["job_title"],
+                    "externalId": job["external_id"],
+                    "recruiterName": job["recruiter_name"],
+                    "fast": true,
+                }),
+                75,
+                |l| state.log_event(l, "info"),
+            )
+            .await;
+
+            let Ok((recheck_out, _, _)) = recheck_run else {
+                let err_msg = recheck_run.unwrap_err();
+                let _ = state.db.mark_unread_followup_cancelled(ledger_id, &format!("recheck_error:{err_msg}"));
+                return ApiResponse::err_payload(
+                    500,
+                    json!({
+                        "ok": false,
+                        "code": "RECHECK_FAILED",
+                        "error": format!("发送前复核失败，未发送：{err_msg}"),
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            };
+            let chat_res = parse_marked_json(&recheck_out).unwrap_or_else(|_| json!({ "status": "FAILED", "messages": [] }));
+            if chat_res.get("status").and_then(Value::as_str) == Some("VERIFICATION_REQUIRED") {
+                let _ = state.db.mark_unread_followup_unknown(ledger_id, "recheck_verification_required");
+                let mut out = chat_res;
+                out["ok"] = json!(false);
+                out["code"] = json!("FOLLOWUP_RISK_STOPPED");
+                out["locked"] = json!(true);
+                out["state"] = build_state_payload(&state);
+                state.emit_event("verification", out.clone());
+                return ApiResponse::accepted(out);
+            }
+            let prev_msgs = job.get("chat_messages").and_then(Value::as_array).cloned().unwrap_or_default();
+            let fetched = chat_res.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+            let merged = crate::platform_sync::merge_chat_messages(&prev_msgs, &fetched);
+            let has_hr = merged.iter().any(|m| m.get("sender").and_then(Value::as_str) == Some("HR"));
+            let cur_st = job.get("status").and_then(Value::as_str).unwrap_or("NEW");
+            let next_st = if has_hr && matches!(cur_st, "NEW" | "PREPARED" | "DELIVERED") { Some("REPLIED") } else { None };
+            let refreshed_job = state
+                .db
+                .update_job_chat_snapshot(id, &json!(merged), job["boss_unread_count"].as_i64().unwrap_or(0), "", next_st)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                    let mut cloned = job.clone();
+                    cloned["chat_messages"] = json!(merged);
+                    cloned
+                });
+
+            let empty_locks = crate::unread_followup::UnreadFollowupLockView::default();
+            let post_eval = crate::unread_followup::evaluate_yesterday_unread(&refreshed_job, &empty_locks, now_utc_ms);
+            if chat_res["contextComplete"] != true || post_eval.get("eligible").and_then(Value::as_bool) != Some(true) {
+                let reason = if chat_res["contextComplete"] != true {
+                    "RECHECK_INCOMPLETE"
+                } else {
+                    post_eval["reason"].as_str().unwrap_or("NOT_ELIGIBLE")
+                };
+                let _ = state.db.mark_unread_followup_cancelled(ledger_id, reason);
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "ok": false,
+                        "code": "FOLLOWUP_NO_LONGER_ELIGIBLE",
+                        "reason": reason,
+                        "eval": post_eval,
+                        "messages": merged,
+                        "job": refreshed_job,
+                        "error": "发送前复核发现对方已读、已回复或会话状态变化，已取消发送并移出昨日未读",
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            }
+
+            let expected_snapshot = canonical_boss_chat_snapshot(Some(&json!(merged))).unwrap_or_default();
+            let send_run = run_ego_script_in_slot(
+                &state.slots,
+                &pid,
+                &format!("发送昨日未读跟进 ({})", refreshed_job["company_name"].as_str().unwrap_or("")),
+                "INTERACTIVE",
+                custom_bin,
+                SEND_BOSS_REPLY_JS,
+                json!({
+                    "profileId": pid,
+                    "companyName": refreshed_job["company_name"],
+                    "jobTitle": refreshed_job["job_title"],
+                    "externalId": refreshed_job["external_id"],
+                    "replyText": reply_text,
+                    "hasImage": false,
+                    "normalizedImagePath": "",
+                    "expectedMessages": expected_snapshot,
+                }),
+                80,
+                |l| state.log_event(l, "info"),
+            )
+            .await;
+
+            let Ok((send_out, _, _)) = send_run else {
+                let err_msg = send_run.unwrap_err();
+                let _ = state.db.mark_unread_followup_unknown(ledger_id, &format!("send_error:{err_msg}"));
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "ok": false,
+                        "code": "FOLLOWUP_RESULT_UNKNOWN_LOCKED",
+                        "locked": true,
+                        "error": format!("发送结果未知，已锁定该会话防止重复发送：{err_msg}"),
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            };
+            let send_res = parse_marked_json(&send_out).unwrap_or_else(|_| json!({ "status": "UNKNOWN" }));
+            let status_str = send_res.get("status").and_then(Value::as_str).unwrap_or("");
+            if status_str == "CHECK_HISTORY" {
+                let _ = state.db.mark_unread_followup_cancelled(ledger_id, "send_check_history");
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "ok": false,
+                        "code": "FOLLOWUP_NO_LONGER_ELIGIBLE",
+                        "error": "发送时会话记录发生变化，已停止发送，请重新核对",
+                        "delivery": send_res,
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            }
+            if status_str == "VERIFICATION_REQUIRED" {
+                let _ = state.db.mark_unread_followup_unknown(ledger_id, "send_verification_required");
+                let mut out = send_res;
+                out["ok"] = json!(false);
+                out["code"] = json!("FOLLOWUP_RESULT_UNKNOWN_LOCKED");
+                out["locked"] = json!(true);
+                out["state"] = build_state_payload(&state);
+                state.emit_event("verification", out.clone());
+                return ApiResponse::accepted(out);
+            }
+            let txt_sent = send_res.get("textSent").and_then(Value::as_bool).unwrap_or(false);
+            if !txt_sent {
+                let _ = state.db.mark_unread_followup_unknown(
+                    ledger_id,
+                    send_res.get("message").and_then(Value::as_str).unwrap_or("unknown_receipt"),
+                );
+                return ApiResponse::err_payload(
+                    409,
+                    json!({
+                        "ok": false,
+                        "code": "FOLLOWUP_RESULT_UNKNOWN_LOCKED",
+                        "locked": true,
+                        "delivery": send_res,
+                        "error": "未获得明确发送回执，已锁定停发，请人工核实原会话，不会自动重试",
+                        "state": build_state_payload(&state),
+                    }),
+                );
+            }
+
+            let receipt_after = send_res.get("receipt").and_then(Value::as_str).unwrap_or("送达");
+            let _ = state.db.mark_unread_followup_sent(ledger_id, receipt_after, "sent_ok");
+            let now_ms = chrono::Utc::now().timestamp_millis().max(0);
+            let now_local = chrono::Local::now();
+            let fetched_iso = now_iso();
+            let mut new_msg = json!({
+                "sender": "ME",
+                "time": now_ms.to_string(),
+                "text": reply_text,
+                "kind": "text",
+                "receipt": receipt_after,
+                "is_unread_followup": true,
+            });
+            crate::chat_time::normalize_message_time(&mut new_msg, now_local, &fetched_iso);
+            let final_msgs = crate::platform_sync::merge_chat_messages(&merged, &[new_msg]);
+            let mut patch = Map::new();
+            patch.insert("chat_messages".into(), json!(final_msgs));
+            let updated_job = state.db.update_job_fields(id, &patch).ok().flatten().unwrap_or(refreshed_job);
+
+            return ApiResponse::ok(json!({
+                "ok": true,
+                "ledgerId": ledger_id,
+                "ledgerStatus": "SENT",
+                "delivery": send_res,
+                "messages": final_msgs,
+                "job": updated_job,
+                "state": build_state_payload(&state),
+            }));
         }
 
         if let Some(caps) = Regex::new(r"^/api/jobs/(\d+)/chat/send$").unwrap().captures(&pathname) {
@@ -4432,17 +5548,27 @@ pub(crate) async fn dispatch_desktop(
             }
 
             let mut prev_msgs = job.get("chat_messages").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let hhmm = chrono::Local::now().format("%H:%M").to_string();
+            let base_ms = chrono::Utc::now().timestamp_millis().max(0);
+            let now_local = chrono::Local::now();
+            let fetched_iso = now_iso();
             let img_sent = send_res.get("imageSent").and_then(|v| v.as_bool()).unwrap_or(false);
             let txt_sent = send_res.get("textSent").and_then(|v| v.as_bool()).unwrap_or(false);
             if !img_sent && !txt_sent {
                 return ApiResponse::accepted(json!({"ok":false,"delivery":send_res,"status":"STOPPED"}));
             }
+            let mut out_rows: Vec<Value> = Vec::new();
             if img_sent {
-                prev_msgs.push(json!({ "sender": "ME", "time": hhmm, "kind": "image", "text": "[图片简历]", "imageUrl": "/api/resume-image" }));
+                let mut m = json!({ "sender": "ME", "time": base_ms.to_string(), "kind": "image", "text": "[图片简历]", "imageUrl": "/api/resume-image" });
+                crate::chat_time::normalize_message_time(&mut m, now_local, &fetched_iso);
+                out_rows.push(m);
             }
             if txt_sent && !reply_text.is_empty() {
-                prev_msgs.push(json!({ "sender": "ME", "time": hhmm, "text": reply_text }));
+                let mut m = json!({ "sender": "ME", "time": (base_ms + 1).to_string(), "text": reply_text });
+                crate::chat_time::normalize_message_time(&mut m, now_local, &fetched_iso);
+                out_rows.push(m);
+            }
+            if !out_rows.is_empty() {
+                prev_msgs = crate::platform_sync::merge_chat_messages(&prev_msgs, &out_rows);
             }
             let mut tr = job.get("tailored_resume").cloned().unwrap_or(json!({}));
             let next_img_state = if img_sent {
@@ -4615,8 +5741,7 @@ pub(crate) async fn dispatch_desktop(
             let jstatus = job.get("status").and_then(|v| v.as_str()).unwrap_or("NEW");
             let tracks = state.db.get_tracks();
             let active_tr = tracks.first().cloned().unwrap_or_else(|| json!({ "track_key": "A", "profile_id": DEFAULT_PROFILE_ID, "daily_limit": DEFAULT_DAILY_LIMIT }));
-            let pid = body.get("profileId").and_then(|v| v.as_str()).map(String::from)
-                .unwrap_or_else(|| active_tr.get("profile_id").and_then(|v| v.as_str()).unwrap_or(DEFAULT_PROFILE_ID).to_string());
+            let pid = state.db.active_profile_id();
             let daily_limit = active_tr.get("daily_limit").and_then(|v| v.as_i64()).unwrap_or(DEFAULT_DAILY_LIMIT);
 
             if manual_mark {
@@ -4660,6 +5785,7 @@ pub(crate) async fn dispatch_desktop(
                 return ApiResponse::err(409,"当前投递账号不匹配");
             }
             let breaker_active = if cur_plat == "boss" {
+                state.db.get_platform_sync_states().iter().any(|s|s["platform"]=="boss" && s["breaker_active"]==true) ||
                 active_tr.get("breaker_active").and_then(|v| v.as_bool()).unwrap_or(false)
             } else {
                 state.db.get_platform_sync_states()
@@ -4676,9 +5802,10 @@ pub(crate) async fn dispatch_desktop(
             let only_send_image = body.get("onlySendImage").and_then(|v| v.as_bool()).unwrap_or(false);
             let force_repeat = body.get("forceRepeat").and_then(|v| v.as_bool()).unwrap_or(false);
             let history = state.db.get_company_delivery_history(cname);
+            let history_class = |h: &Value| crate::history_guard::classify_log_value(h);
             let active_history: Vec<&Value> = history
                 .iter()
-                .filter(|h| h.get("status").and_then(|v| v.as_str()) != Some("DRAFT"))
+                .filter(|h| history_class(h) == crate::history_guard::HistoryLogClass::RealAppliedOrContacted)
                 .collect();
             let same_account_hit = active_history
                 .iter()
@@ -4692,17 +5819,35 @@ pub(crate) async fn dispatch_desktop(
                 .collect();
             let already_this = matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW")
                 || same_account_hit.is_some();
-            let pending_only=continuing && active_history.len()==1 && same_account_hit.is_some_and(|l|
-                l["id"]==continuation["logId"] && l["job_id"]==id && l["profile_id"]==pid
-                && l["status"]=="PREPARED" && l["action"]=="AUTO_SEND" && l["greeting_text"]==body["greetingText"]
-                && l["text_sent"]==false && l["image_sent"]==false);
+            let continuation_log_id = continuation.get("logId").and_then(|v| v.as_i64());
+            let pending_only = continuing && continuation_log_id.is_some_and(|log_id| {
+                let matches_cont = history.iter().any(|l| {
+                    l.get("id").and_then(|v| v.as_i64()) == Some(log_id)
+                        && l.get("job_id").and_then(|v| v.as_i64()) == Some(id)
+                        && l.get("profile_id").and_then(|v| v.as_str()) == Some(pid.as_str())
+                        && l.get("status").and_then(|v| v.as_str()) == Some("PREPARED")
+                        && l.get("action").and_then(|v| v.as_str()) == Some("AUTO_SEND")
+                        && l.get("greeting_text") == body.get("greetingText")
+                        && l.get("text_sent") == Some(&json!(false))
+                        && l.get("image_sent") == Some(&json!(false))
+                });
+                let has_other_blocking = history.iter().any(|l| {
+                    l.get("id").and_then(|v| v.as_i64()) != Some(log_id)
+                        && matches!(
+                            history_class(l),
+                            crate::history_guard::HistoryLogClass::RealAppliedOrContacted
+                                | crate::history_guard::HistoryLogClass::UnknownNeedsVerify
+                        )
+                });
+                matches_cont && !has_other_blocking
+            });
+            let history_conflict = state.db.check_history_conflict(id, cname, &body_hr_key);
             if !only_send_image && !force_repeat && !pending_only {
-                if let Some(conflict) = state.db.find_greeting_conflict(id, cname, &body_hr_key, false) {
-                    let cst = conflict.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                    if matches!(cst, "PENDING" | "UNKNOWN" | "FAILED") {
+                if let Some(conflict) = history_conflict.as_ref() {
+                    if conflict.kind == crate::history_guard::HistoryConflictKind::UnknownNeedsVerify {
                         return ApiResponse::err_payload(409, json!({
                             "code": "UNKNOWN_RECEIPT_PENDING",
-                            "error": "防重复拦截：上次发送结果未确认，禁止直接重发；请先核对平台会话，人工确认后再显式确认重复发送。"
+                            "error": format!("防重复拦截：上次发送结果未知，须核实，禁止直接重发；{}", conflict.message)
                         }));
                     }
                 }
@@ -4725,12 +5870,17 @@ pub(crate) async fn dispatch_desktop(
                     "error": format!("跨平台防重复拦截：公司「{cname}」此前已在【{}】投递过，已阻止重复投递！", plats.join("、"))
                 }));
             }
-            if !only_send_image && !force_repeat && !pending_only && !body_hr_key.is_empty() {
-                if let Some(conflict) = state.db.find_greeting_conflict(id, cname, &body_hr_key, false) {
-                    if conflict.get("scope").and_then(|v| v.as_str()) == Some("hr") {
+            if !only_send_image && !force_repeat && !pending_only {
+                if let Some(conflict) = history_conflict.as_ref() {
+                    if conflict.kind == crate::history_guard::HistoryConflictKind::RealAppliedOrContacted {
+                        let error = if conflict.scope == "hr" {
+                            "防重复拦截：同一 HR 已有历史沟通记录，已阻止重复发送！如需人工确认重复请显式确认。".to_string()
+                        } else {
+                            format!("防重复拦截：{}，已阻止重复发送！如需人工确认重复请显式确认。", conflict.message)
+                        };
                         return ApiResponse::err_payload(409, json!({
                             "code": "DUPLICATE_GREETING",
-                            "error": "防重复拦截：同一 HR 已有历史沟通记录，已阻止重复发送！如需人工确认重复请显式确认。"
+                            "error": error
                         }));
                     }
                 }
@@ -4757,7 +5907,27 @@ pub(crate) async fn dispatch_desktop(
                 };
                 let settings = state.db.get_settings();
                 let auto_send = body.get("autoSend").and_then(|v| v.as_bool()).unwrap_or_else(|| settings.get("deliver_auto_send").map(|s| s.as_str()) != Some("false"));
-                let jurl = job.get("job_url").and_then(|v| v.as_str()).unwrap_or("");
+                let mut args = native_delivery_args(&job, &body, &pid, auto_send, state.is_desktop_mode());
+                if cur_plat == "zhaopin"
+                    && body.get("sendImageResume").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    let meta = state.db.get_resume_image_meta();
+                    let p = meta.get("filePath").and_then(Value::as_str).unwrap_or("").to_string();
+                    if meta.get("exists").and_then(Value::as_bool).unwrap_or(false) && !p.is_empty() {
+                        // Zhaopin image moderation rejects URLs/phone/email in image; use clean variant if generated.
+                        let clean_variant = state.db.resume_dir(false).ok().map(|d| d.join("resume-image-zhaopin.png"));
+                        if let Some(cv) = clean_variant.filter(|p| p.is_file()) {
+                            args["sendImagePath"] = json!(cv.to_string_lossy());
+                        } else {
+                            args["sendImagePath"] = json!(p);
+                        }
+                    }
+                }
+                if auto_send && args["greetingText"] == ""
+                    && body["templateStyle"].as_str().is_some_and(|s| !s.trim().is_empty())
+                {
+                    return ApiResponse::err(400, "该岗位没有可用的首招呼文案，未投递。请先生成或填写文案。");
+                }
                 let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
                 let run_res = run_ego_script_in_slot(
                     &state.slots,
@@ -4766,14 +5936,7 @@ pub(crate) async fn dispatch_desktop(
                     "INTERACTIVE",
                     custom_bin,
                     deliver_script,
-                    json!({
-                        "profileId": pid,
-                        "targetUrl": jurl,
-                        "strictBatch": strict_batch,
-                        "chatGuard":body["chatGuard"],
-                        "batchTarget":body["batchTarget"],
-                        "autoSend": auto_send,
-                    }),
+                    args.clone(),
                     80,
                     |l| state.log_event(l, "info"),
                 ).await;
@@ -4789,12 +5952,8 @@ pub(crate) async fn dispatch_desktop(
                 let d_res = parse_marked_json(&combined).unwrap_or_else(|_| json!({ "status": "PREPARED_HANDOFF" }));
                 let d_status = d_res.get("status").and_then(|v| v.as_str()).unwrap_or("PREPARED_HANDOFF");
                 let verified_apply = d_res["applied"]==true;
-                if d_status == "VERIFICATION_REQUIRED" {
-                    let _ = state.db.update_platform_sync_state(cur_plat, &json!({
-                        "status": "VERIFICATION_REQUIRED",
-                        "breaker_date": today_date_str(),
-                        "breaker_reason": format!("{plat_cn}投递时触发登录或安全验证"),
-                    }));
+                if matches!(d_status,"VERIFICATION_REQUIRED"|"AUTH_EXPIRED") {
+                    crate::auto_greet::trip_platform(&state,cur_plat,d_status);
                     state.emit_event("verification", d_res.clone());
                     if !verified_apply {
                         let mut out = d_res;
@@ -4802,31 +5961,9 @@ pub(crate) async fn dispatch_desktop(
                         return ApiResponse::accepted(out);
                     }
                 }
-                let is_sent = verified_apply || (!strict_batch && d_status=="SENT");
-                let greeted = d_res["textSent"]==true;
-                let mut patch = Map::new();
-                patch.insert("assigned_profile_id".into(), json!(pid));
-                if is_sent {
-                    if !matches!(jstatus, "REPLIED" | "INTERVIEW") {
-                        patch.insert("status".into(), json!("DELIVERED"));
-                    }
-                    patch.insert("platform_stage".into(), json!("已投递"));
-                } else if strict_batch && greeted {
-                    patch.insert("status".into(), json!("PREPARED"));
-                    patch.insert("platform_stage".into(), json!("已首招呼，未投简历"));
-                } else if !matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW") {
-                    patch.insert("status".into(), json!("PREPARED"));
+                if let Err(e) = record_native_delivery(&state.db, &job, &args, action_code, &d_res) {
+                    return ApiResponse::err(500, format!("投递记录保存失败，请人工核实，禁止重复投递。{e}"));
                 }
-                let _ = state.db.update_job_fields(id, &patch);
-                let _ = state.db.insert_delivery_log(&json!({
-                    "job_id": id, "company_name": cname, "job_title": jtitle, "track_key": "A", "profile_id": pid,
-                    "platform": cur_plat,
-                    "action": if is_sent { action_code } else if greeted {"FIRST_GREETING"} else { "PREFILL_HANDOFF" },
-                    "greeting_text": if greeted {&body["greetingText"]}else{&Value::Null},
-                    "text_sent": greeted, "image_sent": false, "image_status": "NONE",
-                    "status": if is_sent { "DELIVERED" } else { "PREPARED" },
-                    "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or(d_status),
-                }));
                 return ApiResponse::ok(json!({
                     "ok": true, "delivery": d_res, "job": state.db.get_job_by_id(id), "state": build_state_payload(&state),
                 }));
@@ -4844,7 +5981,7 @@ pub(crate) async fn dispatch_desktop(
             let img_meta = state.db.get_resume_image_meta();
             let has_img = send_img && img_meta.get("exists").and_then(|v| v.as_bool()).unwrap_or(false);
             let img_path = img_meta.get("filePath").and_then(|v| v.as_str()).unwrap_or("").replace('\\', "/");
-            if strict_batch && (!has_img || std::path::Path::new(&img_path) != state.db.resume_assets_dir.join("resume-image.png")) {
+            if strict_batch && (!has_img || img_meta["image_file"] != "resume-image.png") {
                 return ApiResponse::err(409, "批次图片不匹配");
             }
 
@@ -4927,6 +6064,19 @@ pub(crate) async fn dispatch_desktop(
                 if !matches!(jstatus, "REPLIED" | "INTERVIEW") {
                     patch.insert("status".into(), json!("DELIVERED"));
                 }
+                // Persist verified outgoing image + text bubbles immediately so 沟通跟进 shows real conversation before HR reply.
+                let prev_msgs: Vec<Value> = job.get("chat_messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let base_ms = chrono::Utc::now().timestamp_millis().max(0);
+                let mut out_rows: Vec<Value> = Vec::new();
+                if image_sent {
+                    out_rows.push(json!({"sender":"ME","kind":"image","text":"[图片]","time":base_ms.to_string()}));
+                }
+                if text_sent && !greeting.is_empty() {
+                    out_rows.push(json!({"sender":"ME","kind":"text","text":greeting,"time":(base_ms + 1).to_string()}));
+                }
+                if !out_rows.is_empty() {
+                    patch.insert("chat_messages".into(), json!(crate::platform_sync::merge_chat_messages(&prev_msgs, &out_rows)));
+                }
             } else if !matches!(jstatus, "DELIVERED" | "REPLIED" | "INTERVIEW") {
                 patch.insert("status".into(), json!("PREPARED"));
             }
@@ -4982,24 +6132,45 @@ pub(crate) async fn dispatch_desktop(
         }));
     }
 
+    // POST /api/ego/spaces/reclaim
+    if m == "POST" && pathname == "/api/ego/spaces/reclaim" {
+        let include_delegated = body["includeDelegated"].as_bool().unwrap_or(false);
+        let dry_run = body["dryRun"].as_bool().unwrap_or(false);
+        let settings = state.db.get_settings();
+        let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+        let res = crate::ego::reap_idle_offerrouter_spaces(
+            &state.slots,
+            custom_bin,
+            include_delegated,
+            dry_run,
+        )
+        .await;
+        return ApiResponse::ok(res);
+    }
+
     // POST /api/ego/spaces/:id/finish
     if m == "POST" {
         if let Some(caps) = Regex::new(r"^/api/ego/spaces/(\d+)/finish$").unwrap().captures(&pathname) {
             let sid: u64 = caps[1].parse().unwrap_or(0);
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
-            let _ = run_ego_script_in_slot(
+            let res = run_ego_script_in_slot(
                 &state.slots,
                 "SPACE_FINISH",
                 "关闭验证空间",
                 "INTERACTIVE",
                 custom_bin,
                 FINISH_SPACE_JS,
-                json!({ "taskSpaceId": sid }),
+                json!({ "__orInternalReaper": true, "taskSpaceId": sid }),
                 15,
                 |_| {},
             ).await;
-            return ApiResponse::ok(json!({ "ok": true }));
+            if let Ok((combined, false, false)) = res {
+                if let Ok(parsed) = parse_marked_json(&combined) {
+                    return ApiResponse::ok(parsed);
+                }
+            }
+            return ApiResponse::ok(json!({ "ok": false, "closed": false, "taskSpaceId": sid, "reason": "FINISH_SCRIPT_ERROR" }));
         }
     }
 

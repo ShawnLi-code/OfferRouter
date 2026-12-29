@@ -9,8 +9,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-const PROFILE_ID: &str = "Profile 1";
-const PLATFORM: &str = "boss";
+use std::collections::HashMap;
 const HIGH_MATCH_MIN: i64 = 80;
 const MAX_RISK_SCORE: i64 = 30;
 
@@ -52,25 +51,111 @@ fn required_field(row: &Value, key: &str, allow_newlines: bool) -> Result<String
     Ok(value.to_string())
 }
 
-fn allowed_city(raw: &str) -> Result<&'static str, String> {
-    let cleaned: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
-    let cleaned = cleaned.strip_suffix('市').unwrap_or(&cleaned);
-    if cleaned == "广州" || cleaned == "深圳" {
-        return Ok(if cleaned == "广州" {
-            "广州"
-        } else {
-            "深圳"
-        });
+fn city_name(raw: &str) -> String {
+    raw.split(['·', '•', '-', '－'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('市')
+        .trim()
+        .to_string()
+}
+
+fn allowed_city(raw: &str, policy: &Value) -> Result<String, String> {
+    let city = city_name(raw);
+    if !city.is_empty()
+        && (policy["allowAnyCity"] == true
+            || policy["cities"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == &city)))
+    {
+        return Ok(city);
     }
-    let gz = cleaned.contains("广州");
-    let sz = cleaned.contains("深圳");
-    if gz && !sz && cleaned.chars().count() <= 7 {
-        return Ok("广州");
+    Err("岗位城市不在期望范围".into())
+}
+
+fn candidate_policy(settings: &HashMap<String, String>, platform: &str) -> Result<Value, String> {
+    use crate::profiles::{get_job_profile_preset, parse_keyword_list};
+    let get = |k: &str| settings.get(k).map(|s| s.trim()).unwrap_or("");
+    let preset = get_job_profile_preset(get("job_profile_preset"));
+    let cities: Vec<_> = parse_keyword_list(get("expected_cities"))
+        .iter()
+        .map(|s| city_name(s))
+        .collect();
+    let mut include = parse_keyword_list(get("watchlist_keywords"));
+    include.extend(parse_keyword_list(get("custom_include_keywords")));
+    let salary = |key: &str| -> Result<f64, String> {
+        match get(key) {
+            "" => Ok(0.),
+            s => s
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.)
+                .ok_or("薪资设置无效".into()),
+        }
+    };
+    let floor = salary("filter_min_salary_k")?;
+    let min = salary("target_salary_min_k")?.max(floor);
+    let max = salary("target_salary_max_k")?;
+    if max > 0. && min > max {
+        return Err("薪资设置区间无效".into());
     }
-    if sz && !gz && cleaned.chars().count() <= 7 {
-        return Ok("深圳");
+    let positive = preset
+        .title_positive_pattern
+        .unwrap_or("")
+        .trim_start_matches("(?i)");
+    let negative = if get("filter_exclude_off_domain") != "false" {
+        preset.off_domain_pattern.unwrap_or("").trim_start_matches("(?i)")
+    } else {
+        ""
+    };
+    Ok(json!({
+        "platform":platform,"cities":cities,"allowAnyCity":cities.is_empty()||cities.iter().any(|c|c=="全国"),
+        "qaStrict":preset.key=="qa_ai","allowAnyRole":positive.is_empty() && include.is_empty(),
+        "titleIncludeRegex":positive,"includeKeywords":include,
+        "titleExclude":parse_keyword_list(get("custom_exclude_keywords")),"offDomainRegex":negative,
+        "excludeIntern":get("filter_exclude_intern")!="false","excludeRemote":get("filter_exclude_remote")=="true",
+        "salaryFloorK":floor,"allowAnySalary":min==0. && max==0.,"minSalaryK":min,"maxSalaryK":max
+    }))
+}
+
+fn validate_role(row: &Value, title: &str, jd: &str, policy: &Value) -> Result<(), String> {
+    let raw = format!("{title}\n{jd}").to_lowercase();
+    let matches = |k: &str| {
+        policy[k].as_array().is_some_and(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .any(|w| raw.contains(&w.to_lowercase()))
+        })
+    };
+    let pattern = |k: &str| {
+        let pat = text(policy, k);
+        !pat.is_empty() && Regex::new(&format!("(?i){pat}")).is_ok_and(|re| re.is_match(title))
+    };
+    if matches("titleExclude")
+        || pattern("offDomainRegex")
+        || text_field_contains(
+            &raw,
+            &["已下线", "职位关闭", "停止招聘", "暂停招聘", "已关闭", "培训贷"],
+        )
+    {
+        return Err("命中岗位排除规则".into());
     }
-    Err(format!("岗位城市不在广州/深圳或不确定：{raw}"))
+    if policy["excludeIntern"] == true {
+        validate_fulltime(row, title, jd)?;
+    }
+    if policy["excludeRemote"] == true
+        && text_field_contains(&raw, &["远程", "居家办公", "remote", "work from home"])
+    {
+        return Err("不接受远程岗位".into());
+    }
+    if policy["qaStrict"] == true {
+        validate_title(title)?;
+        validate_jd(jd)?;
+    } else if policy["allowAnyRole"] != true && !pattern("titleIncludeRegex") && !matches("includeKeywords") {
+        return Err("未匹配期望赛道或关键词".into());
+    }
+    Ok(())
 }
 
 fn validate_title(title: &str) -> Result<(), String> {
@@ -323,18 +408,20 @@ fn parse_salary_k(raw: &str) -> Option<(f64, f64)> {
     Some((low_k, high_k))
 }
 
-fn validate_salary(raw: &str) -> Result<(), String> {
-    let Some((low, high)) = parse_salary_k(raw) else {
-        return Err(format!("薪资不是清晰的月薪区间：{raw}"));
-    };
-    // 与外部 offer-gate 的 9-12K 区间保持一致，确保返回值可直接通过 gate。
-    if !(low <= 12.0 && high >= 9.0) {
-        return Err(format!("薪资区间与 9-12K 不相交：{raw}"));
+fn validate_salary(raw: &str, policy: &Value) -> Result<(), String> {
+    if policy["allowAnySalary"] == true {
+        return Ok(());
+    }
+    let (low, high) = parse_salary_k(raw).ok_or("薪资不是清晰的月薪区间")?;
+    let min = policy["minSalaryK"].as_f64().unwrap_or_default();
+    let max = policy["maxSalaryK"].as_f64().unwrap_or_default();
+    if low < policy["salaryFloorK"].as_f64().unwrap_or_default() || high < min || (max > 0. && low > max) {
+        return Err("薪资不在期望区间".into());
     }
     Ok(())
 }
 
-fn validate_url(raw: &str) -> Result<(), String> {
+fn validate_url(raw: &str, platform: &str) -> Result<(), String> {
     if has_control(raw, false) || raw.chars().any(|c| c.is_whitespace()) {
         return Err("岗位链接含空白或控制字符".into());
     }
@@ -346,12 +433,20 @@ fn validate_url(raw: &str) -> Result<(), String> {
         return Err("岗位链接包含账号信息或非标准端口".into());
     }
     let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-    if host != "www.zhipin.com" && host != "zhipin.com" && !host.ends_with(".zhipin.com") {
-        return Err(format!("岗位链接不是 BOSS 直聘域名：{host}"));
+    let domain = match platform {
+        "boss" => "zhipin.com",
+        "zhaopin" => "zhaopin.com",
+        "liepin" => "liepin.com",
+        "job51" => "51job.com",
+        "nowcoder" => "nowcoder.com",
+        _ => return Err("不支持的平台".into()),
+    };
+    if host != domain && !host.ends_with(&format!(".{domain}")) {
+        return Err("岗位链接与平台不符".into());
     }
     let path = parsed.path();
-    if !path.starts_with("/job_detail/") || path.len() <= "/job_detail/".len() {
-        return Err("岗位链接不是 BOSS 岗位详情页".into());
+    if path.len() <= 1 || (platform == "boss" && (!path.starts_with("/job_detail/") || path.len() <= 12)) {
+        return Err("岗位链接不是详情页".into());
     }
     if path.contains("/search") || path.contains("/login") || path.contains("/security") {
         return Err("岗位链接不是有效详情页".into());
@@ -380,57 +475,55 @@ fn check_account_binding(
     settings: &std::collections::HashMap<String, String>,
     row: &Value,
 ) -> Result<(), String> {
-    match settings.get("active_profile_id").map(|s| s.trim()) {
-        Some(active) if active == PROFILE_ID => {}
-        other => {
-            return Err(format!(
-                "当前激活账号不是 {}：{}",
-                PROFILE_ID,
-                other.unwrap_or("")
-            ))
-        }
-    }
+    let profile = settings
+        .get("active_profile_id")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && !has_control(s, false))
+        .ok_or("未绑定账号")?;
+    let platform = text(row, "platform");
     let tracks = state.db.get_tracks();
     let primary = tracks.first().ok_or("未找到绑定账号配置")?;
-    if text(primary, "profile_id") != PROFILE_ID {
+    if platform == "boss" && text(primary, "profile_id") != profile {
         return Err(format!(
             "主账号未绑定 {}，当前为 {}",
-            PROFILE_ID,
+            profile,
             text(primary, "profile_id")
         ));
     }
-    if tracks.iter().any(|t| {
-        text(t, "profile_id") == PROFILE_ID
-            && t.get("breaker_active").and_then(|v| v.as_bool()) == Some(true)
-    }) {
-        return Err(format!("{} 今日风控熔断生效中", PROFILE_ID));
+    if platform == "boss"
+        && tracks.iter().any(|t| {
+            text(t, "profile_id") == profile
+                && t.get("breaker_active").and_then(|v| v.as_bool()) == Some(true)
+        })
+    {
+        return Err(format!("{} 今日风控熔断生效中", profile));
     }
     let states = state.db.get_platform_sync_states();
-    let boss = states
+    let channel = states
         .iter()
-        .find(|s| text(s, "platform") == PLATFORM)
-        .ok_or("未核实 BOSS 账号配置")?;
-    if text(boss, "profile_id") != PROFILE_ID {
+        .find(|s| text(s, "platform") == platform)
+        .ok_or("未核实平台账号配置")?;
+    if text(channel, "profile_id") != profile {
         return Err(format!(
-            "BOSS 账号未绑定 {}，当前为 {}",
-            PROFILE_ID,
-            text(boss, "profile_id")
+            "平台账号未绑定 {}，当前为 {}",
+            profile,
+            text(channel, "profile_id")
         ));
     }
-    if boss.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
-        return Err("BOSS 渠道已停用".into());
+    if channel.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+        return Err("渠道已停用".into());
     }
-    if boss.get("breaker_active").and_then(|v| v.as_bool()) == Some(true) {
-        return Err("BOSS 今日风控熔断生效中".into());
+    if channel.get("breaker_active").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("平台今日风控熔断生效中".into());
     }
-    let status = text(boss, "status").to_ascii_uppercase();
+    let status = text(channel, "status").to_ascii_uppercase();
     if !matches!(status.as_str(), "IDLE" | "OK") {
-        return Err(format!("BOSS 账号状态不确定或风控：{status}"));
+        return Err(format!("平台账号状态不确定或风控：{status}"));
     }
     for key in ["source_profile_id", "assigned_profile_id"] {
         let bound = text(row, key);
-        if !bound.is_empty() && bound != PROFILE_ID {
-            return Err(format!("岗位绑定账号不是 {}：{key}={bound}", PROFILE_ID));
+        if !bound.is_empty() && bound != profile {
+            return Err(format!("岗位绑定账号不是 {}：{key}={bound}", profile));
         }
     }
     Ok(())
@@ -440,7 +533,7 @@ fn check_history_and_blacklist(
     state: &AppState,
     id: i64,
     company: &str,
-    norm_company: &str,
+    _norm_company: &str,
 ) -> Result<(), String> {
     if let Some(bl) = state.db.check_blacklisted(company) {
         let reason = text(&bl, "reason");
@@ -450,19 +543,8 @@ fn check_history_and_blacklist(
             format!("公司命中黑名单：{company}（{reason}）")
         });
     }
-    let logs = state.db.list_delivery_logs(5000);
-    for log in logs {
-        if log.get("job_id").and_then(|v| v.as_i64()) == Some(id) {
-            return Err("该岗位已有投递/沟通记录".into());
-        }
-        let log_company = text(&log, "company_name");
-        let log_norm = text(&log, "normalized_company");
-        let same_company = (!norm_company.is_empty()
-            && (log_norm == norm_company || normalize_company_name(log_company) == norm_company))
-            || (!company.is_empty() && log_company == company);
-        if same_company {
-            return Err(format!("同公司已有历史投递/沟通记录：{company}"));
-        }
+    if let Some(conflict) = state.db.check_history_conflict(id, company, "") {
+        return Err(conflict.message);
     }
     Ok(())
 }
@@ -530,22 +612,23 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     let settings = state.db.get_settings();
 
     let platform = text(&row, "platform");
-    if platform != PLATFORM {
-        return Err(format!("仅支持 BOSS 岗位，当前平台：{platform}"));
-    }
+    let policy=candidate_policy(&settings,platform)?;
     let company = required_field(&row, "company_name", false)?;
     let title = required_field(&row, "job_title", false)?;
     let city_raw = required_field(&row, "city", false)?;
     let jd = required_field(&row, "jd_text", true)?;
-    let salary = required_field(&row, "salary_range", false)?;
+    let salary = if policy["allowAnySalary"]==true && text(&row,"salary_range").is_empty() {
+        "面议".to_string()
+    } else {required_field(&row,"salary_range",false)?};
     let url = required_field(&row, "job_url", false)?;
-    let city = allowed_city(&city_raw)?;
-
-    validate_title(&title)?;
-    validate_jd(&jd)?;
-    validate_fulltime(&row, &title, &jd)?;
-    validate_salary(&salary)?;
-    validate_url(&url)?;
+    let city = allowed_city(&city_raw,&policy)?;
+    validate_role(&row,&title,&jd,&policy)?;
+    if policy["excludeRemote"]==true && !policy["allowAnyCity"].as_bool().unwrap_or(false)
+        && !crate::matcher::detect_explicit_remote_city(&row,&settings).is_empty() {
+        return Err("工作地点与预期城市不符".into());
+    }
+    validate_salary(&salary,&policy)?;
+    validate_url(&url,platform)?;
 
     check_account_binding(state, &settings, &row)?;
 
@@ -555,8 +638,29 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     }
 
     let status = text(&row, "status").to_ascii_uppercase();
-    if status != "NEW" {
-        return Err(format!("岗位状态非 NEW（已拒/已聊/已处理）：{status}"));
+    if state.db.has_job_closed_log(id)
+        && matches!(status.as_str(), "NEW" | "DRAFT" | "PREPARED")
+    {
+        return Err("岗位历史记录显示已下线/停止招聘".into());
+    }
+    match status.as_str() {
+        "NEW" | "DRAFT" => {}
+        "PREPARED" => {
+            if !state.db.can_recheck_prepared_job(id) {
+                if let Some(conflict) = state.db.check_history_conflict(id, &company, "") {
+                    if conflict.kind
+                        == crate::history_guard::HistoryConflictKind::UnknownNeedsVerify
+                    {
+                        return Err(format!(
+                            "上次发送结果未知，须先核实后再决定：{}",
+                            conflict.message
+                        ));
+                    }
+                }
+                return Err("岗位状态为 PREPARED，历史记录未证明未发送，禁止重新预检".into());
+            }
+        }
+        _ => return Err(format!("岗位状态非 NEW（已拒/已聊/已处理）：{status}")),
     }
     if !text(&row, "boss_stage").is_empty() || !text(&row, "platform_stage").is_empty() {
         return Err("岗位已有平台阶段/沟通历史".into());
@@ -615,7 +719,8 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
     let output = json!({
         "url": url,
         "jobId": id.to_string(),
-        "accountId": PROFILE_ID,
+        "accountId": settings["active_profile_id"].trim(),
+        "platform":platform,"policy":policy,
         "company": company,
         "title": title,
         "city": city,
@@ -647,6 +752,11 @@ fn qualify_inner(state: &AppState, job: &Value) -> Result<(Value, Value), String
 /// 核验真实数据库中的岗位，返回供 Ego 核验与外部 gate 使用的非空字符串字段。
 pub fn qualify(state: &AppState, job: &Value) -> Result<Value, String> {
     qualify_inner(state, job).map(|(_, out)| out)
+}
+
+/// 供隔离行为测试按岗位 id 调用真实候选资格预检。
+pub fn qualify_candidate_for_test(state: &AppState, job_id: i64) -> Result<Value, String> {
+    qualify(state, &json!({"id": job_id}))
 }
 
 fn greeting_units(raw: &str) -> usize {
@@ -1091,6 +1201,110 @@ fn validate_draft_response(
     validate_greeting(greeting, safe_job, safe_resume, forbidden)
 }
 
+fn cli_binary_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["offerrouter.exe", "offerrouter"]
+    } else {
+        &["offerrouter", "offerrouter.exe"]
+    }
+}
+
+fn resolve_offerrouter_path_from(
+    explicit: Option<&str>,
+    current_exe: Option<&Path>,
+    manifest_dir: &Path,
+    homes: &[PathBuf],
+    path_env: Option<&str>,
+) -> Result<PathBuf, String> {
+    let names = cli_binary_names();
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(raw);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!(
+            "配置的 offerrouter CLI 不存在：{}（请检查 OFFERROUTER_CLI_PATH / OFFERROUTER_CLI_BIN）",
+            path.display()
+        ));
+    }
+
+    let mut tried: Vec<PathBuf> = Vec::new();
+    let push = |candidate: PathBuf, tried: &mut Vec<PathBuf>| {
+        if !candidate.as_os_str().is_empty() && !tried.contains(&candidate) {
+            tried.push(candidate);
+        }
+    };
+
+    if let Some(exe) = current_exe {
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if exe_name == "offerrouter.exe" || exe_name == "offerrouter" {
+            push(exe.to_path_buf(), &mut tried);
+        }
+        if let Some(dir) = exe.parent() {
+            for name in names {
+                push(dir.join(name), &mut tried);
+                push(dir.join("examples").join(name), &mut tried);
+                push(dir.join("resources").join(name), &mut tried);
+                push(dir.join("bin").join(name), &mut tried);
+            }
+            for ancestor in dir.ancestors().skip(1).take(4) {
+                for name in names {
+                    push(ancestor.join(name), &mut tried);
+                    push(ancestor.join("examples").join(name), &mut tried);
+                }
+            }
+        }
+    }
+
+    for target in ["debug", "release"] {
+        for name in names {
+            push(
+                manifest_dir
+                    .join("target")
+                    .join(target)
+                    .join("examples")
+                    .join(name),
+                &mut tried,
+            );
+        }
+    }
+
+    for home in homes {
+        for name in names {
+            push(home.join(".local").join("bin").join(name), &mut tried);
+            push(home.join(".cargo").join("bin").join(name), &mut tried);
+        }
+    }
+
+    if let Some(raw_path) = path_env {
+        for dir in std::env::split_paths(raw_path) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in names {
+                push(dir.join(name), &mut tried);
+            }
+        }
+    }
+
+    if let Some(found) = tried.iter().find(|candidate| candidate.is_file()) {
+        return Ok(found.clone());
+    }
+    let checked = tried
+        .iter()
+        .take(12)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(format!(
+        "未找到可用的 offerrouter CLI（draft_preview 需要）。请设置 OFFERROUTER_CLI_PATH，或在仓库执行 cargo build --example offerrouter，或把 offerrouter(.exe) 放到程序目录/用户 .local/bin。已检查：{checked}"
+    ))
+}
+
 fn installed_offerrouter_path() -> Result<PathBuf, String> {
     let mut homes = Vec::new();
     for key in ["HOME", "USERPROFILE"] {
@@ -1108,13 +1322,20 @@ fn installed_offerrouter_path() -> Result<PathBuf, String> {
             homes.push(home);
         }
     }
-    for home in homes {
-        let candidate = home.join(".local").join("bin").join("offerrouter.exe");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
-    }
-    Err("未找到本机已安装的 $HOME/.local/bin/offerrouter.exe".into())
+    let explicit = ["OFFERROUTER_CLI_PATH", "OFFERROUTER_CLI_BIN"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let current_exe = std::env::current_exe().ok();
+    let path_env = std::env::var("PATH").ok();
+    resolve_offerrouter_path_from(
+        explicit.as_deref(),
+        current_exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+        &homes,
+        path_env.as_deref(),
+    )
 }
 
 fn absolute_data_dir(state: &AppState) -> Result<PathBuf, String> {
@@ -1139,7 +1360,7 @@ async fn run_draft_binary(
     forbidden: &[String],
 ) -> Result<String, String> {
     if !binary.is_file() {
-        return Err("未找到本机已安装的 offerrouter.exe".into());
+        return Err("未找到可用的 offerrouter CLI".into());
     }
     let data_dir = absolute_data_dir(state)?;
     let payload = serde_json::to_string(input).map_err(|e| format!("序列化拟稿素材失败：{e}"))?;
@@ -1167,7 +1388,7 @@ async fn run_draft_binary(
             .map_err(|e| format!("向 draft_preview 写入参数失败：{e}"))?;
         let _ = stdin.shutdown().await;
     }
-    let output = tokio::time::timeout(Duration::from_secs(120), child.wait_with_output())
+    let output = tokio::time::timeout(Duration::from_secs(150), child.wait_with_output())
         .await
         .map_err(|_| "draft_preview 执行超时".to_string())?
         .map_err(|e| format!("等待 draft_preview 结果失败：{e}"))?;
@@ -1200,14 +1421,97 @@ async fn run_draft_binary(
     validate_draft_response(&resp, &input["job"], &input["resume"], forbidden)
 }
 
-/// 只调用本机已安装的 offerrouter draft_preview（greeting + group/free），
-/// 仅提交脱敏岗位/简历，并校验 LLM 使用、路由、错误与文案安全性。
+/// Prefer the configured model and always validate the redacted draft before sending.
 pub async fn draft(state: &AppState, job: &Value) -> Result<String, String> {
     qualify(state, job)?;
     let id = extract_job_id(job).ok_or("缺少有效岗位 id")?;
     let row = state.db.get_job_by_id(id).ok_or("岗位不存在")?;
     let resume = state.db.get_primary_resume();
     let (input, forbidden) = build_draft_input(&row, &resume)?;
+    let settings = state.db.get_settings();
+    if crate::llm::is_llm_configured(&settings) {
+        let result =
+            crate::llm::generate_greeting_with_llm(&input["job"], &input["resume"], None, &settings).await;
+        if result["used_llm"] == true {
+            return validate_greeting(
+                text(&result, "greeting"),
+                &input["job"],
+                &input["resume"],
+                &forbidden,
+            );
+        }
+    }
+    if let Some(script) = std::env::var_os("OFFERROUTER_OFFER_COPY_SCRIPT")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+    {
+        let cli = ["OFFERROUTER_COPY_CLI", "MIRASIM_CLI_PATH"]
+            .iter()
+            .find_map(|k| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_file()))
+            .or_else(|| {
+                dirs::home_dir().and_then(|home| {
+                    [".mirasim/bin", ".local/bin"]
+                        .iter()
+                        .map(|dir| {
+                            home.join(dir)
+                                .join(if cfg!(windows) { "mirasim.exe" } else { "mirasim" })
+                        })
+                        .find(|p| p.is_file())
+                })
+            })
+            .ok_or("外部拟稿 CLI 不可用")?;
+        let mut abilities: Vec<String> = input["resume"]["skills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|v| clip_chars(v, 150))
+            .take(10)
+            .collect();
+        for field in ["summary", "years_label"] {
+            let v = text(&input["resume"], field);
+            if !v.is_empty() {
+                abilities.push(clip_chars(
+                    &v.split_whitespace().collect::<Vec<_>>().join(" "),
+                    150,
+                ));
+            }
+        }
+        let body = json!({"mode":"greeting","abilities":abilities,
+            "jobSkills":[clip_chars(text(&input["job"],"job_title"),55),clip_chars(&text(&input["job"],"jd_text").split_whitespace().collect::<Vec<_>>().join(" "),55)]});
+        let mut child = Command::new("node")
+            .arg(script)
+            .env("OFFERROUTER_COPY_CLI", cli)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "拟稿启动失败")?;
+        child
+            .stdin
+            .take()
+            .ok_or("拟稿输入异常")?
+            .write_all(body.to_string().as_bytes())
+            .await
+            .map_err(|_| "拟稿输入异常")?;
+        let out = tokio::time::timeout(Duration::from_secs(90), child.wait_with_output())
+            .await
+            .map_err(|_| "拟稿超时")?
+            .map_err(|_| "拟稿异常")?;
+        let data: Value = serde_json::from_slice(&out.stdout).map_err(|_| "拟稿结果无效")?;
+        if !out.status.success() || data["ok"] != true {
+            return Err("拟稿失败".into());
+        }
+        return validate_greeting(text(&data, "text"), &input["job"], &input["resume"], &forbidden);
+    }
+    // Preserve the old draft_preview adapter only for explicitly bound installations.
+    if !["OFFERROUTER_CLI_PATH", "OFFERROUTER_CLI_BIN"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
+        return Err("请配置可用的 AI 模型或本机拟稿工具".into());
+    }
     let binary = installed_offerrouter_path()?;
     run_draft_binary(state, &binary, &input, &forbidden).await
 }
@@ -1227,6 +1531,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Database::open_in_dir(&dir).unwrap();
+        db.set_settings_map(json!({"job_profile_preset":"qa_ai","expected_cities":["广州","深圳"],"target_salary_min_k":9,"target_salary_max_k":12}).as_object().unwrap()).unwrap();
         let state = AppState::new(Arc::new(db), Arc::new(NoopEventSink));
         let out = f(&state);
         drop(state);
@@ -1260,6 +1565,74 @@ mod tests {
         }
         let (id, _) = db.upsert_job(&base).unwrap();
         id
+    }
+
+    #[test]
+    fn v2_general_and_profile_policy_on_real_database_jobs() {
+        with_state(|state| {
+            let db = &state.db;
+            db.set_settings_map(
+                json!({"expected_cities":[],"job_profile_preset":"general","target_salary_min_k":0,
+                "target_salary_max_k":0,"filter_min_salary_k":0})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+            let job = seed_job(
+                db,
+                "sh",
+                json!({"platform":"liepin","job_url":"https://www.liepin.com/job/100.shtml",
+                "job_title":"产品经理","city":"上海市·浦东新区","salary_range":"","jd_text":"负责梳理产品需求和规划"}),
+            );
+            let work = qualify(state, &json!({"id":job})).unwrap();
+            assert_eq!(work["city"], "上海");
+            assert_eq!(work["policy"]["allowAnySalary"], true);
+            db.set_settings_map(
+                json!({"job_profile_preset":"backend","expected_cities":["北京市"],"target_salary_min_k":20,
+                "target_salary_max_k":35})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+            let id = seed_job(
+                db,
+                "bj",
+                json!({"platform":"zhaopin","job_url":"https://www.zhaopin.com/jobdetail/100.htm",
+                "job_title":"后端工程师","city":"北京·海淀","jd_text":"开发服务端接口","salary_range":"18-20K"}),
+            );
+            assert!(qualify(state, &json!({"id":id})).is_ok());
+            assert!(qualify(state, &json!({"id":job})).is_err());
+            db.set_setting("filter_min_salary_k", "21").unwrap();
+            assert!(qualify(state, &json!({"id":id})).is_err());
+            db.set_settings_map(
+                json!({"job_profile_preset":"product","expected_cities":["全国"],
+                "filter_min_salary_k":0,"target_salary_min_k":0,"target_salary_max_k":0})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(qualify(state, &json!({"id":job})).is_ok());
+            assert!(qualify(state, &json!({"id":id})).is_err());
+            db.set_settings_map(
+                json!({"job_profile_preset":"custom","custom_include_keywords":"梳理",
+                "custom_exclude_keywords":"规划"})
+                .as_object()
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(qualify(state, &json!({"id":job})).is_err());
+            db.set_setting("custom_exclude_keywords", "").unwrap();
+            db.set_settings_map(json!({"active_profile_id":"Demo 7"}).as_object().unwrap())
+                .unwrap();
+            assert_eq!(db.get_tracks()[0]["profile_id"], "Demo 7");
+            let alt = seed_job(
+                db,
+                "other",
+                json!({"platform":"liepin","job_url":"https://www.liepin.com/job/101.shtml",
+                "source_profile_id":"Demo 7","job_title":"行业顾问","city":"杭州","jd_text":"梳理需求"}),
+            );
+            assert_eq!(qualify(state, &json!({"id":alt})).unwrap()["accountId"], "Demo 7");
+        });
     }
 
     #[test]
@@ -1431,20 +1804,18 @@ mod tests {
 
             state
                 .db
-                .update_platform_sync_state(
-                    "boss",
-                    &json!({
-                        "profile_id": "Profile 2"
-                    }),
-                )
+                .switch_profile("Profile 2")
                 .unwrap();
             assert!(qualify(state, &json!({"id": id})).is_err());
+            state
+                .db
+                .switch_profile("Profile 1")
+                .unwrap();
             state
                 .db
                 .update_platform_sync_state(
                     "boss",
                     &json!({
-                        "profile_id": "Profile 1",
                         "status": "VERIFICATION_REQUIRED"
                     }),
                 )
@@ -1604,14 +1975,109 @@ mod tests {
 
     #[test]
     fn salary_and_city_parsers_match_gate_rules() {
-        assert!(validate_salary("9-12K").is_ok());
-        assert!(validate_salary("10-12K·13薪").is_ok());
-        assert!(validate_salary("1-1.2万").is_ok());
-        assert!(validate_salary("15-25K").is_err());
-        assert!(validate_salary("9-12").is_err());
-        assert!(allowed_city("广州市").unwrap() == "广州");
-        assert!(allowed_city("深圳·南山区").unwrap() == "深圳");
-        assert!(allowed_city("广州/深圳").is_err());
-        assert!(allowed_city("上海").is_err());
+        let policy=json!({"cities":["广州","深圳"],"minSalaryK":9,"maxSalaryK":12});
+        assert!(validate_salary("9-12K",&policy).is_ok());
+        assert!(validate_salary("10-12K·13薪",&policy).is_ok());
+        assert!(validate_salary("1-1.2万",&policy).is_ok());
+        assert!(validate_salary("15-25K",&policy).is_err());
+        assert!(validate_salary("9-12",&policy).is_err());
+        assert!(allowed_city("广州市",&policy).unwrap() == "广州");
+        assert!(allowed_city("深圳·南山区",&policy).unwrap() == "深圳");
+        assert!(allowed_city("广州/深圳",&policy).is_err());
+        assert!(allowed_city("上海",&policy).is_err());
+    }
+
+    #[test]
+    fn auto_greet_resolves_offerrouter_cli_from_config_exe_repo_and_home() {
+        let root = std::env::temp_dir().join(format!(
+            "offerrouter-cli-resolve-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let name = if cfg!(windows) { "offerrouter.exe" } else { "offerrouter" };
+        let exe_dir = root.join("app");
+        let manifest = root.join("manifest");
+        let home = root.join("home");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(manifest.join("target").join("debug").join("examples")).unwrap();
+        std::fs::create_dir_all(home.join(".local").join("bin")).unwrap();
+
+        // Explicit env override wins and must exist.
+        let explicit = root.join("custom-cli").join(name);
+        std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
+        std::fs::write(&explicit, b"fixture").unwrap();
+        let found = resolve_offerrouter_path_from(
+            Some(explicit.to_string_lossy().as_ref()),
+            Some(&exe_dir.join("boss-ai-router.exe")),
+            &manifest,
+            &[home.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, explicit);
+        let missing = root.join("missing-cli").join(name);
+        let err = resolve_offerrouter_path_from(
+            Some(missing.to_string_lossy().as_ref()),
+            None,
+            &manifest,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("OFFERROUTER_CLI_PATH"), "{err}");
+
+        // Executable-relative sidecar next to the desktop binary.
+        let sidecar = exe_dir.join(name);
+        std::fs::write(&sidecar, b"fixture").unwrap();
+        let found = resolve_offerrouter_path_from(
+            None,
+            Some(&exe_dir.join("boss-ai-router.exe")),
+            &manifest,
+            &[home.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, sidecar);
+        std::fs::remove_file(&sidecar).unwrap();
+
+        // Local repo cargo example build path.
+        let example = manifest.join("target").join("debug").join("examples").join(name);
+        std::fs::write(&example, b"fixture").unwrap();
+        let found = resolve_offerrouter_path_from(
+            None,
+            Some(&exe_dir.join("boss-ai-router.exe")),
+            &manifest,
+            &[home.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, example);
+        std::fs::remove_file(&example).unwrap();
+
+        // Legacy installed location under the user's home directory.
+        let installed = home.join(".local").join("bin").join(name);
+        std::fs::write(&installed, b"fixture").unwrap();
+        let found = resolve_offerrouter_path_from(
+            None,
+            Some(&exe_dir.join("boss-ai-router.exe")),
+            &manifest,
+            &[home.clone()],
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, installed);
+
+        // Missing path produces a clear, actionable fallback error.
+        let err = resolve_offerrouter_path_from(
+            None,
+            Some(&exe_dir.join("boss-ai-router.exe")),
+            &manifest,
+            &[home.join("nobody")],
+            Some(""),
+        )
+        .unwrap_err();
+        assert!(err.contains("OFFERROUTER_CLI_PATH"), "{err}");
+        assert!(err.contains("cargo build --example offerrouter"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

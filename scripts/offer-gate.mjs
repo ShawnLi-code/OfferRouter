@@ -38,6 +38,7 @@ const ISO_WITH_TZ_RE =
 const ALLOWED_CITIES = new Set(['广州', '深圳']);
 
 const COOLDOWN_MS = 180_000;
+const DEFAULT_PROFILE_ID = 'Profile 1';
 const MANUAL_WINDOW_MS = 2 * 60 * 60 * 1000;
 
 const TITLE_EXCLUDE_CN = [
@@ -151,6 +152,25 @@ function emit(payload, exitCode = 0) {
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function readProfileId(input) {
+  const values = ['profileId', 'profile_id', '--profile']
+    .filter(key => hasOwn(input, key)).map(key => input[key]);
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--profile') values.push(args[++i]);
+    else if (args[i].startsWith('--profile=')) values.push(args[i].slice('--profile='.length));
+  }
+  if (values.some(v => typeof v !== 'string' || !v.trim() || v.trim().startsWith('--')
+      || v.trim() !== values[0].trim())) {
+    throw new GateError('INVALID_FIELD', 'Invalid or conflicting profileId', { field: 'profileId' });
+  }
+  return values.length ? values[0].trim() : DEFAULT_PROFILE_ID;
+}
+
+function sameProfile(record, profileId) {
+  return (record.profileId ?? DEFAULT_PROFILE_ID) === profileId;
 }
 
 function sleepSync(ms) {
@@ -392,6 +412,66 @@ function validateSalary(raw) {
   return parsed;
 }
 
+function legacyRole(input) {
+  const jd = compactText(input.jd);
+  if (!/测试|test|qa/i.test(jd) || !/软件|接口|web|app|系统功能|前端|后端|playwright|selenium/i.test(jd)
+      || /硬件|嵌入式|产线|流水线|质检|游戏|销售|运营岗|标注员|电话客服|培训贷|招生|学徒|实习|校招|兼职|已关闭|停止招聘/.test(jd)
+      || /校招|应届|客服|产线|标注|质检/.test(input.title)) {
+    throw new GateError('JOB_EXCLUDED', 'JD is ambiguous or outside software testing');
+  }
+  const titleNorm = compactText(input.title) === '测试工程师' ? '测试工程师' : validateTitle(input.title);
+  return titleNorm;
+}
+
+function validateJob(input) {
+  const p = input.policy;
+  if (p === undefined) return { cityNorm: validateCity(input.city), titleNorm: legacyRole(input), salaryK: validateSalary(input.salary) };
+  const bad = () => { throw new GateError('INVALID_POLICY', 'Invalid job policy'); };
+  if (!p || typeof p !== 'object' || Array.isArray(p)) bad();
+  if (p.platform !== undefined && (!['boss','job51','zhaopin','liepin','nowcoder'].includes(p.platform)
+      || (input.platform && input.platform !== p.platform))) bad();
+  for (const k of ['cities', 'includeKeywords', 'titleExclude']) {
+    if (p[k] !== undefined && (!Array.isArray(p[k]) || p[k].some(v => typeof v !== 'string' || !v.trim()))) bad();
+  }
+  for (const k of ['allowAnyCity','allowAnySalary','allowAnyRole','qaStrict','excludeIntern','excludeRemote']) {
+    if (p[k] !== undefined && typeof p[k] !== 'boolean') bad();
+  }
+  const city = s => s.normalize('NFKC').split(/[·•-]/)[0].trim().replace(/市$/, '');
+  const cityNorm = city(input.city);
+  const cities = (p.cities || []).map(city);
+  if (!cityNorm || (!p.allowAnyCity && cities.length && !cities.includes('全国') && !cities.includes(cityNorm))) {
+    throw new GateError('CITY_NOT_ALLOWED', 'City outside policy');
+  }
+  const titleNorm = compactText(input.title);
+  const raw = (input.title + '\n' + input.jd).toLowerCase();
+  const contains = word => raw.includes(word.toLowerCase());
+  const matches = expr => {
+    if (!expr) return false;
+    if (typeof expr !== 'string' || expr.length > 1024) bad();
+    try { return new RegExp(expr.replace(/^\(\?i\)/, ''), 'i').test(input.title); } catch { bad(); }
+  };
+  if (p.titleExclude?.some(contains) || matches(p.offDomainRegex)
+      || /已关闭|已下线|职位关闭|停止招聘|暂停招聘|培训贷/.test(raw)
+      || (p.excludeIntern && /实习|兼职|校招|应届|intern|part[- ]?time/.test(raw))
+      || (p.excludeRemote && /远程|居家办公|remote|work from home/.test(raw))) {
+    throw new GateError('JOB_EXCLUDED', 'Excluded by job policy');
+  }
+  if (p.qaStrict) legacyRole(input);
+  else if (!p.allowAnyRole && (p.titleIncludeRegex || p.includeKeywords?.length)
+      && !matches(p.titleIncludeRegex) && !p.includeKeywords?.some(contains)) {
+    throw new GateError('JOB_NOT_ALLOWED', 'Role outside policy');
+  }
+  const min = p.minSalaryK ?? 0, max = p.maxSalaryK ?? 0, floor = p.salaryFloorK ?? 0;
+  if (![min,max,floor].every(v => Number.isFinite(v) && v >= 0) || (max && max < min)) bad();
+  const salaryK = parseSalaryK(input.salary);
+  if (!p.allowAnySalary && (floor || min || max)) {
+    if (!salaryK) throw new GateError('SALARY_INVALID', 'Expected monthly salary range');
+    if (salaryK.lowK < floor || salaryK.highK < min || (max && salaryK.lowK > max))
+      throw new GateError('SALARY_NOT_INTERSECT', 'Salary outside policy');
+  }
+  return { cityNorm, titleNorm, salaryK };
+}
+
 function validateReserve(input, nowMs, { manual = false } = {}) {
   const requiredFields = manual
     ? [...REQUIRED_RESERVE_FIELDS, 'insertedAt']
@@ -423,15 +503,7 @@ function validateReserve(input, nowMs, { manual = false } = {}) {
     );
   }
 
-  const cityNorm = validateCity(input.city);
-  const jd = compactText(input.jd);
-  if (!/测试|test|qa/i.test(jd) || !/软件|接口|web|app|系统功能|前端|后端|playwright|selenium/i.test(jd)
-      || /硬件|嵌入式|产线|流水线|质检|游戏|销售|运营岗|标注员|电话客服|培训贷|招生|学徒|实习|校招|兼职|已关闭|停止招聘/.test(jd)
-      || /校招|应届|客服|产线|标注|质检/.test(input.title)) {
-    throw new GateError('JOB_EXCLUDED', 'JD is ambiguous or outside software testing');
-  }
-  const titleNorm = compactText(input.title) === '测试工程师' ? '测试工程师' : validateTitle(input.title);
-  const salaryK = validateSalary(input.salary);
+  const { cityNorm, titleNorm, salaryK } = validateJob(input);
 
   const companyNorm = normalizeCompany(input.company);
   const hrNorm = compactText(input.hrId);
@@ -451,7 +523,9 @@ function validateReserve(input, nowMs, { manual = false } = {}) {
     });
   }
 
-  const dedupeKey = makeDedupeKey(companyNorm, titleNorm, hrNorm);
+  // Keep existing hashes and untagged records valid for the default account.
+  const key = makeDedupeKey(companyNorm, titleNorm, hrNorm);
+  const dedupeKey = input.profileId === DEFAULT_PROFILE_ID ? key : `${input.profileId}::${key}`;
 
   return {
     searchMs,
@@ -603,13 +677,31 @@ function withLedgerLock(dataDir, fn) {
   }
 }
 
-function cooldownWaitSeconds(ledger, nowMs) {
-  if (typeof ledger.lastSuccessAt !== 'string') return 0;
-  const lastMs = Date.parse(ledger.lastSuccessAt);
+function markSuccess(ledger, profileId, nowIso) {
+  if (profileId === DEFAULT_PROFILE_ID) ledger.lastSuccessAt = nowIso;
+  else (ledger.lastSuccessByProfile ??= {})[`profile:${profileId}`] = nowIso;
+}
+
+function cooldownWaitSeconds(lastSuccessAt, nowMs) {
+  if (typeof lastSuccessAt !== 'string') return 0;
+  const lastMs = Date.parse(lastSuccessAt);
   if (!Number.isFinite(lastMs)) return 0;
   const remaining = lastMs + COOLDOWN_MS - nowMs;
   if (remaining <= 0) return 0;
   return Math.min(COOLDOWN_MS / 1000, Math.max(1, Math.ceil(remaining / 1000)));
+}
+
+// A verified pre-click outcome keeps every dedupe key but is not a sent receipt.
+// ALREADY_CONTACTED resolves the lock (real contact exists) but keeps dedupe and
+// prior reservation blocks. Explicit non-sent outcomes release their dedupe key
+// and no longer block re-precheck. Unknown and pending block every platform for
+// that profile. Risk stops remain global.
+const nativePlatforms = new Set(['zhaopin','job51','nowcoder','liepin']);
+const noClick = new Set(['OFFLINE','ALREADY_CONTACTED','PREPARED_HANDOFF','AUTH_EXPIRED','VERIFICATION_REQUIRED','LIMIT']);
+function unresolved(record) {
+  return !(record.status === 'sent' || record.status === 'already_contacted'
+    || (record.status === 'not_submitted'
+      && nativePlatforms.has(record.platform) && noClick.has(record.receipt?.outcome) && !record.uncertain));
 }
 
 function handleReserve(input, { manual = false } = {}) {
@@ -637,25 +729,29 @@ function handleReserve(input, { manual = false } = {}) {
       );
     }
 
-    const prior = Object.values(ledger.reservations);
+    const prior = Object.values(ledger.reservations).filter(
+      r => sameProfile(r, input.profileId) && !(r.status === 'not_submitted' && !r.uncertain),
+    );
     if (prior.some(r => r.companyNorm === v.companyNorm || r.jobId === input.jobId.trim()
         || compactText(r.hrId) === v.hrNorm)) {
       throw new GateError('DUPLICATE', 'Company, job or recruiter already reserved');
     }
 
-    const waitSeconds = cooldownWaitSeconds(ledger, nowMs);
+    const lastSuccessAt = input.profileId === DEFAULT_PROFILE_ID
+      ? ledger.lastSuccessAt : ledger.lastSuccessByProfile?.[`profile:${input.profileId}`];
+    const waitSeconds = cooldownWaitSeconds(lastSuccessAt, nowMs);
     if (waitSeconds > 0) {
       throw new GateError(
         'COOLDOWN',
         'Reservation succeeded recently; wait before next check or reserve',
         {
           waitSeconds,
-          cooldownUntil: new Date(Date.parse(ledger.lastSuccessAt) + COOLDOWN_MS).toISOString(),
+          cooldownUntil: new Date(Date.parse(lastSuccessAt) + COOLDOWN_MS).toISOString(),
         },
       );
     }
 
-    if (prior.some(r => r.status !== 'sent')) throw new GateError('PENDING', 'Unresolved reservation');
+    if (prior.some(unresolved)) throw new GateError('PENDING', 'Unresolved reservation');
     if (input.action === checkAction) {
       return { ok: true, action: checkAction };
     }
@@ -663,7 +759,9 @@ function handleReserve(input, { manual = false } = {}) {
     const ticket = `og_${crypto.randomUUID()}`;
     const record = {
       ticket,
+      profileId: input.profileId,
       dedupeKey: v.dedupeKey,
+      ...(input.policy?.platform ? { platform: input.policy.platform } : {}),
       jobId: input.jobId.trim(),
       hrId: input.hrId.trim(),
       company: input.company.trim(),
@@ -683,7 +781,7 @@ function handleReserve(input, { manual = false } = {}) {
 
     ledger.reservations[ticket] = record;
     ledger.dedupe[v.dedupeKey] = ticket;
-    ledger.lastSuccessAt = nowIso;
+    markSuccess(ledger, input.profileId, nowIso);
     atomicWriteJson(ledgerPath, ledger);
 
     return {
@@ -702,7 +800,7 @@ function handleReceipt(input) {
     });
   }
   const status = input.status;
-  if (status !== 'sent' && status !== 'unknown') {
+  if (status !== 'sent' && status !== 'unknown' && status !== 'not_submitted') {
     throw new GateError(
       'INVALID_RECEIPT_STATUS',
       'Receipt status must be sent or unknown',
@@ -717,12 +815,34 @@ function handleReceipt(input) {
 
   return withLedgerLock(dataDir, () => {
     const ledger = loadLedger(ledgerPath);
-    if (!hasOwn(ledger.reservations, ticket)) {
+    if (!hasOwn(ledger.reservations, ticket) || !sameProfile(ledger.reservations[ticket], input.profileId)) {
       throw new GateError('NOT_FOUND', 'Unknown ticket', { ticket });
     }
     const record = ledger.reservations[ticket];
 
+    if (status === 'not_submitted') {
+      if (record.status !== 'locked' || record.uncertain || !nativePlatforms.has(record.platform)
+          || !noClick.has(input.outcome) || input.submitted !== false || ledger.halted)
+        throw new GateError('INVALID_RECEIPT_STATUS', 'Cannot resolve this ticket');
+      record.updatedAt = nowIso;
+      record.receipt = { status, outcome: input.outcome, at: nowIso };
+      if (input.outcome === 'ALREADY_CONTACTED') {
+        record.status = 'already_contacted';
+      } else {
+        record.status = status;
+        if (record.dedupeKey && ledger.dedupe[record.dedupeKey] === ticket) {
+          delete ledger.dedupe[record.dedupeKey];
+        }
+      }
+      atomicWriteJson(ledgerPath, ledger);
+      return { ok:true, action:'receipt', status: record.status, ticket, unlocked:true };
+    }
+    if (record.status === 'not_submitted') throw new GateError('INVALID_RECEIPT_STATUS', 'Ticket closed');
     if (status === 'unknown') {
+      if (nativePlatforms.has(record.platform) && record.status === 'locked') {
+        record.uncertain = true;
+        atomicWriteJson(ledgerPath, ledger);
+      }
       return {
         ok: true,
         action: 'receipt',
@@ -755,7 +875,7 @@ function handleReceipt(input) {
     record.status = 'sent';
     record.updatedAt = nowIso;
     record.receipt = { status: 'sent', at: nowIso };
-    ledger.lastSuccessAt = nowIso;
+    markSuccess(ledger, input.profileId, nowIso);
     atomicWriteJson(ledgerPath, ledger);
 
     return {
@@ -799,7 +919,7 @@ function handleRisk(input) {
     let ticketFound = null;
     let ticketStatus = null;
     if (ticket) {
-      if (hasOwn(ledger.reservations, ticket)) {
+      if (hasOwn(ledger.reservations, ticket) && sameProfile(ledger.reservations[ticket], input.profileId)) {
         ticketFound = true;
         const record = ledger.reservations[ticket];
         if (record.status !== 'sent') {
@@ -845,11 +965,12 @@ function main() {
       throw new GateError('MISSING_ACTION', 'action is required');
     }
 
+    input.profileId = readProfileId(input);
     let result;
     if (action === 'manualStatus') {
       const ledger = loadLedger(path.join(getDataDir(), 'ledger.json'));
       if (ledger.halted) throw new GateError('RISK_STOPPED','Gate is risk-stopped');
-      if (Object.values(ledger.reservations).some(r=>r.status!=='sent')) {
+      if (Object.values(ledger.reservations).some(r => sameProfile(r, input.profileId) && unresolved(r))) {
         throw new GateError('PENDING','Unresolved reservation');
       }
       result = {ok:true,action};

@@ -395,6 +395,15 @@ fn reserve_flight(
 // or an ambiguous outcome leaves the slot occupied across restarts and renewals.
 pub(super) struct Flight(Connection);
 impl Flight {
+    /// Release only a committed local reservation after a proven pre-send refusal
+    /// (zero image and zero text sent). Claim and company reservation files stay locked.
+    pub fn release_unsent(self, id: i64) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM pending WHERE slot=1 AND job=?1", [id])
+            .map_err(|_| STOP.to_string())?;
+        Ok(())
+    }
+
     pub fn start(&self) -> Result<(), String> {
         self.0.execute_batch("COMMIT").map_err(|_| STOP.into())
     }

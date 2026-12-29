@@ -10,6 +10,14 @@ import {
   resolveUiLocaleBackend,
 } from "./locale.mjs";
 import {
+  ensureUnreadFollowupSchema,
+  evaluateYesterdayUnread,
+  executeYesterdayUnreadSend,
+  generateYesterdayUnreadFollowup,
+  listUnreadFollowupLedger,
+  loadUnreadFollowupLocks,
+} from "./unread-followup.mjs";
+import {
   DEFAULT_DAILY_LIMIT,
   DEFAULT_FOLLOWUP_PROMPT,
   DEFAULT_PROFILE_ID,
@@ -58,13 +66,15 @@ import {
   saveSettings,
   setJobsFavoriteBatch,
   todayStr,
+  getRawDb,
   tripProfileBreaker,
   updateAccountTrack,
   updateDeliveryLogSnapshot,
   updateJobRouting,
   upsertJob,
 } from "./db.mjs";
-import { syncPlatforms } from "./platform-sync.mjs";
+import { classifyDeliveryLogForHistory, evaluateHistoryConflicts } from "./history-guard.mjs";
+import { mergeChatMessages, syncPlatforms } from "./platform-sync.mjs";
 import { normalizePatrolLogLine } from "./patrol-log.mjs";
 import { evaluateJobRisk, shouldTriggerWebSearch } from "./scoring.mjs";
 import { DEFAULT_TARGET_ROLES, evaluateJobEligibility, evaluateSalaryFit, isVoiceOutboundJob, matchResumeToJob, pickGreetingByTemplateStyle } from "./matcher.mjs";
@@ -708,10 +718,19 @@ function buildStatePayload() {
     has_llm_key: Boolean(settings.llm_api_key),
   };
   const allJobs = listJobs();
+  const rawDb = getRawDb();
+  ensureUnreadFollowupSchema(rawDb);
+  const activePid = getActiveProfileId(tracks);
+  const yuNowMs = Number(process.env.OFFERROUTER_TEST_NOW_MS) || Date.now();
+  const yuLocks = loadUnreadFollowupLocks(rawDb, activePid, "boss");
+  const yuLedger = listUnreadFollowupLedger(rawDb, activePid);
   const smartTags = parseSmartTags(settings.custom_smart_tags);
   const lookupHistory = createCompanyHistoryLookup();
   const lookupBlacklist = createBlacklistLookup();
-  const jobs = allJobs.map((j) => toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags, settings));
+  const jobs = allJobs.map((j) => ({
+    ...toSlimJobSummary(j, lookupHistory, lookupBlacklist, smartTags, settings),
+    yesterday_unread: evaluateYesterdayUnread(j, yuLocks, yuNowMs),
+  }));
   return {
     version: getCurrentVersion(),
     settings: maskedSettings,
@@ -721,6 +740,7 @@ function buildStatePayload() {
     resumes: getResumes(),
     resume_image: getResumeImageMeta(),
     jobs,
+    unread_followup_ledger: yuLedger,
     blacklist: listBlacklist(),
     funnel: getFunnelStats(allJobs),
     patrol_runs: listPatrolRuns(25),
@@ -1957,7 +1977,14 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       if (chatRes.status === "VERIFICATION_REQUIRED") {
         return sendJson(res, 202, { ...chatRes, state: buildStatePayload() });
       }
-      const messages = chatRes.status === "OK" && chatRes.messages?.length ? chatRes.messages : (job.chat_messages || []);
+      const fetchedMessages = chatRes.status === "OK" && Array.isArray(chatRes.messages) ? chatRes.messages : [];
+      const syncNowIso = new Date().toISOString();
+      const messages = fetchedMessages.length
+        ? mergeChatMessages(job.chat_messages || [], fetchedMessages, {
+          referenceDate: syncNowIso,
+          fetchedAt: syncNowIso,
+        })
+        : (job.chat_messages || []);
       const hasHrReply = messages.some((m) => m.sender === "HR");
       const nextStatus = hasHrReply && ["NEW", "PREPARED", "DELIVERED"].includes(job.status) ? "REPLIED" : undefined;
       const updatedJob = updateJobRouting(job.id, {
@@ -1995,14 +2022,133 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
       const trackKey = tracks.find((t) => t.profile_id === profileId)?.track_key || job.manual_track || settings.primary_resume_track || "A";
       const resume = getResumeByTrack(trackKey) || getPrimaryResume();
       const messages = Array.isArray(body.messages) ? body.messages : (job.chat_messages || []);
-      const advice = await generateContextualReplies({
-        job,
-        resume,
-        messages,
-        customHint: body.customHint || "",
-        settings,
-      });
+      const startedAt = Date.now();
+      const advice = body.scenario === "yesterday_unread"
+        ? await generateYesterdayUnreadFollowup({
+            job,
+            resume,
+            messages,
+            settings,
+          })
+        : await generateContextualReplies({
+            job,
+            resume,
+            messages,
+            customHint: body.customHint || "",
+            settings,
+          });
+      if (advice && advice.used_llm) {
+        advice.elapsed_ms = Date.now() - startedAt;
+        advice.generated_at = new Date().toISOString();
+      }
       return sendJson(res, 200, { ok: true, advice });
+    }
+
+    const unreadSendMatch = pathname.match(/^\/api\/jobs\/(\d+)\/unread-followup\/send$/);
+    if (req.method === "POST" && unreadSendMatch) {
+      const job = getJob(Number(unreadSendMatch[1]));
+      if (!job) return sendJson(res, 404, { error: "岗位不存在" });
+      const body = await readBody(req);
+      const tracks = getAccountTracks();
+      const profileId = body.profileId || getActiveProfileId(tracks);
+      const rawDb = getRawDb();
+      ensureUnreadFollowupSchema(rawDb);
+      const nowMs = Number(process.env.OFFERROUTER_TEST_NOW_MS) || Date.now();
+      const breakerActive = Boolean(isProfileBreakerActive(profileId));
+      const testMode = process.env.OFFERROUTER_TEST_UNREAD_DRIVER || "";
+      const recheckFn = async (curJob) => {
+        if (testMode === "mock") {
+          const fresh = getJob(curJob.id) || curJob;
+          if (body.mockRecheckBehavior === "risk") {
+            throw new Error("VERIFICATION_REQUIRED: 触发安全验证");
+          }
+          if (Array.isArray(body.mockRecheckMessages)) {
+            const updated = updateJobRouting(curJob.id, { chat_messages: body.mockRecheckMessages });
+            return { ok: true, job: updated || { ...fresh, chat_messages: body.mockRecheckMessages }, messages: body.mockRecheckMessages };
+          }
+          return { ok: true, job: fresh, messages: fresh.chat_messages || [] };
+        }
+        const chatRes = await fetchBossChatMessages({
+          profileId,
+          companyName: curJob.company_name,
+          jobTitle: curJob.job_title,
+          externalId: curJob.external_id,
+          recruiterName: curJob.recruiter_name,
+          onLog: (m) => logEvent(m),
+        });
+        if (chatRes?.status === "VERIFICATION_REQUIRED") {
+          throw new Error("VERIFICATION_REQUIRED: 触发安全验证");
+        }
+        const prevMsgs = Array.isArray(curJob.chat_messages) ? curJob.chat_messages : [];
+        const fetched = Array.isArray(chatRes?.messages) ? chatRes.messages : [];
+        const merged = fetched.length ? mergeChatMessages(prevMsgs, fetched) : prevMsgs;
+        const updated = updateJobRouting(curJob.id, { chat_messages: merged }) || { ...curJob, chat_messages: merged };
+        return { ok: true, job: updated, messages: merged };
+      };
+      const sendFn = async ({ job: curJob, replyText }) => {
+        if (testMode === "mock") {
+          if (body.mockSendBehavior === "unknown") {
+            return { ok: false, status: "UNKNOWN", textSent: false, message: "模拟回执未知" };
+          }
+          if (body.mockSendBehavior === "risk") {
+            return { ok: false, status: "VERIFICATION_REQUIRED", textSent: false, message: "模拟风控拦截" };
+          }
+          return { ok: true, status: "SENT", textSent: true, imageSent: false, receipt: "未读", message: "模拟已发送" };
+        }
+        const sendRes = await sendBossReplyMessage({
+          profileId,
+          companyName: curJob.company_name,
+          jobTitle: curJob.job_title,
+          externalId: curJob.external_id,
+          replyText,
+          sendImageResume: false,
+          imagePath: "",
+          onLog: (m) => logEvent(m),
+        });
+        return {
+          ok: Boolean(sendRes?.textSent),
+          status: sendRes?.status || (sendRes?.textSent ? "SENT" : "UNKNOWN"),
+          textSent: Boolean(sendRes?.textSent),
+          imageSent: false,
+          receipt: sendRes?.receipt || "",
+          message: sendRes?.message || "",
+        };
+      };
+      const persistSentMessageFn = async ({ job: curJob, replyText, sendResult }) => {
+        const prevMsgs = Array.isArray(curJob.chat_messages) ? [...curJob.chat_messages] : [];
+        const sentMs = nowMs;
+        const nextMsg = {
+          sender: "ME",
+          text: replyText,
+          kind: "text",
+          time: new Date(sentMs).toISOString(),
+          time_raw: new Date(sentMs).toISOString(),
+          msg_ts_ms: sentMs,
+          time_precision: "exact",
+          receipt: sendResult?.receipt || "送达",
+          is_unread_followup: true,
+        };
+        const merged = [...prevMsgs, nextMsg];
+        const updated = updateJobRouting(curJob.id, { chat_messages: merged }) || { ...curJob, chat_messages: merged };
+        return { job: updated, messages: merged };
+      };
+      const result = await executeYesterdayUnreadSend({
+        sqliteDb: rawDb,
+        job,
+        profileId,
+        replyText: String(body.replyText || ""),
+        confirmed: body.confirmed === true,
+        expectedMessages: body.expectedMessages,
+        recheckFn,
+        sendFn,
+        persistSentMessageFn,
+        nowMs,
+        breakerActive,
+      });
+      return sendJson(res, result.statusCode || (result.ok ? 200 : 409), {
+        ...result,
+        state: buildStatePayload(),
+      });
     }
 
     const chatSendMatch = pathname.match(/^\/api\/jobs\/(\d+)\/chat\/send$/);
@@ -2115,22 +2261,50 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
 
       const onlySendImage = Boolean(body.onlySendImage);
       const history = getCompanyDeliveryHistory(job.company_name);
-      const activeHistory = history.filter((h) => h.status !== "DRAFT");
       const currentPlatform = job.platform || "boss";
+      const historyConflicts = evaluateHistoryConflicts(history, job.id, {
+        platform: currentPlatform,
+        profileId,
+      });
+      const unknownHistoryHit = historyConflicts.unknownHit
+        || history.find((h) => (h.history_class || classifyDeliveryLogForHistory(h)) === "UNKNOWN_NEEDS_VERIFY")
+        || null;
+      if (!onlySendImage && !body.forceRepeat && unknownHistoryHit) {
+        return sendJson(res, 409, {
+          code: "UNKNOWN_RECEIPT_PENDING",
+          error: `防重复拦截：公司「${job.company_name}」上次发送结果未确认，禁止直接重发；请先核对平台会话，人工确认后再显式确认重复发送。`,
+          duplicate: unknownHistoryHit,
+        });
+      }
       const alreadyThisJob = ["DELIVERED", "REPLIED", "INTERVIEW"].includes(job.status);
-      const sameAccountMatch = activeHistory.find(
-        (h) => (h.platform || "boss") === currentPlatform && (!h.profile_id || h.profile_id === profileId)
-      );
-      const crossPlatformMatches = activeHistory.filter((h) => (h.platform || "boss") !== currentPlatform);
+      const sameAccountMatch = historyConflicts.sameAccountHit
+        || history.find((h) => {
+          if ((h.history_class || classifyDeliveryLogForHistory(h)) !== "REAL_APPLIED_OR_CONTACTED") return false;
+          return (h.platform || "boss") === currentPlatform && (!h.profile_id || h.profile_id === profileId);
+        })
+        || null;
+      const crossPlatformMatches = historyConflicts.crossPlatformHits.length > 0
+        ? historyConflicts.crossPlatformHits
+        : history.filter((h) => (h.history_class || classifyDeliveryLogForHistory(h)) === "REAL_APPLIED_OR_CONTACTED"
+          && (h.platform || "boss") !== currentPlatform);
       const alreadyThisAccount = Boolean(sameAccountMatch)
         || (alreadyThisJob && (!job.assigned_profile_id || job.assigned_profile_id === profileId));
+      const hrKey = String(body.hrId || body.hr_id || body.hrKey || body.hr_key || job.hr_key || "").trim();
+      const hrHistoryMatch = hrKey
+        ? history.find((h) => {
+          if (String(h.hr_key || h.hrKey || "").trim() !== hrKey) return false;
+          if (h.profile_id && profileId && h.profile_id !== profileId) return false;
+          return (h.history_class || classifyDeliveryLogForHistory(h)) === "REAL_APPLIED_OR_CONTACTED";
+        }) || null
+        : null;
 
-      if (!onlySendImage && !body.forceRepeat && alreadyThisAccount) {
-        const when = (sameAccountMatch?.created_at || job.updated_at || "").slice(0, 10);
+      if (!onlySendImage && !body.forceRepeat && (alreadyThisAccount || hrHistoryMatch)) {
+        const duplicateHit = sameAccountMatch || hrHistoryMatch || { job_id: job.id, profile_id: profileId, created_at: job.updated_at };
+        const when = (duplicateHit?.created_at || job.updated_at || "").slice(0, 10);
         return sendJson(res, 409, {
           code: "DUPLICATE_GREETING",
-          error: `防重复拦截：该岗位/公司「${job.company_name}」此前已由 ${sameAccountMatch?.profile_id || profileId} 沟通过（${when || "近期"}），已阻止重复发送！如需补发图片简历请点「补发图片简历」。`,
-          duplicate: sameAccountMatch || { job_id: job.id, profile_id: profileId, created_at: job.updated_at },
+          error: `防重复拦截：该岗位/公司「${job.company_name}」此前已由 ${duplicateHit?.profile_id || profileId} 沟通过（${when || "近期"}），已阻止重复发送！如需补发图片简历请点「补发图片简历」。`,
+          duplicate: duplicateHit,
         });
       }
 

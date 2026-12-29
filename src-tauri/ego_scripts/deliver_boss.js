@@ -26,6 +26,7 @@ async function checkAccount() {
 }
 async function stopBatch(status) {
   await task.handOff();
+  __bossDeliverHandedOff = true;
   console.log("RESULT_JSON:" + JSON.stringify({ status, imageSent, textSent, taskSpaceId: task.spaceId, message: "投递暂停，未确证完成：" + status }));
   process.exit(0);
 }
@@ -43,9 +44,13 @@ const imgFilePath = String(__ARGS__.normalizedImagePath || "");
 const targetChatMeta = __ARGS__.targetChatMeta || { externalId: "", companyName: "", jobTitle: "" };
 
 const task = continuation ? await useTaskSpace(continuation.space) : await taskSpace("boss-deliver-" + Date.now(), { profileId });
+let __bossDeliverHandedOff = false;
+let __bossDeliverFinished = false;
+let page = null;
+try {
 const pages = await task.pages();
 if (continuation && (!strictBatch || !__ARGS__.chatGuard || !boundUser || pages.length !== 1 || !shouldSendImg || !greetingText || !shouldAutoSend)) await stopBatch("CHECK_TARGET");
-const page = pages[0] ?? (await task.adopt((await task.tabs())[0].page));
+page = pages[0] ?? (await task.adopt((await task.tabs())[0].page));
 let verifyState = {chatBtnText:""};
 if (!continuation) {
 await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 25000 });
@@ -73,24 +78,26 @@ verifyState = await page.evaluate(() => {
 
 if (verifyState.needVerify) {
   await task.handOff();
+  __bossDeliverHandedOff = true;
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "VERIFICATION_REQUIRED",
     taskSpaceId: task.spaceId,
     url: verifyState.url,
     message: "Boss直聘需要登录或安全验证，请在 Ego 中完成后再继续",
   }));
-  process.exit(0);
+  return;
 }
 
 if (verifyState.unavailable) {
   await task.finish({ keep: continuation ? "all" : [] });
+  __bossDeliverFinished = true;
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "JOB_UNAVAILABLE",
-    taskSpaceId: task.spaceId,
+    taskSpaceId: null,
     url: verifyState.url,
     message: "Boss 上该职位已下线或停止招聘，无法发起沟通",
   }));
-  process.exit(0);
+  return;
 }
 
 await page.mouse.wheel(0, 220, { label: "review job before chat" }).catch(() => {});
@@ -134,13 +141,14 @@ if ((taggedStartChat || verifyState.chatBtnText).includes("立即沟通")) {
 if (await page.evaluate(() => /verify-slider|security-check|\/security(?:\/|$)/i.test(location.pathname) || /请完成安全验证|拖动滑块/.test(document.body?.innerText || ""))) {
   const verifyUrl = await page.url().catch(() => "");
   await task.handOff();
+  __bossDeliverHandedOff = true;
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "VERIFICATION_REQUIRED",
     taskSpaceId: task.spaceId,
     url: verifyUrl,
     message: "点击沟通后触发安全验证，已移交给你在 Ego 浏览器处理",
   }));
-  process.exit(0);
+  return;
 }
 
 }
@@ -169,7 +177,9 @@ async function checkBatchChat(stage) {
     if (!sources.length || sources.some(s=>s.encryptJobId !== id || s.brandName !== company)) return "CHECK_TARGET";
     const lists = document.querySelectorAll(".chat-conversation .chat-message .im-list");
     if (lists.length !== 1 || document.querySelector(".chat-conversation .position-name")?.innerText.trim() !== title) return "CHECK_TARGET";
-    const rows = [...lists[0].children];
+    const allRows = [...lists[0].children];
+    // Exclude Boss official .item-system notices (e.g. anti-fraud safety banner); real HR bubbles still block.
+    const rows = allRows.filter(e => !e.classList?.contains?.("item-system"));
     if (continuing && !rows.length) return "CHECK_HISTORY";
     if (rows.some(e=>!e.classList.contains("message-item"))) return "CHECK_HISTORY";
     const items = rows.filter(e=>{
@@ -376,6 +386,7 @@ if (shouldSendImg && !imageSent && textSent && !imageBlockedReason) {
 if (alreadyContactedOnBoss) {
   const finalUrl = await page.url().catch(() => "");
   await task.finish({ keep: continuation ? "all" : [] });
+  __bossDeliverFinished = true;
   const message = imageSent
     ? "🛡️ 检测到 Boss 之前已与该岗位沟通过（「继续沟通」），已跳过重复发文字并直接补发图片简历！"
     : "🛡️ 检测到 Boss 上此前已和该岗位沟通过（「继续沟通」），已拦截重复发招呼语并自动同步记录";
@@ -389,12 +400,13 @@ if (alreadyContactedOnBoss) {
     url: finalUrl,
     message,
   }));
-  process.exit(0);
+  return;
 }
 
 if (shouldAutoSend && (textSent || imageSent)) {
   const finalUrl = await page.url().catch(() => "");
   await task.finish({ keep: continuation ? "all" : [] });
+  __bossDeliverFinished = true;
   const status = imageSent
     ? "SENT_WITH_IMAGE"
     : (shouldSendImg ? "SENT_TEXT_PENDING_IMAGE" : "SENT");
@@ -414,11 +426,12 @@ if (shouldAutoSend && (textSent || imageSent)) {
     url: finalUrl,
     message,
   }));
-  process.exit(0);
+  return;
 }
 
 const handoffUrl = await page.url().catch(() => "");
 await task.handOff();
+__bossDeliverHandedOff = true;
 console.log("RESULT_JSON:" + JSON.stringify({
   status: "PREPARED_HANDOFF",
   textSent,
@@ -434,3 +447,8 @@ console.log("RESULT_JSON:" + JSON.stringify({
       ? "已在对应账号窗口预填好招呼语，请确认后发送"
       : "已打开岗位沟通页，请在 Ego 页面中确认后发送",
 }));
+} finally {
+  if (!__bossDeliverHandedOff && !__bossDeliverFinished) {
+    await task.finish({ keep: continuation ? "all" : [] }).catch(() => {});
+  }
+}

@@ -131,23 +131,24 @@ fn split(platform: &str, raw: &str) -> Parts {
 }
 
 pub fn refresh(conn: &Connection, id: i64) -> Result<()> {
-    let (platform, raw): (String, String) =
-        conn.query_row("SELECT platform,jd_text FROM jobs WHERE id=?", [id], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?;
+    let (platform, raw): (String, String) = conn.query_row(
+        "SELECT COALESCE(platform,''), COALESCE(jd_text,'') FROM jobs WHERE CAST(id AS INTEGER)=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let p = split(&platform, &raw);
     conn.execute(
         "UPDATE jobs SET jd_body=?1,customer_scale=?2,customer_address=?3,
         customer_brand=coalesce(nullif(customer_brand,''),?4),
         company_intro=coalesce(nullif(company_intro,''),?5),
-        work_address=coalesce(nullif(work_address,''),?6) WHERE id=?7",
+        work_address=coalesce(nullif(work_address,''),?6) WHERE CAST(id AS INTEGER)=?7",
         params![p.body, p.scale, p.address, p.customer, p.intro, p.work, id],
     )?;
     Ok(())
 }
 
-pub fn migrate(conn: &Connection) -> Result<()> {
-    let tx = conn.unchecked_transaction()?;
+/// Called within the schema upgrade transaction.
+pub fn migrate(tx: &Connection) -> Result<()> {
     for (name, def) in [
         ("jd_body", "TEXT"),
         ("customer_scale", "TEXT NOT NULL DEFAULT ''"),
@@ -161,15 +162,23 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             tx.execute(&format!("ALTER TABLE jobs ADD COLUMN {name} {def}"), [])?;
         }
     }
-    let mut stmt = tx.prepare("SELECT id FROM jobs WHERE jd_body IS NULL")?;
+    let has_jd_text: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('jobs') WHERE name='jd_text')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_jd_text {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare("SELECT CAST(id AS INTEGER) FROM jobs WHERE jd_body IS NULL")?;
     let ids = stmt
         .query_map([], |r| r.get(0))?
         .collect::<Result<Vec<i64>>>()?;
     drop(stmt);
     for id in ids {
-        refresh(&tx, id)?;
+        refresh(tx, id)?;
     }
-    tx.commit()
+    Ok(())
 }
 
 #[test]

@@ -555,6 +555,8 @@ export async function syncResumeFromBoss(trackKey, profileId, onLog = () => {}) 
     onLog(`正在使用 Ego 配置 ${profileId} 打开 Boss直聘在线简历页面（低速模拟真人）...`);
     const code = `
 const task = await taskSpace("boss-sync-resume-${trackKey}-" + Date.now(), { profileId: ${JSON.stringify(profileId)} });
+let handedOff = false;
+try {
 const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
 await page.goto("https://www.zhipin.com/web/geek/resume", { waitUntil: "domcontentloaded", timeout: 25000 });
 await page.waitForLoadState("networkidle", { timeout: 12000 }).catch(() => {});
@@ -627,6 +629,7 @@ const parsed = await page.evaluate(() => {
 
 if (parsed.needVerify) {
   await task.handOff();
+  handedOff = true;
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "VERIFICATION_REQUIRED",
     taskSpaceId: task.spaceId,
@@ -635,13 +638,15 @@ if (parsed.needVerify) {
     message: "Boss直聘需要登录或安全验证，已把控制权交给你，请在 Ego 浏览器中完成验证后重试",
   }));
 } else {
-  await task.finish({ keep: [] });
   console.log("RESULT_JSON:" + JSON.stringify({
     status: "OK",
-    taskSpaceId: task.spaceId,
+    taskSpaceId: null,
     url,
     parsed,
   }));
+}
+} finally {
+  if (!handedOff) await task.finish({ keep: [] }).catch(() => {});
 }
 `;
     const { combined } = await runEgoScript(`sync-resume-${trackKey}`, code, 60_000, { scope: profileId });
@@ -1199,17 +1204,23 @@ export async function openBossJobPage({
     onLog(`正在使用 ${profileId} 在 Ego 浏览器打开「${companyName} · ${jobTitle}」...`);
     const code = `
 const task = await taskSpace("boss-open-" + Date.now(), { profileId: ${JSON.stringify(profileId)} });
+let handedOff = false;
+try {
 const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
 await page.goto(${JSON.stringify(targetUrl)}, { waitUntil: "domcontentloaded", timeout: 25000 });
 await page.waitForTimeout(1600);
 const handoffUrl = await page.url().catch(() => ${JSON.stringify(targetUrl)});
 await task.handOff();
+handedOff = true;
 console.log("RESULT_JSON:" + JSON.stringify({
   status: "HANDOFF",
   taskSpaceId: task.spaceId,
   url: handoffUrl,
   message: "已在 Ego 浏览器打开岗位页面并交给你操作，你可以直接查看或发起沟通、发送简历",
 }));
+} finally {
+  if (!handedOff) await task.finish({ keep: [] }).catch(() => {});
+}
 `;
     const { combined } = await runEgoScript("open-job-page", code, 45_000, { scope: profileId });
     const res = parseMarkedJson(combined);
@@ -2234,6 +2245,7 @@ export async function generateResumePdfViaEgo({ renderUrl, outputPath, profileId
 const fs = await import("node:fs");
 const path = await import("node:path");
 const task = await taskSpace("boss-pdf-" + Date.now(), { profileId: ${JSON.stringify(profileId)} });
+try {
 const page = (await task.pages())[0] ?? (await task.adopt((await task.tabs())[0].page));
 await page.goto(${JSON.stringify(renderUrl)}, { waitUntil: "load", timeout: 15000 });
 await page.waitForFunction(() => window.__RESUME_READY === true, undefined, { timeout: 8000 }).catch(() => {});
@@ -2246,11 +2258,13 @@ const pdfRes = await page.cdp("Page.printToPDF", {
   marginLeft: 0.35,
   marginRight: 0.35,
 });
-await task.finish({ keep: [] });
 const outFile = ${JSON.stringify(outputPath)};
 fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, Buffer.from(pdfRes.data, "base64"));
 console.log("RESULT_JSON:" + JSON.stringify({ ok: true, path: outFile, bytes: Buffer.from(pdfRes.data, "base64").length }));
+} finally {
+  await task.finish({ keep: [] }).catch(() => {});
+}
 `;
     const { combined } = await runEgoScript("export-pdf", code, 45_000, { scope: "RENDER" });
     const res = parseMarkedJson(combined);

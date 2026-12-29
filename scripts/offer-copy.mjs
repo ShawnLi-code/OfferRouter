@@ -1,10 +1,33 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const CLI_PATH = "C:/Users/Shawn/.mirasim/bin/mirasim.exe";
+export function resolveCliPath({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  for (const key of ["OFFERROUTER_COPY_CLI", "MIRASIM_CLI_PATH"]) {
+    const explicit = String(env?.[key] ?? "").trim();
+    if (explicit) return explicit;
+  }
+  const exe = platform === "win32" ? "mirasim.exe" : "mirasim";
+  const homeDir = String(home || env?.USERPROFILE || env?.HOME || "").trim();
+  if (homeDir) {
+    const candidates = [
+      path.join(homeDir, ".mirasim", "bin", exe),
+      path.join(homeDir, ".local", "bin", exe),
+    ];
+    for (const candidate of candidates) {
+      try {
+        if (existsSync(candidate)) return candidate;
+      } catch {}
+    }
+    return candidates[0];
+  }
+  return exe;
+}
+
+export const CLI_PATH = resolveCliPath();
 export const CLI_AGENT = "opencode";
 export const CLI_MODEL = "profile:magpie~opendesign/deepseek-v4.1-flash-1214";
 export const CLI_TIMEOUT_MS = 90000;

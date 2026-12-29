@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
+const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8").replace(/\r\n/g, "\n");
 const release = read(".github/workflows/release.yml");
 const buildWorkflow = read(".github/workflows/release-build.yml");
 const publishWorkflow = read(".github/workflows/release-publish.yml");
