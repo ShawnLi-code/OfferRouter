@@ -537,11 +537,12 @@ test("抓取记录与留存统计：patrol_runs 写入读取及额度核算", ()
 });
 
 test("参保人数/画饼特征预警 & 增量外部ID清单：提取参保人数并检测三不限画饼信号", () => {
+  const recentEstYear = new Date().getFullYear();
   const intel = analyzeSearchSnippets("新锐示例科技", {
     creditItems: [
       {
         title: "广州新锐示例科技有限公司 - 爱企查",
-        snippet: "广州新锐示例科技有限公司成立于2025年，注册资本50万人民币，实缴资本0万人民币，参保人数 2 人。",
+        snippet: `广州新锐示例科技有限公司成立于${recentEstYear}年，注册资本50万人民币，实缴资本0万人民币，参保人数 2 人。`,
         url: "https://example.com/aqc",
       },
     ],
@@ -549,6 +550,7 @@ test("参保人数/画饼特征预警 & 增量外部ID清单：提取参保人�
     repItems: [],
   });
   assert.equal(intel.credit.insured_count, 2);
+  assert.equal(intel.credit.established_year, String(recentEstYear));
   assert.ok(intel.credit.warnings.some((w) => w.includes("参保人数极少")));
   assert.ok(intel.credit.warnings.some((w) => w.includes("新成立企业")));
 

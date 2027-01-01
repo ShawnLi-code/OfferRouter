@@ -356,6 +356,13 @@ test("full_history 与首见历史早于今日的消息不产生 NEW_REPLY", () 
   }], { mode: "full_history" });
   assert.ok(!fullHistoryRec.newEvents.some((e) => e.event_type === "NEW_REPLY"));
 
+  const yesterdayCandidates = new Set();
+  const captureYesterday = () => {
+    const d = new Date();
+    d.setDate(d.getDate() - 1);
+    yesterdayCandidates.add(localYmd(d));
+  };
+  captureYesterday();
   const oldHistoryRec = reconcilePlatformItems("boss", [{
     company_name: "虚构历史公司",
     job_title: "测试工程师",
@@ -367,11 +374,12 @@ test("full_history 与首见历史早于今日的消息不产生 NEW_REPLY", () 
     unread_count: 0,
     mapped_status: "REPLIED",
   }]);
+  captureYesterday();
   assert.ok(!oldHistoryRec.newEvents.some((e) => e.event_type === "NEW_REPLY"));
   const oldJob = dbMod.listJobs().find((j) => j.company_name === "虚构历史公司");
   assert.equal(oldJob.chat_messages.length, 1);
   assert.equal(oldJob.chat_messages[0].time_precision, "exact");
-  assert.equal(oldJob.chat_messages[0].msg_date, "2026-12-28");
+  assert.ok(yesterdayCandidates.has(oldJob.chat_messages[0].msg_date));
   assert.equal(oldJob.chat_messages[0].preview, true);
 
   const freshRec = reconcilePlatformItems("boss", [{

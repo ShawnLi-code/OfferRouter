@@ -4,6 +4,12 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.17] - 2027-01-01
+
+### Fixed
+- 投递稳定性升级：保留 BOSS 发图失败/30 秒回执超时自动降级仅发送文字、发前非风控单家零发送跳过与连续 3 家保护、开聊次数提醒自动确认续聊、智联安全认证页识别与自动熔断，以及批量投递约 25 秒安全间隔。
+- 修复跨天/跨年日期敏感测试：BOSS 聊天“昨天”时间断言改为按当前日期动态计算，工商背调“新成立企业”预警测试改为按当前相对年份动态构造数据，确保全年自动化验收稳定通过。
+
 ## [1.2.16] - 2027-01-01
 
 ### Fixed
