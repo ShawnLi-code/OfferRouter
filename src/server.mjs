@@ -2398,10 +2398,16 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         });
       }
 
+      const textOnlyFallback = deliveryRes.status === "SENT_TEXT_IMAGE_FAILED"
+        && !deliveryRes.imageSent
+        && Boolean(deliveryRes.textSent)
+        && deliveryRes.imageDegraded === true
+        && ["IMAGE_SEND_FAILED", "IMAGE_RECEIPT_TIMEOUT"].includes(deliveryRes.imageFailureReason);
       const isSent = deliveryRes.status === "SENT"
         || deliveryRes.status === "SENT_WITH_IMAGE"
         || deliveryRes.status === "SENT_TEXT_PENDING_IMAGE"
-        || deliveryRes.status === "ALREADY_CONTACTED_ON_BOSS";
+        || deliveryRes.status === "ALREADY_CONTACTED_ON_BOSS"
+        || textOnlyFallback;
 
       const logStatus = isSent
         ? "DELIVERED"
@@ -2411,9 +2417,11 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
 
       const nextImageDelivery = deliveryRes.imageSent
         ? "SENT"
-        : (deliveryRes.status === "SENT_TEXT_PENDING_IMAGE" || (deliveryRes.status === "ALREADY_CONTACTED_ON_BOSS" && sendImageResume))
-          ? "PENDING_REPLY"
-          : (prevTailored.image_delivery || "NONE");
+        : textOnlyFallback
+          ? "FAILED"
+          : (deliveryRes.status === "SENT_TEXT_PENDING_IMAGE" || (deliveryRes.status === "ALREADY_CONTACTED_ON_BOSS" && sendImageResume))
+            ? "PENDING_REPLY"
+            : (prevTailored.image_delivery || "NONE");
 
       addDeliveryLog({
         job_id: job.id,
@@ -2434,6 +2442,11 @@ run().catch((e) => { window.__PDF_PNG_ERROR = String(e?.message || e); });
         image_status: nextImageDelivery,
         status: logStatus,
         detail: deliveryRes.message || "",
+        proof: {
+          timings: deliveryRes.timings || {},
+          imageDegraded: Boolean(deliveryRes.imageDegraded),
+          imageFailureReason: deliveryRes.imageFailureReason || "",
+        },
       });
 
       if (deliveryRes.status === "VERIFICATION_REQUIRED") {

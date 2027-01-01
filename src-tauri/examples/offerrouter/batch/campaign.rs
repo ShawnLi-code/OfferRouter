@@ -424,6 +424,72 @@ impl Flight {
             .map_err(|_| STOP)?;
         Ok(())
     }
+    /// Record a single-job non-risk skip in the local ledger and free the
+    /// global pending slot. Job/company/attempt reservations stay locked so
+    /// the skipped job is isolated and cannot be retried by a later batch.
+    pub fn release_skipped(self, id: i64, reason: &str, space: &str, diagnostics: &str) -> Result<(), String> {
+        self.0
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|_| STOP.to_string())?;
+        let scope: String = match self
+            .0
+            .query_row("SELECT scope FROM pending WHERE slot=1 AND job=?1", [id], |r| r.get(0))
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = self.0.execute_batch("ROLLBACK");
+                return Err(STOP.into());
+            }
+        };
+        let result = (|| -> Result<(), String> {
+            self.0
+                .execute_batch(
+                    "CREATE TABLE IF NOT EXISTS skipped_history(
+                       job INTEGER,reason TEXT,scope TEXT,space TEXT,
+                       diagnostics TEXT DEFAULT '{}',
+                       at_utc TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(job))",
+                )
+                .map_err(|_| STOP.to_string())?;
+            let has_diagnostics = {
+                let mut stmt = self
+                    .0
+                    .prepare("PRAGMA table_info(skipped_history)")
+                    .map_err(|_| STOP.to_string())?;
+                let cols = stmt
+                    .query_map([], |r| r.get::<_, String>(1))
+                    .map_err(|_| STOP.to_string())?
+                    .flatten()
+                    .collect::<Vec<_>>();
+                cols.iter().any(|c| c == "diagnostics")
+            };
+            if !has_diagnostics {
+                self.0
+                    .execute_batch("ALTER TABLE skipped_history ADD COLUMN diagnostics TEXT DEFAULT '{}'")
+                    .map_err(|_| STOP.to_string())?;
+            }
+            self.0
+                .execute(
+                    "INSERT OR REPLACE INTO skipped_history(job,reason,scope,space,diagnostics) VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![id, reason, scope, space, diagnostics],
+                )
+                .map_err(|_| STOP.to_string())?;
+            let removed = self
+                .0
+                .execute("DELETE FROM pending WHERE slot=1 AND job=?1", [id])
+                .map_err(|_| STOP.to_string())?;
+            if removed != 1 {
+                return Err(STOP.to_string());
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.0.execute_batch("COMMIT").map_err(|_| STOP.to_string()),
+            Err(e) => {
+                let _ = self.0.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

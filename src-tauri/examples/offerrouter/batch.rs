@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
+const IMAGE_ANOMALY_STOP_THRESHOLD: usize = 3;
+const BATCH_MIN_DISPATCH_GAP: Duration = Duration::from_secs(25);
 pub fn cancel() {
     STOP_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
@@ -9,7 +11,7 @@ mod campaign;
 pub(crate) use campaign::recovery::{recover, recover_incoming};
 use approval::*;
 use rusqlite::{Connection, OpenFlags};
-use std::{fs, path::Path, time::Instant};
+use std::{fs, path::Path, time::{Duration, Instant}};
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,10 +343,95 @@ fn job_key(t: &Value) -> String {
 }
 fn complete(platform: &str, d: &Value) -> bool {
     if platform == "boss" {
-        d["status"] == "SENT_WITH_IMAGE" && d["imageSent"] == true && d["textSent"] == true
+        let both_receipts =
+            d["status"] == "SENT_WITH_IMAGE" && d["imageSent"] == true && d["textSent"] == true;
+        let text_only_fallback = d["status"] == "SENT_TEXT_IMAGE_FAILED"
+            && d["imageSent"] == false
+            && d["textSent"] == true
+            && d["imageDegraded"] == true
+            && matches!(
+                d["imageFailureReason"].as_str(),
+                Some("IMAGE_SEND_FAILED" | "IMAGE_RECEIPT_TIMEOUT")
+            );
+        both_receipts || text_only_fallback
     } else {
         d["status"] == "SENT"
     }
+}
+fn is_boss_skip_status(status: &str) -> bool {
+    matches!(status, "SKIP_DISPATCH_JOB" | "SKIP_TARGET_MISMATCH")
+}
+fn is_zero_send_skip(d: &Value) -> bool {
+    d["status"]
+        .as_str()
+        .is_some_and(is_boss_skip_status)
+        && d["skipped"] == true
+        && d["imageSent"] == false
+        && d["textSent"] == false
+        && d["uploadAttempted"] != true
+        && (d["applied"].is_null() || d["applied"] == false)
+}
+fn valid_boss_deliver_space_name(name: &str) -> bool {
+    name.strip_prefix("boss-deliver-")
+        .is_some_and(|n| n.len() == 13 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+fn platform_breaker_active(db: &Database, profile: &str, platform: &str) -> bool {
+    db.get_platform_sync_states_for_profile(profile)
+        .iter()
+        .any(|s| s["platform"].as_str() == Some(platform) && s["breaker_active"] == true)
+}
+fn is_zero_send_failure(status: Option<&str>, d: &Value) -> bool {
+    d["imageSent"] == false
+        && d["textSent"] == false
+        && matches!(
+            status,
+            Some(s) if matches!(
+                s,
+                "CHECK_TARGET_OR_RISK" | "CHECK_TARGET_OR_HISTORY" | "CHECK_TARGET"
+                | "CHECK_ACCOUNT" | "CHECK_RESUME" | "IMAGE_BLOCKED" | "IMAGE_SEND_FAILED" | "ALREADY_CONTACTED"
+                | "ALREADY_CONTACTED_ON_BOSS" | "OFFLINE" | "JOB_UNAVAILABLE"
+                | "PREFILL_HANDOFF" | "AUTH_EXPIRED" | "VERIFICATION_REQUIRED"
+                | "LIMIT" | "CHECK_DIALOG"
+            )
+        )
+}
+fn release_zero_send_flight(
+    flight: Option<campaign::Flight>,
+    id: i64,
+    status: Option<&str>,
+    d: &Value,
+) -> Result<bool, String> {
+    if !is_zero_send_failure(status, d) {
+        return Ok(false);
+    }
+    if let Some(f) = flight {
+        f.release_unsent(id)?;
+    }
+    Ok(true)
+}
+fn update_image_anomaly_streak(previous: usize, platform: &str, d: &Value) -> usize {
+    if platform != "boss" {
+        return previous;
+    }
+    if is_zero_send_skip(d) {
+        return previous.saturating_add(1);
+    }
+    if !complete(platform, d) {
+        return previous;
+    }
+    if d["status"] == "SENT_TEXT_IMAGE_FAILED" {
+        previous.saturating_add(1)
+    } else if d["status"] == "SENT_WITH_IMAGE" {
+        0
+    } else {
+        previous
+    }
+}
+fn image_anomaly_limit_reached(streak: usize) -> bool {
+    streak >= IMAGE_ANOMALY_STOP_THRESHOLD
+}
+fn dispatch_cooldown_delay(elapsed: Duration, min_gap: Duration) -> Duration {
+    min_gap.saturating_sub(elapsed)
 }
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -572,14 +659,20 @@ async fn execute_in(
     let state = Arc::new(AppState::new(db.clone(), Arc::new(NoopEventSink)));
     let mut done = vec![];
     let mut outcomes = vec![];
+    let mut skipped = vec![];
+    let mut image_anomaly_streak = 0usize;
+    let mut last_dispatch_started: Option<Instant> = None;
     for (index, (j, t)) in plan.jobs.iter().zip(targets).enumerate() {
         if STOP_GENERATION.load(Ordering::SeqCst) != generation {
             return Ok(
-                json!({"ok":false,"status":"STOPPED","reason":"CANCELLED","completed":done,"outcomes":outcomes}),
+                json!({"ok":false,"status":"STOPPED","reason":"CANCELLED","completed":done,"skipped":skipped,"outcomes":outcomes}),
             );
         }
         let mut flight = None;
         let boss = j.platform == "boss";
+        if !boss && platform_breaker_active(&db, &plan.profile, &j.platform) {
+            return Ok(json!({"ok":false,"status":"STOPPED","reason":"PLATFORM_BREAKER","platform":j.platform,"id":j.id,"completed":done,"skipped":skipped,"outcomes":outcomes,"next":"平台当日熔断生效中，已停止派发并等待人工核实解除"}));
+        }
         if chat.is_none() {
             let live = db.get_job_by_id(j.id).ok_or("目标无法核对")?;
             if live["zone"] == "RED"
@@ -652,9 +745,21 @@ async fn execute_in(
         if STOP_GENERATION.load(Ordering::SeqCst) != generation {
             return Err("派发已中断".into());
         }
+        if let Some(previous) = last_dispatch_started {
+            let delay = dispatch_cooldown_delay(previous.elapsed(), BATCH_MIN_DISPATCH_GAP);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if STOP_GENERATION.load(Ordering::SeqCst) != generation {
+                return Ok(
+                    json!({"ok":false,"status":"STOPPED","reason":"CANCELLED","completed":done,"skipped":skipped,"outcomes":outcomes}),
+                );
+            }
+        }
         if let Some(f) = &flight {
             f.start()?;
         }
+        last_dispatch_started = Some(Instant::now());
         let res = dispatch(
             state.clone(),
             "POST",
@@ -669,9 +774,58 @@ async fn execute_in(
             .or_else(|| res.body.get("code"));
         eprintln!(
             "{}",
-            json!({"id":j.id,"status":status,"http":res.status,"imageSent":d["imageSent"],"textSent":d["textSent"]})
+            json!({"id":j.id,"status":status,"http":res.status,"imageSent":d["imageSent"],"textSent":d["textSent"],"imageDegraded":d["imageDegraded"],"imageFailureReason":d["imageFailureReason"],"timings":d["timings"],"failureReason":d["failureReason"],"quotaRemaining":d["quotaRemaining"],"quotaReminderHandled":d["quotaReminderHandled"],"diagnostics":d["diagnostics"]})
         );
-        outcomes.push(json!({"id":j.id,"platform":j.platform,"status":status,"applied":d["applied"],"imageSent":d["imageSent"],"textSent":d["textSent"]}));
+        outcomes.push(json!({"id":j.id,"platform":j.platform,"status":status,"applied":d["applied"],"imageSent":d["imageSent"],"textSent":d["textSent"],"imageDegraded":d["imageDegraded"],"imageFailureReason":d["imageFailureReason"],"timings":d["timings"],"failureReason":d["failureReason"],"quotaRemaining":d["quotaRemaining"],"quotaReminderHandled":d["quotaReminderHandled"],"uploadAttempted":d["uploadAttempted"],"diagnostics":d["diagnostics"]}));
+        if boss && res.status == 200
+            && status.and_then(|v| v.as_str()).is_some_and(is_boss_skip_status)
+        {
+            if !is_zero_send_skip(d) {
+                return Ok(json!({"ok":false,"status":"STOPPED","reason":"SKIP_ZERO_SEND_UNVERIFIED","http":res.status,"id":j.id,"completed":done,"skipped":skipped,"outcomes":outcomes,"imageSent":d["imageSent"],"textSent":d["textSent"],"uploadAttempted":d["uploadAttempted"],"taskSpaceId":d["taskSpaceId"],"failureReason":d["failureReason"],"diagnostics":d["diagnostics"],"next":"跳过结果未能证明零外发，已停机并核对当前会话"}));
+            }
+            let skip_reason = d["status"].as_str().unwrap_or("SKIP_TARGET_MISMATCH");
+            let space_name = d["taskSpaceName"].as_str().unwrap_or("");
+            let skip_diagnostics = d.get("diagnostics").cloned().unwrap_or(json!({}));
+            let mut space_closed = d["spaceClosed"] == true;
+            if !space_closed {
+                if let Some(sid) = d["taskSpaceId"].as_i64().filter(|id| *id > 0) {
+                    if valid_boss_deliver_space_name(space_name) {
+                        let close = dispatch(
+                            state.clone(),
+                            "POST",
+                            &format!("/api/ego/spaces/{sid}/finish"),
+                            &json!({"taskSpaceId":sid,"taskSpaceName":space_name}).to_string(),
+                        )
+                        .await;
+                        space_closed =
+                            close.status == 200 && close.body["closed"] == true;
+                    }
+                }
+            }
+            if let Some(f) = flight.take() {
+                f.release_skipped(j.id, skip_reason, space_name, &skip_diagnostics.to_string())?;
+            }
+            skipped.push(json!({
+                "id": j.id,
+                "platform": j.platform,
+                "status": skip_reason,
+                "spaceClosed": space_closed,
+                "taskSpaceId": d["taskSpaceId"],
+                "imageSent": false,
+                "textSent": false,
+                "uploadAttempted": false,
+                "failureReason": d["failureReason"],
+                "quotaRemaining": d["quotaRemaining"],
+                "quotaReminderHandled": d["quotaReminderHandled"],
+                "diagnostics": skip_diagnostics,
+            }));
+            image_anomaly_streak =
+                update_image_anomaly_streak(image_anomaly_streak, &j.platform, d);
+            if image_anomaly_limit_reached(image_anomaly_streak) {
+                return Ok(json!({"ok":false,"status":"STOPPED","reason":"CONSECUTIVE_SKIPS","id":j.id,"completed":done,"skipped":skipped,"outcomes":outcomes,"imageSent":false,"textSent":false,"taskSpaceId":d["taskSpaceId"],"taskSpaceName":d["taskSpaceName"],"anomalyStreak":image_anomaly_streak,"failureReason":d["failureReason"],"diagnostics":d["diagnostics"],"next":"连续3家跳过/异常，已安全停机并保留现场；核对后再决定是否重试"}));
+            }
+            continue;
+        }
         if boss && j.continuation.is_none() && res.status == 200
             && d["status"] == "JOB_UNAVAILABLE"
             && ["imageSent", "textSent", "applied"].iter().all(|k| d[*k].is_null() || d[*k] == false)
@@ -691,33 +845,24 @@ async fn execute_in(
             complete(&j.platform, d)
         };
         if res.status != 200 || !confirmed {
-            let proven_zero_send = d["imageSent"] == false
-                && d["textSent"] == false
-                && matches!(
-                    status,
-                    Some(Value::String(s)) if matches!(
-                        s.as_str(),
-                        "CHECK_TARGET_OR_RISK" | "CHECK_TARGET_OR_HISTORY" | "CHECK_TARGET"
-                        | "CHECK_ACCOUNT" | "CHECK_RESUME" | "IMAGE_BLOCKED" | "ALREADY_CONTACTED"
-                        | "ALREADY_CONTACTED_ON_BOSS" | "OFFLINE" | "JOB_UNAVAILABLE"
-                        | "PREFILL_HANDOFF" | "AUTH_EXPIRED" | "VERIFICATION_REQUIRED"
-                    )
-                );
-            if proven_zero_send {
-                if let Some(f) = flight.take() {
-                    let _ = f.release_unsent(j.id);
-                }
-            }
+            let status_str = status.and_then(|v| v.as_str());
+            let _ = release_zero_send_flight(flight.take(), j.id, status_str, d);
             return Ok(
-                json!({"ok":false,"status":"STOPPED","reason":status,"http":res.status,"id":j.id,"completed":done,"outcomes":outcomes,"imageSent":d["imageSent"],"textSent":d["textSent"],"taskSpaceId":d["taskSpaceId"],"next":"暂停并核对当前会话，勿重试"}),
+                json!({"ok":false,"status":"STOPPED","reason":status,"http":res.status,"id":j.id,"completed":done,"skipped":skipped,"outcomes":outcomes,"imageSent":d["imageSent"],"textSent":d["textSent"],"taskSpaceId":d["taskSpaceId"],"next":"暂停并核对当前会话，勿重试"}),
             );
         }
         if let Some(f) = flight {
             f.finish(&dir, j)?;
         }
         done.push(j.id);
+        if boss {
+            image_anomaly_streak = update_image_anomaly_streak(image_anomaly_streak, &j.platform, d);
+            if image_anomaly_limit_reached(image_anomaly_streak) {
+                return Ok(json!({"ok":false,"status":"STOPPED","reason":"CONSECUTIVE_IMAGE_ANOMALY","id":j.id,"completed":done,"skipped":skipped,"outcomes":outcomes,"imageSent":d["imageSent"],"textSent":d["textSent"],"imageAnomalyStreak":image_anomaly_streak,"next":"连续3家发图异常，已安全停机；核对会话，勿自动重试"}));
+            }
+        }
     }
-    Ok(json!({"ok":true,"status":"COMPLETED","completed":done,"outcomes":outcomes}))
+    Ok(json!({"ok":true,"status":"COMPLETED","completed":done,"skipped":skipped,"outcomes":outcomes}))
 }
 #[cfg(test)]
 mod tests {
@@ -822,5 +967,266 @@ mod tests {
             "boss",
             &json!({"status":"SENT_WITH_IMAGE","imageSent":true,"textSent":true})
         ));
+        for status in ["VERIFICATION_REQUIRED", "CHECK_HISTORY", "TEXT_SEND_FAILED"] {
+            assert!(!complete("boss", &json!({"status":status,"imageSent":false,"textSent":false})));
+            assert!(!complete("boss", &json!({"status":status,"imageSent":true,"textSent":true})));
+        }
+    }
+    #[test]
+    fn text_only_fallback_requires_declared_image_failure_and_matching_receipts() {
+        let bad = json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true,"imageFailureReason":"IMAGE_SEND_FAILED"});
+        let timeout = json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true,"imageFailureReason":"IMAGE_RECEIPT_TIMEOUT"});
+        assert!(complete("boss", &bad));
+        assert!(complete("boss", &timeout));
+        for invalid in [
+            json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":true,"textSent":true,"imageDegraded":true,"imageFailureReason":"IMAGE_SEND_FAILED"}),
+            json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":false,"imageDegraded":true,"imageFailureReason":"IMAGE_RECEIPT_TIMEOUT"}),
+            json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true}),
+            json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true,"imageFailureReason":"CHECK_TARGET"}),
+        ] {
+            assert!(!complete("boss", &invalid), "{invalid}");
+        }
+    }
+    #[test]
+    fn three_consecutive_image_anomalies_reach_stop_threshold_and_success_resets() {
+        let send_failed = json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true,"imageFailureReason":"IMAGE_SEND_FAILED"});
+        let timed_out = json!({"status":"SENT_TEXT_IMAGE_FAILED","imageSent":false,"textSent":true,"imageDegraded":true,"imageFailureReason":"IMAGE_RECEIPT_TIMEOUT"});
+        let both = json!({"status":"SENT_WITH_IMAGE","imageSent":true,"textSent":true});
+        let mut streak = 0;
+        streak = update_image_anomaly_streak(streak, "boss", &send_failed);
+        assert_eq!(streak, 1);
+        assert!(!image_anomaly_limit_reached(streak));
+        streak = update_image_anomaly_streak(streak, "boss", &timed_out);
+        assert_eq!(streak, 2);
+        assert!(!image_anomaly_limit_reached(streak));
+        streak = update_image_anomaly_streak(streak, "boss", &send_failed);
+        assert_eq!(streak, 3);
+        assert!(image_anomaly_limit_reached(streak));
+        assert_eq!(update_image_anomaly_streak(streak, "boss", &both), 0);
+        for unsafe_status in ["VERIFICATION_REQUIRED", "CHECK_HISTORY", "TEXT_SEND_FAILED"] {
+            let d = json!({"status":unsafe_status,"imageSent":false,"textSent":false});
+            assert_eq!(update_image_anomaly_streak(2, "boss", &d), 2);
+        }
+    }
+    #[test]
+    fn dispatch_cooldown_enforces_minimum_start_spacing() {
+        let gap = Duration::from_secs(25);
+        assert_eq!(dispatch_cooldown_delay(Duration::from_secs(0), gap), gap);
+        assert_eq!(dispatch_cooldown_delay(Duration::from_secs(17), gap), Duration::from_secs(8));
+        assert_eq!(dispatch_cooldown_delay(Duration::from_secs(25), gap), Duration::ZERO);
+        assert_eq!(dispatch_cooldown_delay(Duration::from_secs(30), gap), Duration::ZERO);
+    }
+    #[test]
+    fn skip_statuses_require_proven_zero_send_and_are_not_complete() {
+        for status in ["SKIP_DISPATCH_JOB", "SKIP_TARGET_MISMATCH"] {
+            let good = json!({"status":status,"skipped":true,"imageSent":false,"textSent":false,"applied":false});
+            assert!(is_zero_send_skip(&good));
+            assert!(!complete("boss", &good));
+        }
+        for invalid in [
+            json!({"status":"SKIP_DISPATCH_JOB","skipped":true,"imageSent":true,"textSent":false,"applied":false}),
+            json!({"status":"SKIP_DISPATCH_JOB","skipped":true,"imageSent":false,"textSent":true,"applied":false}),
+            json!({"status":"SKIP_DISPATCH_JOB","skipped":true,"imageSent":false,"textSent":false,"applied":true}),
+            json!({"status":"SKIP_DISPATCH_JOB","skipped":false,"imageSent":false,"textSent":false,"applied":false}),
+            json!({"status":"SKIP_DISPATCH_JOB","skipped":true,"imageSent":false,"textSent":false,"uploadAttempted":true,"applied":false}),
+            json!({"status":"VERIFICATION_REQUIRED","skipped":true,"imageSent":false,"textSent":false,"applied":false}),
+            json!({"status":"LIMIT","skipped":true,"imageSent":false,"textSent":false,"applied":false}),
+            json!({"status":"CHECK_TARGET","skipped":true,"imageSent":false,"textSent":false,"applied":false}),
+        ] {
+            assert!(!is_zero_send_skip(&invalid), "{invalid}");
+        }
+    }
+    #[test]
+    fn three_consecutive_skips_stop_then_normal_success_resets() {
+        let skip = json!({"status":"SKIP_DISPATCH_JOB","skipped":true,"imageSent":false,"textSent":false,"applied":false});
+        let mismatch = json!({"status":"SKIP_TARGET_MISMATCH","skipped":true,"imageSent":false,"textSent":false,"applied":false});
+        let ok = json!({"status":"SENT_WITH_IMAGE","imageSent":true,"textSent":true});
+        let risk = json!({"status":"VERIFICATION_REQUIRED","imageSent":false,"textSent":false});
+        let mut streak = 0;
+        streak = update_image_anomaly_streak(streak, "boss", &skip);
+        assert_eq!(streak, 1);
+        assert!(!image_anomaly_limit_reached(streak));
+        streak = update_image_anomaly_streak(streak, "boss", &mismatch);
+        assert_eq!(streak, 2);
+        assert!(!image_anomaly_limit_reached(streak));
+        assert_eq!(update_image_anomaly_streak(streak, "boss", &risk), 2);
+        streak = update_image_anomaly_streak(streak, "boss", &skip);
+        assert_eq!(streak, 3);
+        assert!(image_anomaly_limit_reached(streak));
+        assert_eq!(update_image_anomaly_streak(streak, "boss", &ok), 0);
+    }
+    #[test]
+    fn skip_release_frees_pending_slot_but_keeps_claim_isolation() {
+        let dir = env::temp_dir().join(format!("or-skip-ledger-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let hash = "a".repeat(64);
+        let flight = campaign::acquire_local(&dir, 1, &hash).unwrap();
+        claim(&dir, 1).unwrap();
+        flight.start().unwrap();
+        assert!(campaign::acquire_local(&dir, 2, &hash).is_err());
+        let space = "boss-deliver-1234567890123";
+        let diagnostics = json!({"actualUrl":"https://www.zhipin.com/web/geek/chat","actualTitle":"测试工程师","actualCompany":"虚构公司","activeChatCount":1,"dialogText":"","toastText":"","failureReason":"CHAT_TARGET_NOT_FOUND"}).to_string();
+        flight.release_skipped(1, "SKIP_DISPATCH_JOB", space, &diagnostics).unwrap();
+        let ledger = Connection::open(dir.join("chat-flight.sqlite")).unwrap();
+        assert_eq!(
+            ledger
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        let (reason, scope_len, stored_space, stored_diag): (String, i64, String, String) = ledger
+            .query_row(
+                "SELECT reason,length(scope),space,diagnostics FROM skipped_history WHERE job=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(reason, "SKIP_DISPATCH_JOB");
+        assert_eq!(scope_len, 64);
+        assert_eq!(stored_space, space);
+        let parsed: Value = serde_json::from_str(&stored_diag).unwrap();
+        assert_eq!(parsed["failureReason"], "CHAT_TARGET_NOT_FOUND");
+        assert_eq!(parsed["activeChatCount"], 1);
+        assert!(claim(&dir, 1).is_err(), "skipped job must stay isolated");
+        let next = campaign::acquire_local(&dir, 2, &hash).unwrap();
+        drop(next);
+        drop(ledger);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn third_consecutive_skip_releases_pending_before_stop_decision() {
+        let dir = env::temp_dir().join(format!("or-skip-third-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let hash = "a".repeat(64);
+        let mut streak = 0usize;
+        let mut stopped = false;
+        for id in 1..=3i64 {
+            let flight = campaign::acquire_local(&dir, id, &hash).unwrap();
+            claim(&dir, id).unwrap();
+            flight.start().unwrap();
+            let d = json!({"status":"SKIP_TARGET_MISMATCH","skipped":true,"imageSent":false,"textSent":false,"uploadAttempted":false,"applied":false,"diagnostics":{"failureReason":"CHAT_TARGET_NOT_FOUND"}});
+            assert!(is_zero_send_skip(&d));
+            // Accounting must happen before the consecutive-stop decision.
+            let diag = d["diagnostics"].to_string();
+            flight.release_skipped(id, "SKIP_TARGET_MISMATCH", "boss-deliver-1234567890123", &diag).unwrap();
+            streak = update_image_anomaly_streak(streak, "boss", &d);
+            if image_anomaly_limit_reached(streak) {
+                stopped = true;
+                break;
+            }
+        }
+        assert_eq!(streak, 3);
+        assert!(stopped);
+        let ledger = Connection::open(dir.join("chat-flight.sqlite")).unwrap();
+        assert_eq!(
+            ledger
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "third skip stop must not leak pending"
+        );
+        assert_eq!(
+            ledger
+                .query_row("SELECT count(*) FROM skipped_history", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        drop(ledger);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn skip_release_migrates_old_skipped_history_schema_with_diagnostics() {
+        let dir = env::temp_dir().join(format!("or-skip-migrate-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let hash = "b".repeat(64);
+        let ledger = Connection::open(dir.join("chat-flight.sqlite")).unwrap();
+        ledger
+            .execute_batch(
+                "CREATE TABLE skipped_history(job INTEGER,reason TEXT,scope TEXT,space TEXT,at_utc TEXT DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(job));",
+            )
+            .unwrap();
+        drop(ledger);
+        let flight = campaign::acquire_local(&dir, 9, &hash).unwrap();
+        flight.start().unwrap();
+        let diag = json!({"actualUrl":"https://www.zhipin.com/web/geek/chat","failureReason":"CHAT_NOT_OPENED"}).to_string();
+        flight.release_skipped(9, "SKIP_TARGET_MISMATCH", "boss-deliver-1234567890123", &diag).unwrap();
+        let ledger = Connection::open(dir.join("chat-flight.sqlite")).unwrap();
+        assert_eq!(ledger.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        let stored: String = ledger
+            .query_row("SELECT diagnostics FROM skipped_history WHERE job=9", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&stored).unwrap()["failureReason"], "CHAT_NOT_OPENED");
+        drop(ledger);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn zhaopin_verification_required_trips_breaker_and_releases_zero_send_pending() {
+        let dir = env::temp_dir().join(format!("or-zhaopin-breaker-{}", rand::random::<u64>()));
+        fs::create_dir(&dir).unwrap();
+        let db = Database::open_in_dir(&dir).unwrap();
+        let today = boss_ai_router_lib::db::today_date_str();
+        db.update_platform_sync_state(
+            "zhaopin",
+            &json!({
+                "breaker_date": today,
+                "breaker_reason": "zhaopin VERIFICATION_REQUIRED，请在外部浏览器核实后解除熔断",
+                "status": "VERIFICATION_REQUIRED",
+            }),
+        )
+        .unwrap();
+        let states = db.get_platform_sync_states_for_profile("Profile 1");
+        let zhaopin = states
+            .iter()
+            .find(|s| s["platform"] == "zhaopin")
+            .expect("zhaopin sync state");
+        assert_eq!(zhaopin["status"], "VERIFICATION_REQUIRED");
+        assert_eq!(zhaopin["breaker_active"], true);
+        assert!(zhaopin["breaker_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("VERIFICATION_REQUIRED"));
+        assert!(platform_breaker_active(&db, "Profile 1", "zhaopin"));
+        assert!(!platform_breaker_active(&db, "Profile 1", "boss"));
+        drop(db);
+
+        let hash = "c".repeat(64);
+        let flight = campaign::acquire_local(&dir, 2368, &hash).unwrap();
+        flight.start().unwrap();
+        let d = json!({
+            "status": "VERIFICATION_REQUIRED",
+            "submitted": false,
+            "applied": false,
+            "textSent": false,
+            "imageSent": false,
+        });
+        assert!(is_zero_send_failure(Some("VERIFICATION_REQUIRED"), &d));
+        let released =
+            release_zero_send_flight(Some(flight), 2368, Some("VERIFICATION_REQUIRED"), &d)
+                .unwrap();
+        assert!(released);
+        let ledger = Connection::open(dir.join("chat-flight.sqlite")).unwrap();
+        assert_eq!(
+            ledger
+                .query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "zhaopin verification failure must release zero-send pending"
+        );
+        drop(ledger);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn skip_space_close_only_accepts_boss_deliver_space_names() {
+        assert!(valid_boss_deliver_space_name("boss-deliver-1798450000001"));
+        for bad in [
+            "",
+            "boss-deliver-123",
+            "boss-deliver-12345678901234",
+            "boss-deliver-179845000000a",
+            "user-space-1798450000001",
+            "auto-greet-1798450000001",
+        ] {
+            assert!(!valid_boss_deliver_space_name(bad), "{bad}");
+        }
     }
 }

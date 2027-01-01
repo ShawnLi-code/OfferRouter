@@ -94,7 +94,7 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 | 搜岗、收信、页面动作 | OfferRouter 与 Ego | 页面脚本和数据库，无需由模型点击 |
 | 岗位过滤、历史、额度、风险 | OfferRouter | 本地规则与平台状态 |
 | 匹配评估、AI 背调补全、首招呼、回复建议、调优 | OfferRouter | 共用 llm_model，设为 group/free 时由 Magpie 选实际模型，部分建议可走本地规则 |
-| 定时任务、提醒 | Mira 中各个任务 | 执行器和模型由各任务配置，修改 OfferRouter 不会切换任务执行器 |
+| 定时任务、提醒 | 由 CrommaCode 统一协调，启停与触发时间以实际任务配置为准 | 执行器和模型由各任务配置，修改 OfferRouter 不会切换任务执行器 |
 
 | 平台 | 搜岗、新沟通 | 收件箱 | 已选会话 |
 | --- | --- | --- | --- |
@@ -135,14 +135,19 @@ OFFERROUTER_TOOLS = "jobs,job,search,scrape,platforms,cancel"
 
 ## 首招呼和回复预览
 
-已配置本机 Magpie 时，settings 的 llm_model 可设为 group/free，供评分、背调补全、首招呼、回复和调优共用。draft_preview 也可单次指定 route 为 group/free；mode=reply 还可显式指定 route 为 opendesign/deepseek-v4.1-flash-1214，复用本机 Magpie 连接强制仅该模型，不缓存、不重试、无任何回退，空响应等失败直接返回错误。draft_preview 的 model_identity 为 route_only 时仅披露组名，undisclosed 表示未披露，reported_model 表示响应给出了具体名称。仅组名不能通过 verified_free_model，模型名称也不证明实际费用。组路由由 Magpie 管理，应用不再叠加 WorkBuddy 备用。group/free 是路由名称，不保证所有成员零积分。核对实际响应及网关计费，遇异常暂停。首招呼的拟稿时间、模型和内容摘要保存在 group-draft.sqlite，不记录正文。
+已配置本机 Magpie 时，settings 的 llm_model 可设为 group/free，供评分、背调补全、首招呼、回复和调优共用。draft_preview 也可单次指定 route 为 group/free；仅在获准的单模型测试中，mode=reply 可显式指定 route 为 opendesign/deepseek-v4.1-flash-1214，复用本机 Magpie 连接强制仅该模型，不缓存、不重试、无任何回退，空响应等失败直接返回错误。draft_preview 的 model_identity 为 route_only 时仅披露组名，undisclosed 表示未披露，reported_model 表示响应给出了具体名称。仅组名不能通过 verified_free_model，模型名称也不证明实际费用。组路由由 Magpie 管理，应用不叠加其他网关的备用路由。group/free 是路由名称，不保证所有成员零积分。核对实际响应及网关计费，遇异常暂停。首招呼的拟稿时间、模型和内容摘要保存在 group-draft.sqlite，不记录正文。
 
 
 用 `offerrouter describe draft_preview` 查看参数，`offerrouter draft_preview -` 从标准输入读取一个 JSON 对象。若设置工具清单，须包含 draft_preview。要求 OFFERROUTER_DATA_DIR 指向绝对路径。预览只读 router.db 中的模型和风格设置，将传入的素材提交给已配置的模型，请使用模拟或脱敏数据。不会读取已存简历、写岗位或发送聊天消息。
 
+<details>
+<summary>旧版拟稿兼容说明（统一网关流程不启用，不能据此切换渠道）</summary>
+
 仅在已确认本地 WorkBuddy 网关固定路由、不会转付费模型或切账号后，才可在拟稿进程设置 `OFFERROUTER_WORKBUDDY_BASE`，值必须与本地回环 `llm_base_url` 完全相同，主模型名须以 deepseek 开头。未设置时沿用原行为。该选项仅影响 `draft_preview`，不授权发送。HTTP 429 或明确的配额错误触发同地址、同密钥的 `hy4flash-free`，返回模型名必须一致。遵守 Retry-After，缺失时冷却 15 分钟，到期后下一次未缓存请求优先尝试主模型。双限额停止，解析失败不重试。
 
 启用时会在数据目录单独写入 `draft-preview.sqlite`，跨进程共享冷却状态。Windows 使用当前用户 DPAPI 保护成功草稿，相同输入和风格一小时内复用，过期记录在下次使用时清理。`cache_hit` 表示是否复用，`fallback_used` 和 `requested_model` 表示生成来源，`primary_retry_at` 为生成时记录的主模型重试时间（Unix 秒）。
+
+</details>
 
 以下每行是一次独立调用的输入。
 

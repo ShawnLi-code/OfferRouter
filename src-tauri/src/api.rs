@@ -6015,7 +6015,7 @@ pub(crate) async fn dispatch_desktop(
                     "normalizedImagePath": img_path,
                     "targetChatMeta": { "externalId": target_ext, "companyName": cname, "jobTitle": jtitle },
                 }),
-                95,
+                125,
                 |l| state.log_event(l, "info"),
             ).await;
 
@@ -6046,9 +6046,20 @@ pub(crate) async fn dispatch_desktop(
 
             let text_sent = d_res.get("textSent").and_then(|v| v.as_bool()).unwrap_or(false);
             let image_sent = d_res.get("imageSent").and_then(|v| v.as_bool()).unwrap_or(false);
-            let is_sent = matches!(d_status, "SENT" | "SENT_WITH_IMAGE" | "SENT_TEXT_PENDING_IMAGE" | "ALREADY_CONTACTED_ON_BOSS");
+            let text_only_fallback = d_status == "SENT_TEXT_IMAGE_FAILED"
+                && !image_sent
+                && text_sent
+                && d_res["imageDegraded"] == true
+                && matches!(
+                    d_res["imageFailureReason"].as_str(),
+                    Some("IMAGE_SEND_FAILED" | "IMAGE_RECEIPT_TIMEOUT")
+                );
+            let is_sent = matches!(d_status, "SENT" | "SENT_WITH_IMAGE" | "SENT_TEXT_PENDING_IMAGE" | "ALREADY_CONTACTED_ON_BOSS")
+                || text_only_fallback;
             let next_img_delivery = if image_sent {
                 "SENT"
+            } else if text_only_fallback {
+                "FAILED"
             } else if d_status == "SENT_TEXT_PENDING_IMAGE" || (d_status == "ALREADY_CONTACTED_ON_BOSS" && send_img) {
                 "PENDING_REPLY"
             } else {
@@ -6100,6 +6111,16 @@ pub(crate) async fn dispatch_desktop(
                 "image_status": next_img_delivery,
                 "status": if is_sent { "DELIVERED" } else { "PREPARED" },
                 "detail": d_res.get("message").and_then(|v| v.as_str()).unwrap_or(if is_sent { "已发出" } else { "未确认发送，请核对会话" }),
+                "proof": {
+                    "timings": d_res.get("timings").cloned().unwrap_or(json!({})),
+                    "imageDegraded": d_res.get("imageDegraded").cloned().unwrap_or(json!(false)),
+                    "imageFailureReason": d_res.get("imageFailureReason").cloned().unwrap_or(json!("")),
+                    "quotaRemaining": d_res.get("quotaRemaining").cloned().unwrap_or(Value::Null),
+                    "quotaReminderHandled": d_res.get("quotaReminderHandled").cloned().unwrap_or(json!(false)),
+                    "uploadAttempted": d_res.get("uploadAttempted").cloned().unwrap_or(json!(false)),
+                    "failureReason": d_res.get("failureReason").cloned().unwrap_or(json!("")),
+                    "diagnostics": d_res.get("diagnostics").cloned().unwrap_or(json!({})),
+                },
             }));
 
             return ApiResponse::ok(json!({
@@ -6154,6 +6175,7 @@ pub(crate) async fn dispatch_desktop(
             let sid: u64 = caps[1].parse().unwrap_or(0);
             let settings = state.db.get_settings();
             let custom_bin = settings.get("ego_browser_path").map(|s| s.as_str()).unwrap_or("");
+            let requested_name = body["taskSpaceName"].as_str().unwrap_or("").trim().to_string();
             let res = run_ego_script_in_slot(
                 &state.slots,
                 "SPACE_FINISH",
@@ -6161,7 +6183,7 @@ pub(crate) async fn dispatch_desktop(
                 "INTERACTIVE",
                 custom_bin,
                 FINISH_SPACE_JS,
-                json!({ "__orInternalReaper": true, "taskSpaceId": sid }),
+                json!({ "__orInternalReaper": true, "taskSpaceId": sid, "taskSpaceName": requested_name }),
                 15,
                 |_| {},
             ).await;

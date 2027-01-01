@@ -4,6 +4,15 @@ All notable changes to **OfferRouter** (`ShawnLi-code/OfferRouter`) are document
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.16] - 2027-01-01
+
+### Fixed
+- BOSS 投递图片简历出现失败叹号或 30 秒回执超时时，自动降级为仅发送文字招呼语并核验送达，不再卡停整批。
+- BOSS 投递前新增单家非风控异常安全跳过：派遣/客户公司岗位、未外发目标不匹配等仅隔离该岗位并自动关闭空间、释放 pending，绝不触发人工接管；连续 3 家跳过/异常时安全停机保留现场。
+- BOSS 开聊次数提醒（还剩 N 次沟通机会）自动确认并顺接进入聊天页，不再误报弹窗停机；剩余 0 次、付费弹窗与验证码等真实风控仍硬停机并移交现场。
+- 智联投递识别安全认证页（账号异常 / 请完成微信验证等）并立即熔断停批、保留现场且零发送释放 pending，补齐批量投递前的平台熔断拦截。
+- 批量投递增加约 25 秒最小派发间隔，降低连续操作触发平台风控的风险。
+
 ## [1.2.15] - 2026-12-29
 
 ### Added

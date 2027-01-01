@@ -61,7 +61,8 @@ async function simulate(mode,{only=false,strict=true,greet=true}={}) {
     "textarea.im-sender__input":[editor],"button.im-sender__send-btn":[send]
   }[s]||[])});
   const modal=el("确认投递简历",{querySelectorAll:s=>s==="button"?[el("确定投递",{click(){confirmed=true;actions.push("confirm")}})]:[]});
-  const doc={body:{innerText:mode==="verify"?"拖动滑块":""},querySelector:()=>null,querySelectorAll:s=>{
+  const doc={title:mode==="security"?"安全认证":"",body:{innerText:mode==="verify"?"拖动滑块":
+    (mode==="security"||mode==="securityText")?"检测到账号异常访问，请完成微信验证|$|验证通过后即可继续使用":""},querySelector:()=>null,querySelectorAll:s=>{
     if(s.startsWith(".a-dialog"))return clicked&&mode==="confirm"&&!confirmed?[modal]:
       clicked&&mode==="login"?[el("扫码登录")]:[];
     if(s===".c-login__top__name")return [el(user.Name)];
@@ -79,13 +80,13 @@ async function simulate(mode,{only=false,strict=true,greet=true}={}) {
     }
     return [];
   }};
-  const page={goto:async u=>{loc=new URL(u)},waitForSelector:async()=>{},
+  const page={goto:async u=>{loc=new URL(u);if(mode==="security"||mode==="securityUrl")loc=new URL("https://i.zhaopin.com/security/certification")},waitForSelector:async()=>{},
     evaluate:async (fn,o)=>Function("document","location","getComputedStyle","arg","return ("+fn+")(arg)")(doc,loc,()=>({}),o),
     fill:async(s,v)=>{actions.push("fill");editor.value=v;if(mode==="switch")im.activeSessionId="other";if(mode==="incoming")rows.push(message("新消息",false))}};
-  const task={pages:async()=>[page],finish:async()=>{closed=true},handOff:async()=>{handed=true}};
+  const task={spaceId:77,pages:async()=>[page],finish:async()=>{closed=true},handOff:async()=>{handed=true}};
   await run(args,async()=>task,{log:s=>{result=JSON.parse(s.slice(12))}},f=>f());
   assert.notEqual(handed,closed);
-  return {...result,actions,handed};
+  return {...result,actions,handed,closed};
 }
 
 test("智联预检识别既有投递，拒绝其他按钮、账号和简历",async()=>{
@@ -105,6 +106,14 @@ test("智联单次及自动投递识别继续沟通、确认弹窗和直接 IM �
   for(const [mode,status] of [["wrongJob","CHECK_TARGET"],["login","VERIFICATION_REQUIRED"],["unknown","UNKNOWN"]]){
     const r=await simulate(mode,{strict:false,greet:false});
     assert.deepEqual([r.status,r.applied,r.actions],[status,false,["apply"]]);
+  }
+});
+test("智联安全认证页与账号异常微信验证文案均返回VERIFICATION_REQUIRED并handOff零外发",async()=>{
+  for(const mode of ["securityUrl","security","securityText"]){
+    const r=await simulate(mode);
+    assert.deepEqual([r.status,r.submitted,r.applied,r.textSent,r.imageSent,r.handed,r.closed,r.taskSpaceId],
+      ["VERIFICATION_REQUIRED",false,false,false,false,true,false,77],mode);
+    assert.deepEqual(r.actions,[],mode);
   }
 });
 test("智联首招呼按同一会话复验最新我方气泡，忽略本次默认招呼和附件卡片",async()=>{

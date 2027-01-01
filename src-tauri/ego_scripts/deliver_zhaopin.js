@@ -11,8 +11,11 @@ function zhaopinInspect({step, targetUrl, job, guard, bound, greeting, started, 
   const one = (s, root) => { const a = all(s, root); return a.length === 1 ? a[0] : null; };
   const eq = (a,b) => !!a && !!b && String(a) === String(b);
   const body = document.body?.innerText || "";
+  const title = String(document.title || "");
+  const securityText = title + "\n" + body.slice(0, 2000);
   const dialogs = all(".a-dialog,.a-modal,.zp-dialog,[role=dialog],.deliver-greeting-modal,.zppp-submit");
-  if (/请完成安全验证|滑动验证|拖动滑块|安全校验|人机验证|请输入验证码/.test(body.slice(0,1200)) ||
+  if (/\/security(?:\/|$)/i.test(location.pathname) ||
+      /检测到账号异常访问|请完成微信验证|微信验证|验证通过后即可继续使用|账号异常|安全认证|安全验证|滑块验证|滑动验证|拖动滑块|安全校验|人机验证|请输入验证码/.test(securityText) ||
       all(".geetest_panel,.nc-container,.captcha-dialog").length) return "VERIFICATION_REQUIRED";
   if (location.hostname === "passport.zhaopin.com" || /^\/login\b/.test(location.pathname) ||
       dialogs.some(e => /登录|扫码|获取验证码/.test(text(e)))) return "AUTH_EXPIRED";
@@ -195,7 +198,11 @@ function zhaopinInspect({step, targetUrl, job, guard, bound, greeting, started, 
 async function zhaopinImageProbe({mode, jobNo, bound, beforeIds, sessionId}) {
   const visible = e => e && e.offsetHeight > 0;
   const body = document.body?.innerText || "";
-  if (/请完成安全验证|滑动验证|拖动滑块|安全校验|人机验证|请输入验证码|今日投递已达|操作频繁|投递已达上限/.test(body.slice(0,1500))) return "VERIFICATION_REQUIRED";
+  const securityText = String(document.title || "") + "\n" + body.slice(0, 2000);
+  if (/\/security(?:\/|$)/i.test(location.pathname) ||
+      /检测到账号异常访问|请完成微信验证|微信验证|验证通过后即可继续使用|账号异常|安全认证|安全验证|滑块验证|滑动验证|拖动滑块|安全校验|人机验证|请输入验证码/.test(securityText) ||
+      [...document.querySelectorAll(".geetest_panel,.nc-container,.captcha-dialog")].some(visible)) return "VERIFICATION_REQUIRED";
+  if (/今日投递已达|操作频繁|投递已达上限/.test(body.slice(0,1500))) return "VERIFICATION_REQUIRED";
   if (location.origin !== "https://i.zhaopin.com" || location.pathname !== "/im") return "CHECK_ORIGIN";
   const panels = [...document.querySelectorAll(".im-main-panel")].filter(visible);
   if (panels.length !== 1) return "CHECK_PANEL";

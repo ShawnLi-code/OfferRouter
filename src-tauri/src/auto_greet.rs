@@ -2770,6 +2770,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trip_platform_marks_zhaopin_verification_required_breaker() {
+        let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, state) = temp_state("zhaopin-verification-breaker");
+        trip_platform(&state, "zhaopin", "VERIFICATION_REQUIRED");
+        let states = state.db.get_platform_sync_states();
+        let zhaopin = states
+            .iter()
+            .find(|s| s["platform"] == "zhaopin")
+            .expect("zhaopin platform state");
+        assert_eq!(zhaopin["status"], "VERIFICATION_REQUIRED");
+        assert_eq!(zhaopin["breaker_active"], true);
+        assert!(zhaopin["breaker_reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("VERIFICATION_REQUIRED"));
+        let events = state.db.list_sync_events(10);
+        assert!(events.iter().any(|e| {
+            e["event_type"] == "BREAKER_TRIPPED" && e["platform"] == "zhaopin"
+        }));
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn v2_shared_snapshot_and_platform_breaker_do_not_stop_other_channels() {
         let _guard = GLOBAL_RUN_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (dir, state) = temp_state("native-state");
